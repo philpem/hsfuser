@@ -6,7 +6,21 @@ eventually over G.711A SIP/RTP.
 
 ## Status
 
-**Go/no-go: PASSED.**
+**Two instances train against each other and report `CONNECT 115200`.**
+
+```
+modem 0: CONNECT 115200
+modem 1: RING / CONNECT 115200
+```
+
+Full call flow, in userspace, with no Conexant hardware present: ATD ->
+dial tone -> DTMF -> ring -> auto-answer -> handshake -> trained carrier.
+Data has not yet been verified over the link; `CONNECT` proves the handshake
+completed, not that bytes flow.
+
+See [docs/README.md](docs/README.md) for the reverse-engineering notes.
+
+### How it got there
 
 All eleven kernel objects from the year-2000 `PCI_56K_V2` driver (an Olitec-OEM
 Conexant HSF build for Linux 2.2.14) link into a 32-bit userspace binary and
@@ -20,8 +34,9 @@ mod_octopus  mod_basic2  mod_dev_mgr  mod_session_ctrl
 All the inter-module interface factories return valid vtables, including
 `ComCtrlGetInterface()` — the DTE (AT command / data) entry point.
 
-`myserial` (the 2.2 TTY driver) segfaults on init against stubbed TTY symbols.
-That module is being replaced by a PTY-based DTE layer, so it is excluded.
+`mod_basic2` (the PCI hardware module) is replaced by `src/hwloop.c`, which
+provides the same 24-entry `HW_*` vtable backed by memory and a software tick.
+`myserial` (the 2.2 TTY driver) is replaced by driving ComCtrl directly.
 
 ## How it works
 
