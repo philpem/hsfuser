@@ -14,6 +14,9 @@
 #include "hwloop.h"
 #include "pair.h"
 #include "pty.h"
+#include "link.h"
+#include "modemlink.h"
+#include "exchange.h"
 
 /* Per-module init entry points, renamed by build.sh from init_module. */
 int  hsf_init_dbgscr_mod(void);
@@ -128,6 +131,18 @@ int main(int argc, char **argv)
 {
     int pair_mode = (argc > 1 && strcmp(argv[1], "pair") == 0);
     int pty_mode  = (argc > 1 && strcmp(argv[1], "pty")  == 0);
+    /* `modem <audio_fd> <ctl_fd> <role>` is spawned by the exchange, not run
+     * by hand; `exchange` is the one a person invokes. */
+    int modem_mode = (argc > 4 && strcmp(argv[1], "modem") == 0);
+    int exch_mode  = (argc > 1 && strcmp(argv[1], "exchange") == 0);
+    int audio_fd = modem_mode ? atoi(argv[2]) : -1;
+    int ctl_fd   = modem_mode ? atoi(argv[3]) : -1;
+    const char *role = modem_mode ? argv[4] : "";
+
+    if (exch_mode) {
+        int nblocks = (argc > 2) ? atoi(argv[2]) : 0;
+        return exchange_run(argv[0], nblocks);
+    }
     int stop_after = NMODS;
 
     printf("hsfuser harness\n");
@@ -190,6 +205,73 @@ int main(int argc, char **argv)
         fflush(stdout);
     }
     printf("hw instances created: %d\n", hwloop_instance_count());
+
+    if (modem_mode) {
+        /*
+         * One modem, one process -- the shape everything should eventually
+         * use. Audio and line state travel over the fds the exchange handed
+         * us; the DTE appears on a PTY. The transport's blocking read paces
+         * the whole loop, so there is no nanosleep here.
+         */
+        pty_attach(h[0], ccRead, ccWrite);
+        pty_set_tee(1, role);
+        modemlink_init(audio_fd, ctl_fd);
+
+        printf("modem[%s] pid %d -> %s\n", role, (int)getpid(), pty_name(0));
+        fflush(stdout);
+
+        /* Init commands, issued one per block: the AT parser wants one line
+         * at a time, and cramming several into a single write leaves later
+         * ones unprocessed -- which silently costs auto-answer. */
+        static const char *init_answer[]    = { "ATE0\r", "ATM0\r", "ATS0=1\r", NULL };
+        static const char *init_originate[] = { "ATE0\r", "ATM0\r", "ATX3\r",   NULL };
+        const char **init = (strcmp(role, "answer") == 0) ? init_answer
+                                                          : init_originate;
+        int init_i = 0;
+
+        /*
+         * Self-driving for the automated test: the originating side dials
+         * once the link is up. A human using the PTY can do it by hand
+         * instead -- set HSF_NODIAL to stay quiet.
+         */
+        const char *dial = getenv("HSF_DIAL");
+        int dial_at = getenv("HSF_NODIAL") ? -1 : 250;   /* after init settles */
+        unsigned long n = 0;
+
+        while (modemlink_alive()) {
+            hsf_time_tick();
+            hsf_run_task_queues();
+            hsf_run_timers();
+            hwloop_tick();          /* blocks in the transport: this is the pacing */
+            modemlink_service();
+            pty_pump();
+            /* One init command every 25 blocks (200 ms) until exhausted. */
+            if (init[init_i] && (n % 25) == 24) {
+                ccWrite(h[0], (void *)init[init_i], strlen(init[init_i]));
+                printf("modem[%s] >> %s", role, init[init_i]);
+                printf("\n");
+                fflush(stdout);
+                init_i++;
+            }
+            if ((n % 500) == 499)
+                printf("modem[%s] blocks=%lu rings=%lu offhook=%d "
+                       "tx_nz=%lu rx_nz=%lu\n",
+                       role, modemlink_blocks, modemlink_rings,
+                       hwloop_is_offhook(0),
+                       modemlink_tx_nz, modemlink_rx_nz), fflush(stdout);
+            if (dial_at > 0 && (long)n == dial_at &&
+                strcmp(role, "originate") == 0) {
+                const char *cmd = dial ? dial : "ATDT5551234\r";
+                ccWrite(h[0], (void *)cmd, strlen(cmd));
+                printf("modem[%s] dialling\n", role);
+                fflush(stdout);
+            }
+            n++;
+        }
+        printf("modem[%s] exiting after %lu blocks (%lu rings)\n",
+               role, modemlink_blocks, modemlink_rings);
+        return 0;
+    }
 
     if (pty_mode) {
         /*

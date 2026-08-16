@@ -34,6 +34,8 @@ struct ptymodem {
 };
 
 static struct ptymodem g_pty[PTY_MAX];
+static int g_tee;              /* echo modem->DTE traffic to stderr */
+static const char *g_tee_label = "dte";
 static int             g_npty;
 
 int pty_attach(void *h,
@@ -90,6 +92,12 @@ const char *pty_name(int idx)
 
 int pty_count(void) { return g_npty; }
 
+void pty_set_tee(int on, const char *label)
+{
+    g_tee = on;
+    if (label) g_tee_label = label;
+}
+
 void pty_pump(void)
 {
     for (int i = 0; i < g_npty; i++) {
@@ -115,6 +123,17 @@ void pty_pump(void)
 
         /* modem -> PTY. Drop on EAGAIN: nothing is listening yet. */
         int n = p->ccRead(p->h, buf, sizeof(buf));
+        if (n > 0 && g_tee) {
+            fprintf(stderr, "[%s] ", g_tee_label);
+            for (int k = 0; k < n; k++) {
+                unsigned char c = buf[k];
+                if (c == '\r') fputs("\\r", stderr);
+                else if (c == '\n') fputs("\\n", stderr);
+                else if (c >= 32 && c < 127) fputc(c, stderr);
+                else fprintf(stderr, "\\x%02x", c);
+            }
+            fputc('\n', stderr);
+        }
         if (n > 0) {
             ssize_t off = 0;
             while (off < n) {

@@ -69,11 +69,14 @@ gcc $CFLAGS -c "$TOP/src/kstubs.c" -o "$OBJ/kstubs.o"
 gcc $CFLAGS -c "$TOP/src/hwloop.c" -o "$OBJ/hwloop.o"
 gcc $CFLAGS -c "$TOP/src/pair.c"   -o "$OBJ/pair.o"
 gcc $CFLAGS -c "$TOP/src/pty.c"    -o "$OBJ/pty.o"
+gcc $CFLAGS -c "$TOP/src/exchange.c" -o "$OBJ/exchange.o"
+gcc $CFLAGS -c "$TOP/src/modemlink.c" -o "$OBJ/modemlink.o"
+gcc $CFLAGS -c "$TOP/src/link.c" -o "$OBJ/link.o"
 gcc $CFLAGS -c "$TOP/src/main.c"   -o "$OBJ/main.o"
 
 echo "== linking =="
 gcc -m32 -g -no-pie -o "$TOP/build/hsfuser" \
-    "$OBJ/main.o" "$OBJ/kstubs.o" "$OBJ/hwloop.o" "$OBJ/pair.o" "$OBJ/pty.o" \
+    "$OBJ/main.o" "$OBJ/kstubs.o" "$OBJ/hwloop.o" "$OBJ/pair.o" "$OBJ/pty.o" "$OBJ/link.o" "$OBJ/modemlink.o" "$OBJ/exchange.o" \
     $(for m in $MODULES; do echo "$OBJ/$m.o"; done) \
     -Wl,--no-as-needed -lm -lpthread
 

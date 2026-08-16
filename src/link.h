@@ -1,0 +1,50 @@
+#ifndef HSFUSER_LINK_H
+#define HSFUSER_LINK_H
+
+#include <stdint.h>
+
+/*
+ * Inter-process link between a modem process and the exchange/channel process.
+ *
+ * Two file descriptors, deliberately kept separate:
+ *
+ *   AUDIO  raw PCM only, no framing, no control. Kept pure so that phase 2 can
+ *          swap our native format for the D-modem one (S16LE mono 9600 Hz,
+ *          192-sample frames) without disturbing anything else, or point it at
+ *          a pipe/UDP/RTP transport instead of a socketpair.
+ *
+ *   CTL    newline-terminated ASCII, one event per line. Line state has to
+ *          cross the process boundary because the exchange -- not the modem --
+ *          decides when to present dial tone, when to ring, and when to
+ *          connect the two ends. Text because it is rare, tiny, and worth
+ *          being able to read in a log.
+ *
+ * Audio format for phase 1 is our native engine format: S16LE mono, 16000 Hz,
+ * 128 samples (256 bytes) per block, one block per 8 ms tick. No resampling,
+ * so nothing can be blamed on a resampler while the split itself is being
+ * proven.
+ */
+
+#define LINK_RATE          16000
+#define LINK_BLOCK_SAMPLES 128
+#define LINK_BLOCK_BYTES   (LINK_BLOCK_SAMPLES * 2)
+
+/* CTL messages, modem -> exchange */
+#define LINK_MSG_OFFHOOK   "OFFHOOK"
+#define LINK_MSG_ONHOOK    "ONHOOK"
+
+/* CTL messages, exchange -> modem */
+#define LINK_MSG_RING      "RING"
+
+/* Read/write exactly n bytes, restarting on partial transfers and EINTR.
+ * Returns n, or -1 on error/EOF. */
+int link_read_all(int fd, void *buf, int n);
+int link_write_all(int fd, const void *buf, int n);
+
+/* Send one CTL line (the newline is added). */
+int link_send_ctl(int fd, const char *msg);
+
+/* Poll a CTL fd without blocking; returns 1 and fills buf if a line was read. */
+int link_poll_ctl(int fd, char *buf, int bufsz);
+
+#endif /* HSFUSER_LINK_H */

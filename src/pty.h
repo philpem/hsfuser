@@ -9,6 +9,7 @@ int         pty_attach(void *h,
                        int (*ccWrite)(void *, void *, unsigned));
 const char *pty_name(int idx);      /* e.g. "/dev/pts/7" */
 int         pty_count(void);
+void        pty_set_tee(int on, const char *label);
 void        pty_pump(void);         /* call once per tick */
 
 #endif
