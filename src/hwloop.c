@@ -10,8 +10,9 @@
  *     (Rx Line, Tx Line, Rx Voice, Tx Voice)
  *   - the engine is interrupted every blockSamples samples
  *   - 16 kHz, S16_LE, mono => 128 samples = 8.000 ms
- *   - HW_Init fills each MEM_BUFFER_PAIR's +0 (physical) and +4 (virtual);
- *     the caller writes only +12
+ *   - the CALLER allocates the four rings (OsMemDMAAllocate writes the pair's
+ *     +0/+4 through pointer args) and we must adopt them; we allocate only if
+ *     a pair comes in empty
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -146,18 +147,31 @@ static int HW_Init(void *self,
 
     for (unsigned i = 0; i < 4; i++) {
         if (!map[i].pair) continue;
-        uint16_t *buf = NULL;
-        if (posix_memalign((void **)&buf, 4096, bytes) != 0 || !buf) {
-            fprintf(stderr, "[hw] Init: cannot allocate %s ring\n", map[i].name);
-            return 0;
+
+        /*
+         * The caller may already have allocated the ring: OsMemDMAAllocate
+         * fills *phys and *virt through pointer arguments, and DevMgr_Open
+         * points those at the pair's +0/+4. When that has happened we MUST
+         * adopt its buffer -- the engine's FIFOs are bound to that address, so
+         * substituting our own would leave us reading a ring nobody writes.
+         * Only allocate when the caller left it empty.
+         */
+        uint16_t *buf = map[i].pair->pBuffer;
+        if (buf) {
+            T("  %-8s ring @ %p (caller-allocated)", map[i].name, (void *)buf);
+        } else {
+            if (posix_memalign((void **)&buf, 65536, bytes) != 0 || !buf) {
+                fprintf(stderr, "[hw] Init: cannot allocate %s ring\n", map[i].name);
+                return 0;
+            }
+            memset(buf, 0, bytes);
+            /* No IOMMU here: the "physical" address is just the pointer.
+             * Nothing but real DMA hardware ever reads +0. */
+            map[i].pair->PhysAddr = (uint32_t)(uintptr_t)buf;
+            map[i].pair->pBuffer  = buf;
+            T("  %-8s ring @ %p (ours, %zu bytes)", map[i].name, (void *)buf, bytes);
         }
-        memset(buf, 0, bytes);
         *map[i].slot = buf;
-        /* No IOMMU here: the "physical" address is just the pointer. Nothing
-         * but real DMA hardware ever reads +0. */
-        map[i].pair->PhysAddr = (uint32_t)(uintptr_t)buf;
-        map[i].pair->pBuffer  = buf;
-        T("  %-8s ring @ %p (%zu bytes)", map[i].name, (void *)buf, bytes);
     }
 
     h->cursor = 0;
@@ -239,7 +253,7 @@ static int HW_VoiceChannelsSupported(void *self, void *a, void *b)
     /* Report no voice channels: the PoC only needs the line path. */
     (void)self; (void)a; (void)b;
     T("VoiceChannelsSupported -> 0");
-    return 0;
+    return 1;
 }
 
 static int HW_SetMemoryAllocator(void *alloc, void *self, void *freefn)

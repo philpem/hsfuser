@@ -98,8 +98,8 @@ def patch(path):
 #   'ret'  -> ret
 #
 STUB_FUNCS = {
-    'OSFloatPrefix': 'ret0',
-    'OSFloatSuffix': 'ret',
+    'OSFloatPrefix': 'fpu_prefix',
+    'OSFloatSuffix': 'fpu_suffix',
 }
 
 #
@@ -163,7 +163,33 @@ def patch_current(path):
         f.write(blob)
     return len(sites)
 
-STUB_CODE = {'ret0': bytes((0x31, 0xC0, 0xC3)), 'ret': bytes((0xC3,))}
+#
+# The FPU pair must NOT become a plain `ret`.
+#
+# The original OSFloatPrefix ran cli, read CR0, clts, then `fnsave` -- and
+# fnsave both SAVES and REINITIALISES the x87 state. The datapump depends on
+# that reinit. Worse, on x86 the MMX registers alias the x87 stack: once the
+# datapump touches MMX, every later x87 instruction reads a tagged-full
+# register and yields NaN unless `emms` has run. A datapump whose float maths
+# silently becomes NaN still runs happily -- it just emits silence, which is
+# exactly the symptom that led here.
+#
+# Userspace preserves FPU state across context switches for us, so there is
+# nothing to save, but the reinit and the MMX/x87 handover must be kept:
+#
+#     OSFloatPrefix:  emms ; fninit ; xor %eax,%eax ; ret
+#     OSFloatSuffix:  emms ; ret
+#
+STUB_CODE = {
+    'fpu_prefix': bytes((0x0F, 0x77,     # emms
+                         0xDB, 0xE3,     # fninit
+                         0x31, 0xC0,     # xor %eax,%eax
+                         0xC3)),         # ret
+    'fpu_suffix': bytes((0x0F, 0x77,     # emms
+                         0xC3)),         # ret
+    'ret0': bytes((0x31, 0xC0, 0xC3)),
+    'ret':  bytes((0xC3,)),
+}
 
 
 def symbol_offsets(path):

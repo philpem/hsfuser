@@ -125,6 +125,7 @@ int main(int argc, char **argv)
     printf("hsfuser harness\n");
     printf("===============\n\n");
 
+    hwloop_trace = getenv("HSF_TRACE") ? 1 : 0;
     hsf_fake_current_init();
     hsf_time_init();
     hsf_time_tick();
@@ -177,7 +178,7 @@ int main(int argc, char **argv)
 
     /* ---------------- pair mode ---------------- */
     pair_init(hwloop_instance_count());
-    hwloop_trace = 0;
+    hwloop_trace = getenv("HSF_TRACE") ? 1 : 0;
 
     printf("\n=== configuring both modems ===\n");
     for (int i = 0; i < 2; i++) {
@@ -199,7 +200,8 @@ int main(int argc, char **argv)
     printf("\n=== training (up to 60 s) ===\n");
     char b0[512] = {0}, b1[512] = {0};
     int n0 = 0, n1 = 0;
-    for (int round = 0; round < 300; round++) {
+    int maxround = getenv("HSF_ROUNDS") ? atoi(getenv("HSF_ROUNDS")) : 300;
+    for (int round = 0; round < maxround; round++) {
         run_ticks(25);                      /* 200 ms */
         int r;
         r = ccRead(h[0], b0 + n0, sizeof(b0) - 1 - n0); if (r > 0) n0 += r;
