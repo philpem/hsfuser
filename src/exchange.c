@@ -30,6 +30,7 @@
 #include <unistd.h>
 
 #include "link.h"
+#include "dmframe.h"
 #include "exchange.h"
 
 #define NLINES 2
@@ -59,6 +60,20 @@ struct line {
 
 static struct line L[NLINES];
 static volatile sig_atomic_t stop;
+
+/*
+ * Optional: carry the connected audio over the D-modem channel format rather
+ * than passing 16 kHz blocks straight across. enc[i] takes line i's transmit
+ * down to 8 kHz and packs 324-byte socket_frames; dec[i] unpacks and takes
+ * line i's receive back up to 16 kHz. Enabled with HSF_DMCHAN=1.
+ *
+ * This is a real 8 kHz channel, so expect a lower negotiated rate than the
+ * 16 kHz path gives. That is the channel doing its job -- G.711 and SIP impose
+ * exactly the same limit.
+ */
+static int dmchan;
+static struct dmframe enc[NLINES], dec[NLINES];
+static unsigned long dm_frames;
 
 static void on_sig(int s) { (void)s; stop = 1; }
 
@@ -133,7 +148,10 @@ int exchange_run(const char *self, int max_blocks)
         fprintf(stderr, "exchange: cannot spawn modem processes\n");
         return 1;
     }
-    printf("[exchange] line 0 pid %d, line 1 pid %d\n", L[0].pid, L[1].pid);
+    dmchan = getenv("HSF_DMCHAN") ? 1 : 0;
+    for (int i = 0; i < NLINES; i++) { dmf_init(&enc[i]); dmf_init(&dec[i]); }
+    printf("[exchange] line 0 pid %d, line 1 pid %d%s\n", L[0].pid, L[1].pid,
+           dmchan ? "  [audio via D-modem 8 kHz channel]" : "");
     fflush(stdout);
 
     int16_t tx[NLINES][LINK_BLOCK_SAMPLES];
@@ -194,7 +212,18 @@ int exchange_run(const char *self, int max_blocks)
             }
 
             if (L[i].offhook && L[peer].offhook) {
-                memcpy(rx[i], L[peer].last, sizeof(rx[i]));       /* connected */
+                if (dmchan) {
+                    /* peer transmit -> 8 kHz frames -> our receive */
+                    uint8_t fr[DMF_FRAME_BYTES];
+                    dmf_push_block(&enc[peer], L[peer].last, LINK_BLOCK_SAMPLES);
+                    while (dmf_take_frame(&enc[peer], fr)) {
+                        dmf_push_frame(&dec[i], fr);
+                        dm_frames++;
+                    }
+                    dmf_pull_block(&dec[i], rx[i], LINK_BLOCK_SAMPLES);
+                } else {
+                    memcpy(rx[i], L[peer].last, sizeof(rx[i]));   /* connected */
+                }
             } else if (L[i].offhook && !L[i].dialled) {
                 gen_dialtone(&L[i], rx[i], LINK_BLOCK_SAMPLES);   /* dial tone */
             } else {
@@ -221,6 +250,9 @@ int exchange_run(const char *self, int max_blocks)
 
     printf("[exchange] %lu blocks relayed; rings sent: %lu / %lu\n",
            blocks, L[0].rings, L[1].rings);
+    if (dmchan)
+        printf("[exchange] D-modem channel: %lu frames, underruns %lu / %lu\n",
+               dm_frames, dec[0].underruns, dec[1].underruns);
     for (int i = 0; i < NLINES; i++) {
         close(L[i].audio);
         close(L[i].ctl);
