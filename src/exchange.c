@@ -31,6 +31,7 @@
 
 #include "link.h"
 #include "dmframe.h"
+#include "g711.h"
 #include "exchange.h"
 
 #define NLINES 2
@@ -72,6 +73,16 @@ static volatile sig_atomic_t stop;
  * exactly the same limit.
  */
 static int dmchan;
+/*
+ * Optional G.711 companding at the channel boundary, HSF_COMPAND=alaw|ulaw.
+ *
+ * This is what an exchange line card really did: sample at 8 ksps and quantise
+ * to 8 logarithmic bits for a 64 kbit/s trunk. Applied to the frame payload --
+ * one encode/decode per direction, which is one pass through a line card --
+ * and NOT to our socket link, which stays linear because that is what
+ * D-modem's socket_frame carries.
+ */
+static int compand;
 static struct dmframe enc[NLINES], dec[NLINES];
 static unsigned long dm_frames;
 
@@ -149,9 +160,16 @@ int exchange_run(const char *self, int max_blocks)
         return 1;
     }
     dmchan = getenv("HSF_DMCHAN") ? 1 : 0;
+    {
+        const char *c = getenv("HSF_COMPAND");
+        compand = (c && !strcmp(c, "alaw")) ? G711_ALAW
+                : (c && !strcmp(c, "ulaw")) ? G711_ULAW : G711_NONE;
+    }
     for (int i = 0; i < NLINES; i++) { dmf_init(&enc[i]); dmf_init(&dec[i]); }
     printf("[exchange] line 0 pid %d, line 1 pid %d%s\n", L[0].pid, L[1].pid,
-           dmchan ? "  [audio via D-modem 8 kHz channel]" : "");
+           dmchan ? (compand == G711_ALAW ? "  [8 kHz channel, G.711 A-law]"
+                   : compand == G711_ULAW ? "  [8 kHz channel, G.711 mu-law]"
+                                          : "  [8 kHz channel, linear]") : "");
     fflush(stdout);
 
     int16_t tx[NLINES][LINK_BLOCK_SAMPLES];
@@ -217,6 +235,9 @@ int exchange_run(const char *self, int max_blocks)
                     uint8_t fr[DMF_FRAME_BYTES];
                     dmf_push_block(&enc[peer], L[peer].last, LINK_BLOCK_SAMPLES);
                     while (dmf_take_frame(&enc[peer], fr)) {
+                        if (compand)
+                            g711_roundtrip((int16_t *)(fr + 4), DMF_FRAME_8K,
+                                           compand);
                         dmf_push_frame(&dec[i], fr);
                         dm_frames++;
                     }
