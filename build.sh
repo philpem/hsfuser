@@ -44,7 +44,14 @@ for m in $MODULES; do
 
     comm -23 "$OBJ/$m.allglob" "$OBJ/$m.keep" > "$OBJ/$m.local"
 
-    objcopy --localize-symbols="$OBJ/$m.local" \
+    # dbgscr_mod's SCR trace is switched on by a module parameter, which
+    # insmod used to patch by name. We link statically, so expose the symbol
+    # and let the harness set it before calling init.
+    extra=()
+    if [ "$m" = "dbgscr_mod" ]; then
+        extra=(--globalize-symbol=scr_file_name --globalize-symbol=scr_active)
+    fi
+    objcopy "${extra[@]}" --localize-symbols="$OBJ/$m.local" \
             --redefine-sym "init_module=hsf_init_$m" \
             --redefine-sym "cleanup_module=hsf_cleanup_$m" \
             "$src" "$dst"

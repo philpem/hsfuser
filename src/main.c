@@ -33,6 +33,11 @@ void *DevMgrGetInterface(void);
 void *ConfigMgrGetInterface(void);
 void *MemMgrGetInterface(void);
 
+/* dbgscr_mod module parameters, globalised by build.sh. The SCR trace is the
+ * driver's own internal diagnostic stream; insmod used to set the filename. */
+extern char *scr_file_name;
+extern int   scr_active;
+
 void hsf_fake_current_init(void);
 void hsf_time_init(void);
 void hsf_time_tick(void);
@@ -126,6 +131,10 @@ int main(int argc, char **argv)
     printf("===============\n\n");
 
     hwloop_trace = getenv("HSF_TRACE") ? 1 : 0;
+    if (getenv("HSF_SCR")) {
+        scr_file_name = getenv("HSF_SCR");
+        printf("SCR trace -> %s\n", scr_file_name);
+    }
     hsf_fake_current_init();
     hsf_time_init();
     hsf_time_tick();
