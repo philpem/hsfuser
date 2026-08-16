@@ -80,4 +80,13 @@ gcc -m32 -g -no-pie -o "$TOP/build/hsfuser" \
     $(for m in $MODULES; do echo "$OBJ/$m.o"; done) \
     -Wl,--no-as-needed -lm -lpthread
 
+gcc $CFLAGS -c "$TOP/src/resample.c" -o "$OBJ/resample.o"
+gcc $CFLAGS -c "$TOP/src/dmframe.c"  -o "$OBJ/dmframe.o"
+
+echo "== self-tests =="
+gcc -m32 -O2 -o "$TOP/build/t_resample" "$TOP/tools/t_resample.c" \
+    "$TOP/src/resample.c" -lm
+gcc -m32 -O2 -o "$TOP/build/t_dmframe"  "$TOP/tools/t_dmframe.c" \
+    "$TOP/src/dmframe.c" "$TOP/src/resample.c" -lm
+
 echo "== done: $TOP/build/hsfuser =="

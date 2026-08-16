@@ -1,0 +1,114 @@
+/*
+ * dmframe.c - D-modem socket_frame codec and rate/framing adapter.
+ *
+ * Bridges our engine's stream (S16LE mono, 16000 Hz, 128-sample blocks) to the
+ * D-modem fork's channel (S16LE mono, 8000 Hz, 160-sample frames inside a
+ * 324-byte typed frame).
+ *
+ * The two framings do not divide into one another -- 20 ms is 2.5 of our
+ * blocks -- so each direction carries a small FIFO and emits whenever enough
+ * has accumulated. They do close exactly at 40 ms (5 blocks = 2 frames), so
+ * the FIFOs stay bounded and nothing accumulates over time.
+ *
+ * Wire layout, verified by compiling the fork's own header in both -m32 and
+ * -m64 (sizeof == 324, data at offset 4 in both):
+ *
+ *     struct socket_frame {
+ *         enum socket_frame_types type;   // 4 bytes: AUDIO=0, VOLUME=1, SIP_INFO=2
+ *         union {
+ *             char  audio[320];           // 160 samples S16LE @ 8000 Hz
+ *             int   volume;
+ *             char  sip[256];
+ *         } data;                         // 320 bytes
+ *     };
+ *
+ * VOLUME is the AT L monitor-speaker setting and drives only local loudspeaker
+ * ports -- it is NOT channel gain, and using it as such would be wrong.
+ */
+#define _GNU_SOURCE
+#include <string.h>
+
+#include "dmframe.h"
+
+void dmf_init(struct dmframe *d)
+{
+    memset(d, 0, sizeof(*d));
+    resample_init(&d->down);
+    resample_init(&d->up);
+}
+
+/* ---- our engine -> the channel ------------------------------------------ */
+
+void dmf_push_block(struct dmframe *d, const int16_t *blk16k, int n)
+{
+    int16_t tmp[DMF_BLOCK_16K];
+    if (n > DMF_BLOCK_16K) n = DMF_BLOCK_16K;
+    int got = resample_down(&d->down, blk16k, n, tmp);
+    for (int i = 0; i < got && d->tx_n < DMF_FIFO; i++)
+        d->tx[d->tx_n++] = tmp[i];
+}
+
+int dmf_take_frame(struct dmframe *d, uint8_t *frame324)
+{
+    if (d->tx_n < DMF_FRAME_8K) return 0;
+
+    uint32_t type = DMF_TYPE_AUDIO;
+    memcpy(frame324, &type, 4);
+    memcpy(frame324 + 4, d->tx, DMF_FRAME_8K * 2);
+    memset(frame324 + 4 + DMF_FRAME_8K * 2, 0,
+           DMF_FRAME_BYTES - 4 - DMF_FRAME_8K * 2);
+
+    d->tx_n -= DMF_FRAME_8K;
+    memmove(d->tx, d->tx + DMF_FRAME_8K, (size_t)d->tx_n * 2);
+    return 1;
+}
+
+/* ---- the channel -> our engine ------------------------------------------ */
+
+int dmf_push_frame(struct dmframe *d, const uint8_t *frame324)
+{
+    uint32_t type;
+    memcpy(&type, frame324, 4);
+    if (type != DMF_TYPE_AUDIO)
+        return 0;              /* VOLUME / SIP_INFO are not audio; ignore here */
+
+    int16_t in8k[DMF_FRAME_8K];
+    memcpy(in8k, frame324 + 4, DMF_FRAME_8K * 2);
+
+    int16_t tmp[DMF_FRAME_8K * 2];
+    int got = resample_up(&d->up, in8k, DMF_FRAME_8K, tmp);
+    for (int i = 0; i < got && d->rx_n < DMF_FIFO; i++)
+        d->rx[d->rx_n++] = tmp[i];
+    return 1;
+}
+
+int dmf_pull_block(struct dmframe *d, int16_t *blk16k, int n)
+{
+    if (n > DMF_BLOCK_16K) n = DMF_BLOCK_16K;
+    if (d->rx_n < n) {
+        /* Underrun: hand the engine silence rather than stale audio. A modem
+         * treats a repeated block as a real signal and will chase it. */
+        memset(blk16k, 0, (size_t)n * 2);
+        d->underruns++;
+        return 0;
+    }
+    memcpy(blk16k, d->rx, (size_t)n * 2);
+    d->rx_n -= n;
+    memmove(d->rx, d->rx + n, (size_t)d->rx_n * 2);
+    return 1;
+}
+
+void dmf_make_volume(uint8_t *frame324, int value)
+{
+    uint32_t type = DMF_TYPE_VOLUME;
+    memset(frame324, 0, DMF_FRAME_BYTES);
+    memcpy(frame324, &type, 4);
+    memcpy(frame324 + 4, &value, sizeof(value));
+}
+
+int dmf_frame_type(const uint8_t *frame324)
+{
+    uint32_t type;
+    memcpy(&type, frame324, 4);
+    return (int)type;
+}
