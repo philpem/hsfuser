@@ -20,12 +20,34 @@
 /* 40 ms closes exactly (5 blocks = 2 frames); this is generous headroom. */
 #define DMF_FIFO          2048
 
+/*
+ * Slack held in the receive FIFO before delivery starts, in 16 kHz samples.
+ *
+ * Six blocks = 48 ms one-way, chosen by measurement rather than taste. With
+ * throughput over the 8 kHz channel as the metric (16 kHz direct = 31578 bps
+ * for comparison):
+ *
+ *     1 block  ( 8 ms)  25908 bps
+ *     3 blocks (24 ms)  15766 bps
+ *     6 blocks (48 ms)  31525 bps   <-- full rate
+ *    12 blocks (96 ms)  31520 bps   no further gain
+ *
+ * Below six the FIFO still touches bottom against the 40 ms framing period and
+ * the resulting dropouts cost throughput to V.42 retransmission. Above six
+ * buys nothing and only adds delay. 48 ms is unremarkable for a telephone
+ * network in any case.
+ */
+#define DMF_PREFILL       (6 * DMF_BLOCK_16K)
+
 struct dmframe {
     struct resampler down, up;
     int16_t  tx[DMF_FIFO];  int tx_n;    /* 8 kHz, awaiting frame assembly   */
     int16_t  rx[DMF_FIFO];  int rx_n;    /* 16 kHz, awaiting the engine      */
+    int  primed;
     unsigned long underruns;
 };
+
+extern int dmf_prefill;   /* 16 kHz samples; HSF_PREFILL sets it in blocks */
 
 void dmf_init(struct dmframe *d);
 

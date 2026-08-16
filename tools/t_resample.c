@@ -30,8 +30,10 @@ int main(void)
         { 1000, "mid"                },
         { 2400, "V.22bis carrier"    },
         { 3000, "upper voiceband"    },
-        { 3400, "V.34 upper edge"    },
+        { 3400, ""                   },
         { 3600, ""                   },
+        { 3674, "V.34 3429-baud edge"},
+        { 3800, ""                   },
         { 4000, "Nyquist @8k"        },
         { 4400, "first alias region" },
         { 5000, ""                   },
@@ -44,16 +46,23 @@ int main(void)
     }
     printf("\n");
 
+    char buf[80];
+
     /* Passband must be reasonably flat where the modem lives. */
     double p300 = 20*log10(resample_response(300));
     double p3000 = 20*log10(resample_response(3000));
     check("passband 300-3000 Hz within 1 dB",
           fabs(p300) < 1.0 && fabs(p3000) < 1.0, "");
 
+    /* The point of the exercise: V.34 at 3429 baud reaches 3673.5 Hz, so the
+     * passband has to still be flat there or 33600 cannot be carried. */
+    double p3674 = 20*log10(resample_response(3673.5));
+    snprintf(buf, sizeof(buf), "(%.2f dB)", p3674);
+    check("flat at 3673 Hz (V.34 3429-baud upper edge)", fabs(p3674) < 1.0, buf);
+
     /* Stopband must actually stop, or aliasing lands back in the passband. */
     double s4400 = 20*log10(resample_response(4400));
     double s5000 = 20*log10(resample_response(5000));
-    char buf[64];
     snprintf(buf, sizeof(buf), "(%.1f dB @4400, %.1f dB @5000)", s4400, s5000);
     check("stopband >= 40 dB down above 4400 Hz",
           s4400 < -40.0 && s5000 < -40.0, buf);

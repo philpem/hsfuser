@@ -3,12 +3,16 @@
 
 #include <stdint.h>
 
-#define RESAMPLE_MAXTAPS 127
+#define RESAMPLE_MAXTAPS 401
 
 struct resampler {
     double hist[RESAMPLE_MAXTAPS];
     int    pos;
 };
+
+/* Filter profile. Defaults model an exchange line card: flat to 3700 Hz,
+ * stopped by 4050 Hz, 80 dB. Call before resample_init. */
+void resample_configure(int taps, double pass_hz, double stop_hz, double atten_db);
 
 void resample_init(struct resampler *r);
 

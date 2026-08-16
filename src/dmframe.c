@@ -28,10 +28,16 @@
 #define _GNU_SOURCE
 #include <string.h>
 
+#include <stdlib.h>
+
 #include "dmframe.h"
+
+int dmf_prefill = DMF_PREFILL;
 
 void dmf_init(struct dmframe *d)
 {
+    const char *e = getenv("HSF_PREFILL");
+    if (e) dmf_prefill = atoi(e) * DMF_BLOCK_16K;   /* in blocks */
     memset(d, 0, sizeof(*d));
     resample_init(&d->down);
     resample_init(&d->up);
@@ -85,6 +91,33 @@ int dmf_push_frame(struct dmframe *d, const uint8_t *frame324)
 int dmf_pull_block(struct dmframe *d, int16_t *blk16k, int n)
 {
     if (n > DMF_BLOCK_16K) n = DMF_BLOCK_16K;
+
+    /*
+     * Prefill before delivering anything.
+     *
+     * In and out are exactly rate-matched -- 5 blocks out per 2 frames in --
+     * so with no buffer the FIFO drains to precisely zero once per 40 ms
+     * period and rides there with no margin at all:
+     *
+     *     rx_n:  192, 64, 256, 128, 0, 192, 64, 256, 128, 0 ...
+     *
+     * Any jitter then underruns and injects silence into the middle of a
+     * carrier, which the far end takes as symbol errors. The link stays up and
+     * the data still arrives, because V.42 retransmits -- so the symptom is
+     * not corruption but roughly half the negotiated throughput, which is
+     * exactly what was measured.
+     *
+     * Holding DMF_PREFILL of slack costs that much one-way latency and makes
+     * the FIFO oscillate above zero instead of touching it.
+     */
+    if (!d->primed) {
+        if (d->rx_n < dmf_prefill) {
+            memset(blk16k, 0, (size_t)n * 2);
+            return 0;               /* priming, not an underrun */
+        }
+        d->primed = 1;
+    }
+
     if (d->rx_n < n) {
         /* Underrun: hand the engine silence rather than stale audio. A modem
          * treats a repeated block as a real signal and will chase it. */

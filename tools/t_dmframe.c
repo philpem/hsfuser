@@ -58,7 +58,7 @@ int main(void)
     enum { NB = 100 };
     static int16_t out[DMF_BLOCK_16K];
     double pin = 0, pout = 0;
-    int got_blocks = 0, underruns_before_flow = 0;
+    int got_blocks = 0, primed_at = -1;
     for (int b = 0; b < NB; b++) {
         int16_t in[DMF_BLOCK_16K];
         for (int i = 0; i < DMF_BLOCK_16K; i++) {
@@ -69,16 +69,32 @@ int main(void)
         dmf_push_block(&d, in, DMF_BLOCK_16K);
         while (dmf_take_frame(&d, f)) dmf_push_frame(&e, f);
         if (dmf_pull_block(&e, out, DMF_BLOCK_16K)) {
+            if (primed_at < 0) primed_at = b;
             got_blocks++;
             if (b > NB/2)
                 for (int i = 0; i < DMF_BLOCK_16K; i++) {
                     double a = fabs((double)out[i]); if (a > pout) pout = a;
                 }
-        } else if (got_blocks == 0) underruns_before_flow++;
+        }
     }
-    snprintf(buf, sizeof(buf), "(%d of %d blocks, %d startup underruns)",
-             got_blocks, NB, underruns_before_flow);
-    check("round trip delivers blocks once primed", got_blocks > NB - 6, buf);
+
+    /*
+     * The property that matters is not how many blocks arrive -- prefill
+     * deliberately withholds some at the start -- but that NOTHING is dropped
+     * once flowing. A mid-stream underrun injects silence into a live carrier
+     * and costs throughput to V.42 retransmission, which is what the prefill
+     * exists to prevent.
+     */
+    snprintf(buf, sizeof(buf), "(primed at block %d, %d delivered)",
+             primed_at, got_blocks);
+    check("delivery starts once primed", primed_at >= 0 && got_blocks > 0, buf);
+
+    snprintf(buf, sizeof(buf), "(%lu after priming)", e.underruns);
+    check("no underruns after priming", e.underruns == 0, buf);
+
+    int expected = NB - primed_at;
+    snprintf(buf, sizeof(buf), "(%d of %d possible)", got_blocks, expected);
+    check("every block after priming is delivered", got_blocks == expected, buf);
 
     double db = 20.0 * log10(pout / pin);
     snprintf(buf, sizeof(buf), "(%.2f dB)", db);
