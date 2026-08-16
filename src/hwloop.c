@@ -1,0 +1,314 @@
+/*
+ * hwloop.c - synthetic hardware backend replacing mod_basic2.o.
+ *
+ * Exports GetBasic2Funcs(), returning the same 24-entry HW_* vtable the real
+ * PCI hardware module published, but backed by ordinary memory and a software
+ * tick instead of a Conexant codec and DMA engine.
+ *
+ * Contract (see docs/sample-pump-contract.md):
+ *   - four free-running circular rings of ringSamples x int16
+ *     (Rx Line, Tx Line, Rx Voice, Tx Voice)
+ *   - the engine is interrupted every blockSamples samples
+ *   - 16 kHz, S16_LE, mono => 128 samples = 8.000 ms
+ *   - HW_Init fills each MEM_BUFFER_PAIR's +0 (physical) and +4 (virtual);
+ *     the caller writes only +12
+ */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+#include "hwloop.h"
+
+/* --------------------------------------------------------------- types */
+
+typedef struct {
+    uint32_t  PhysAddr;      /* +0  physical address of the ring          */
+    uint16_t *pBuffer;       /* +4  virtual address of the same ring      */
+    uint32_t  unknown;       /* +8  never referenced by the 2000 driver   */
+    void    (*pCallback)(void); /* +12 written by the caller, not by us   */
+} MEM_BUFFER_PAIR;
+
+typedef void (*samples_cb_t)(void *ctx, unsigned short nLine,
+                             unsigned short nVoice, int flag);
+typedef void (*status_cb_t)(void *ctx, int status, int a, int b);
+
+struct hwloop {
+    /* saved from HW_Init */
+    samples_cb_t  samples;
+    status_cb_t   status;
+    void         *ctx;
+    unsigned      blockSamples;    /* 128  */
+    unsigned      ringSamples;     /* 1024 */
+
+    uint16_t *rxLine, *txLine, *rxVoice, *txVoice;
+
+    unsigned  cursor;              /* sample index into the rings */
+    int       inited;
+    int       irq_hooked;
+    int       irq_enabled;
+
+    /* DAA / call state */
+    int       offhook;
+    unsigned  daa_relay;
+};
+
+static struct hwloop *g_instances[HWLOOP_MAX_INSTANCES];
+static int            g_ninstances;
+
+int hwloop_trace = 0;
+#define T(fmt, ...) do { if (hwloop_trace) \
+    fprintf(stderr, "[hw] " fmt "\n", ##__VA_ARGS__); } while (0)
+
+/* The transport hook: supplied by the harness. Called once per tick with the
+ * block the engine just produced, and asked to provide the block it will
+ * consume next. */
+static hwloop_transport_fn g_transport;
+static void               *g_transport_ctx;
+
+void hwloop_set_transport(hwloop_transport_fn fn, void *ctx)
+{
+    g_transport = fn;
+    g_transport_ctx = ctx;
+}
+
+/* ------------------------------------------------------- the HW_* vtable */
+
+static void *HW_Create(void)
+{
+    struct hwloop *h = calloc(1, sizeof(*h));
+    if (g_ninstances < HWLOOP_MAX_INSTANCES)
+        g_instances[g_ninstances++] = h;
+    T("Create -> %p", (void *)h);
+    return h;
+}
+
+static void HW_Destroy(void *self)
+{
+    struct hwloop *h = self;
+    if (!h) return;
+    free(h->rxLine); free(h->txLine); free(h->rxVoice); free(h->txVoice);
+    free(h);
+}
+
+static int HW_HookInterrupt(void *self)
+{
+    struct hwloop *h = self;
+    if (h) h->irq_hooked = 1;
+    T("HookInterrupt");
+    return 1;
+}
+
+static int HW_UnhookInterrupt(void *self)
+{
+    struct hwloop *h = self;
+    if (h) h->irq_hooked = 0;
+    return 1;
+}
+
+static int HW_Init(void *self,
+                   unsigned short blockSamples,
+                   samples_cb_t samplesCb,
+                   status_cb_t statusCb,
+                   MEM_BUFFER_PAIR *rxLine,
+                   MEM_BUFFER_PAIR *txLine,
+                   MEM_BUFFER_PAIR *rxVoice,
+                   MEM_BUFFER_PAIR *txVoice,
+                   unsigned short ringSamples,
+                   unsigned long a10,
+                   void *boardParams,
+                   unsigned long a12,
+                   void *ctx)
+{
+    struct hwloop *h = self;
+    (void)a10; (void)a12; (void)boardParams;
+
+    if (!h) return 0;
+
+    h->samples      = samplesCb;
+    h->status       = statusCb;
+    h->ctx          = ctx;
+    h->blockSamples = blockSamples ? blockSamples : 128;
+    h->ringSamples  = ringSamples  ? ringSamples  : 1024;
+
+    T("Init blk=%u ring=%u samplesCb=%p statusCb=%p ctx=%p",
+      h->blockSamples, h->ringSamples, (void *)samplesCb, (void *)statusCb, ctx);
+
+    size_t bytes = (size_t)h->ringSamples * sizeof(uint16_t);
+
+    struct { MEM_BUFFER_PAIR *pair; uint16_t **slot; const char *name; } map[] = {
+        { rxLine,  &h->rxLine,  "Rx Line"  },
+        { txLine,  &h->txLine,  "Tx Line"  },
+        { rxVoice, &h->rxVoice, "Rx Voice" },
+        { txVoice, &h->txVoice, "Tx Voice" },
+    };
+
+    for (unsigned i = 0; i < 4; i++) {
+        if (!map[i].pair) continue;
+        uint16_t *buf = NULL;
+        if (posix_memalign((void **)&buf, 4096, bytes) != 0 || !buf) {
+            fprintf(stderr, "[hw] Init: cannot allocate %s ring\n", map[i].name);
+            return 0;
+        }
+        memset(buf, 0, bytes);
+        *map[i].slot = buf;
+        /* No IOMMU here: the "physical" address is just the pointer. Nothing
+         * but real DMA hardware ever reads +0. */
+        map[i].pair->PhysAddr = (uint32_t)(uintptr_t)buf;
+        map[i].pair->pBuffer  = buf;
+        T("  %-8s ring @ %p (%zu bytes)", map[i].name, (void *)buf, bytes);
+    }
+
+    h->cursor = 0;
+    h->inited = 1;
+    return 1;    /* DevMgr_Open checks for exactly 1 */
+}
+
+static int HW_ModemMonitor(void *self, unsigned long code, void *a, void *b)
+{ (void)self; (void)a; (void)b; T("ModemMonitor code=%lu", code); return 1; }
+
+static int HW_ModemControl(void *self, unsigned long code, void *a, void *b)
+{ (void)self; (void)a; (void)b; T("ModemControl code=%lu", code); return 1; }
+
+static int HW_ModemConfigure(void *self, unsigned long code, void *a, void *b)
+{ (void)self; (void)a; (void)b; T("ModemConfigure code=%lu", code); return 1; }
+
+static int HW_EnableInterrupts(void *self)
+{
+    struct hwloop *h = self;
+    if (h) h->irq_enabled = 1;
+    T("EnableInterrupts");
+    return 1;
+}
+
+static int HW_DisableInterrupts(void *self)
+{
+    struct hwloop *h = self;
+    if (h) h->irq_enabled = 0;
+    T("DisableInterrupts");
+    return 1;
+}
+
+static int HW_SetSpeakerVolume(void *self, unsigned long vol)
+{ (void)self; T("SetSpeakerVolume %lu", vol); return 1; }
+
+static int HW_Sleep(void *self)  { (void)self; return 1; }
+static int HW_Wakeup(void *self) { (void)self; return 1; }
+
+static int HW_SetExternalSpeaker(void *self, int on)
+{ (void)self; (void)on; return 1; }
+
+static int HW_SetDAARelay(void *self, int code, unsigned long arg)
+{
+    struct hwloop *h = self;
+    if (h) {
+        h->daa_relay = (unsigned)code;
+        /* Relay code semantics are not yet decoded; log so the off-hook
+         * transition can be identified from a real call attempt. */
+    }
+    T("SetDAARelay code=%d arg=%lu", code, arg);
+    return 1;
+}
+
+static int HW_GetDAARelay(void *self, int gpio)
+{
+    struct hwloop *h = self;
+    (void)gpio;
+    return h ? (int)h->daa_relay : 0;
+}
+
+static int HW_SetD3(void *self, int i)        { (void)self; (void)i; return 1; }
+static int HW_SetACPIState(void *self, unsigned long s) { (void)self; (void)s; return 1; }
+static int HW_ArmWakeOnRing(void *self, int i){ (void)self; (void)i; return 1; }
+
+static int HW_BufferSwitch(void *self, short s)
+{
+    /* Not a buffer switch: in the original this quantised a sample delay and
+     * was gated on a field only ever set to zero. No-op. */
+    (void)self; (void)s;
+    return 1;
+}
+
+static int HW_Mute(void *self, unsigned long m) { (void)self; (void)m; return 1; }
+static int HW_ConnectHandset(void *self, int a, int b)
+{ (void)self; (void)a; (void)b; return 1; }
+
+static int HW_VoiceChannelsSupported(void *self, void *a, void *b)
+{
+    /* Report no voice channels: the PoC only needs the line path. */
+    (void)self; (void)a; (void)b;
+    T("VoiceChannelsSupported -> 0");
+    return 0;
+}
+
+static int HW_SetMemoryAllocator(void *alloc, void *self, void *freefn)
+{ (void)alloc; (void)self; (void)freefn; return 1; }
+
+/* Order is the ExportFunctions table recovered from mod_basic2.o .data+0x20. */
+static void *ExportFunctions[24] = {
+    (void *)HW_Create,                 /*  0 */
+    (void *)HW_Destroy,                /*  1 */
+    (void *)HW_HookInterrupt,          /*  2 */
+    (void *)HW_UnhookInterrupt,        /*  3 */
+    (void *)HW_Init,                   /*  4 */
+    (void *)HW_ModemMonitor,           /*  5 */
+    (void *)HW_ModemControl,           /*  6 */
+    (void *)HW_ModemConfigure,         /*  7 */
+    (void *)HW_EnableInterrupts,       /*  8 */
+    (void *)HW_DisableInterrupts,      /*  9 */
+    (void *)HW_SetSpeakerVolume,       /* 10 */
+    (void *)HW_Sleep,                  /* 11 */
+    (void *)HW_Wakeup,                 /* 12 */
+    (void *)HW_SetExternalSpeaker,     /* 13 */
+    (void *)HW_SetDAARelay,            /* 14 */
+    (void *)HW_GetDAARelay,            /* 15 */
+    (void *)HW_SetD3,                  /* 16 */
+    (void *)HW_SetACPIState,           /* 17 */
+    (void *)HW_ArmWakeOnRing,          /* 18 */
+    (void *)HW_BufferSwitch,           /* 19 */
+    (void *)HW_Mute,                   /* 20 */
+    (void *)HW_ConnectHandset,         /* 21 */
+    (void *)HW_VoiceChannelsSupported, /* 22 */
+    (void *)HW_SetMemoryAllocator,     /* 23 */
+};
+
+void *GetBasic2Funcs(void)
+{
+    return ExportFunctions;
+}
+
+/* ------------------------------------------------------------- the tick */
+
+void hwloop_tick(void)
+{
+    for (int i = 0; i < g_ninstances; i++) {
+        struct hwloop *h = g_instances[i];
+        if (!h || !h->inited || !h->samples) continue;
+
+        unsigned n    = h->blockSamples;
+        unsigned ring = h->ringSamples;
+        unsigned pos  = h->cursor % ring;
+
+        /* Hand the just-produced Tx block to the transport, and let it fill
+         * the Rx block we are about to present to the engine. The rings are
+         * circular and a block never straddles the end when ring % block == 0.
+         */
+        if (g_transport && h->txLine && h->rxLine)
+            g_transport(g_transport_ctx, i,
+                        h->txLine + pos, h->rxLine + pos, n);
+
+        h->cursor = (h->cursor + n) % ring;
+
+        /* One call per interrupt: (ctx, nLineSamples, nVoiceSamples, 0) */
+        h->samples(h->ctx, (unsigned short)n, 0, 0);
+    }
+}
+
+int hwloop_instance_count(void) { return g_ninstances; }
+
+int hwloop_is_running(int idx)
+{
+    if (idx < 0 || idx >= g_ninstances || !g_instances[idx]) return 0;
+    return g_instances[idx]->inited;
+}

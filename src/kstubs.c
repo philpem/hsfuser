@@ -14,6 +14,9 @@
 #include <stdint.h>
 #include <time.h>
 #include <sys/time.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <fcntl.h>
 
 int  hsf_trace_enabled = 1;
 
@@ -252,10 +255,43 @@ void __put_user_4(void) { UNIMPL("__put_user_4"); }
 
 /* --------------------------------------------------------- files */
 
+/*
+ * The driver opens absolute paths (e.g. the hard-coded "/root/test.dat" debug
+ * file). Redirect everything under a sandbox so we neither need root nor
+ * scribble outside the build tree. HSFUSER_ROOT overrides the default.
+ */
+static void sandbox_path(const char *name, char *out, size_t outsz)
+{
+    const char *root = getenv("HSFUSER_ROOT");
+    if (!root) root = "build/root";
+    snprintf(out, outsz, "%s%s", root, name[0] == '/' ? name : "/");
+    if (name[0] != '/')
+        snprintf(out, outsz, "%s/%s", root, name);
+
+    /* create parent directories as needed */
+    for (char *p = out + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            mkdir(out, 0755);
+            *p = '/';
+        }
+    }
+}
+
 void *filp_open(const char *name, int flags, int mode)
 {
-    TRACE("filp_open(\"%s\", %d, %o)", name, flags, mode);
-    FILE *f = fopen(name, (flags & 1) ? "wb" : "rb");
+    char path[1024];
+    sandbox_path(name, path, sizeof(path));
+
+    /* Linux O_* values are the same ones the driver was compiled against. */
+    const char *fmode;
+    if (flags & O_CREAT)              fmode = (flags & O_APPEND) ? "a+b" : "w+b";
+    else if ((flags & O_ACCMODE) == O_RDONLY) fmode = "rb";
+    else                              fmode = "r+b";
+
+    FILE *f = fopen(path, fmode);
+    TRACE("filp_open(\"%s\" -> \"%s\", %#x, %o) = %p",
+          name, path, flags, mode, (void *)f);
     return f;
 }
 

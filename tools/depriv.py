@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""
+depriv.py - neutralise privileged instructions in the driver objects.
+
+The 2000 driver implements its critical sections as:
+
+    OSCriticalSectionAcquire:  pushf ; pop (%eax) ; cli
+    OSCriticalSectionRelease:  push (%eax) ; popf
+
+`cli` and `sti` are ring-0 only and fault with SIGSEGV in userspace. The
+harness drives the driver from a single thread, so interrupt masking is not
+needed for correctness here; we replace each with `nop`.
+
+If this harness ever becomes genuinely multi-threaded, these call sites need
+real locks instead -- patching to nop would then be silently wrong, so the
+count is reported on every build.
+
+Only true single-byte `cli`/`sti` opcodes are patched: the objdump text is
+parsed so that 0xfa/0xfb bytes occurring inside other instructions or in data
+are left alone.
+"""
+import re
+import subprocess
+import sys
+
+CLI, STI, NOP = 0xFA, 0xFB, 0x90
+
+
+def section_map(path):
+    """section name -> (vma, file offset, size)"""
+    out = subprocess.run(['objdump', '-h', path],
+                         capture_output=True, text=True).stdout
+    secs = {}
+    for m in re.finditer(
+            r'^\s*\d+\s+(\S+)\s+([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)',
+            out, re.M):
+        name, size, vma, _lma, off = m.groups()
+        secs[name] = (int(vma, 16), int(off, 16), int(size, 16))
+    return secs
+
+
+def find_privileged(path):
+    """Return [(section, vma, mnemonic)] for real cli/sti opcodes."""
+    out = subprocess.run(['objdump', '-d', path],
+                         capture_output=True, text=True).stdout
+    hits, sec = [], None
+    for line in out.splitlines():
+        m = re.match(r'^Disassembly of section (\S+):', line)
+        if m:
+            sec = m.group(1)
+            continue
+        m = re.match(r'^\s*([0-9a-f]+):\s+((?:[0-9a-f]{2} )+)\s*(\S+)', line)
+        if not m or sec is None:
+            continue
+        addr, raw, mnem = int(m.group(1), 16), m.group(2).split(), m.group(3)
+        if mnem in ('cli', 'sti') and len(raw) == 1 and int(raw[0], 16) in (CLI, STI):
+            hits.append((sec, addr, mnem))
+    return hits
+
+
+def patch(path):
+    secs = section_map(path)
+    hits = find_privileged(path)
+    if not hits:
+        return 0
+
+    with open(path, 'r+b') as f:
+        blob = bytearray(f.read())
+        for sec, vma, mnem in hits:
+            if sec not in secs:
+                print(f"  ! {path}: unknown section {sec}", file=sys.stderr)
+                continue
+            svma, soff, _ = secs[sec]
+            off = soff + (vma - svma)
+            cur = blob[off]
+            if cur not in (CLI, STI):
+                print(f"  ! {path}: expected cli/sti at {sec}+{vma:#x} "
+                      f"(file {off:#x}), found {cur:#04x} -- skipped",
+                      file=sys.stderr)
+                continue
+            blob[off] = NOP
+        f.seek(0)
+        f.write(blob)
+    return len(hits)
+
+
+#
+# Whole functions to replace with an immediate return.
+#
+# OSFloatPrefix/OSFloatSuffix are the kernel FPU-state save/restore pair. They
+# do `cli`, read CR0, `clts`, and fnsave 200 bytes of x87 state. None of that is
+# either possible or necessary in userspace -- the kernel already preserves FPU
+# state per thread across context switches. Patching the privileged instructions
+# individually would leave the function reading garbage into a state buffer and
+# restoring it, so the whole pair goes.
+#
+#   'ret0' -> xor %eax,%eax ; ret     (callee-clean not needed: cdecl)
+#   'ret'  -> ret
+#
+STUB_FUNCS = {
+    'OSFloatPrefix': 'ret0',
+    'OSFloatSuffix': 'ret',
+}
+
+STUB_CODE = {'ret0': bytes((0x31, 0xC0, 0xC3)), 'ret': bytes((0xC3,))}
+
+
+def symbol_offsets(path):
+    """name -> (section, vma) for defined .text symbols"""
+    out = subprocess.run(['nm', '-f', 'sysv', '--defined-only', path],
+                         capture_output=True, text=True).stdout
+    syms = {}
+    for line in out.splitlines():
+        parts = [x.strip() for x in line.split('|')]
+        if len(parts) > 6 and parts[6].startswith('.text'):
+            try:
+                syms[parts[0]] = (parts[6].split()[0], int(parts[1], 16))
+            except (ValueError, IndexError):
+                pass
+    return syms
+
+
+def stub(path):
+    secs = section_map(path)
+    syms = symbol_offsets(path)
+    done = []
+    with open(path, 'r+b') as f:
+        blob = bytearray(f.read())
+        for name, mode in STUB_FUNCS.items():
+            if name not in syms:
+                continue
+            sec, vma = syms[name]
+            if sec not in secs:
+                continue
+            svma, soff, _ = secs[sec]
+            off = soff + (vma - svma)
+            code = STUB_CODE[mode]
+            blob[off:off + len(code)] = code
+            done.append(name)
+        f.seek(0)
+        f.write(blob)
+    return done
+
+
+if __name__ == '__main__':
+    total = 0
+    for p in sys.argv[1:]:
+        n = patch(p)
+        total += n
+        if n:
+            print(f"   {p.split('/')[-1]:<20} {n} privileged insn(s) -> nop")
+        s = stub(p)
+        if s:
+            print(f"   {p.split('/')[-1]:<20} stubbed {', '.join(s)}")
+    print(f"   total: {total} privileged instruction(s) neutralised")
