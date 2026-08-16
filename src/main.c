@@ -237,6 +237,11 @@ int main(int argc, char **argv)
         static const char *init_originate[] = { "ATE0\r", "ATM0\r", NULL, "ATX3\r",   NULL };
         init_answer[2] = wcmd;
         init_originate[2] = wcmd;
+
+        /* With no control channel there is no exchange to ring us, so the
+         * answering side has to be told to answer explicitly instead of
+         * relying on ATS0=1 plus a RING that will never arrive. */
+        if (getenv("HSF_NOCTL")) init_answer[3] = "ATA\r";
         const char **init = (strcmp(role, "answer") == 0) ? init_answer
                                                           : init_originate;
         int init_i = 0;

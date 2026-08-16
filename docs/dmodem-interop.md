@@ -1,5 +1,21 @@
 # D-modem audio-channel interop
 
+> **Path note (2026-08-16).** `/home/philpem/dev/D-Modem-fork` no longer exists;
+> it was consolidated into `/home/philpem/dev/sip-D-modem/d-modem/` after this
+> document was written. That repo now contains **two** `slmodemd/` directories
+> and only one is the fork's. The disambiguating test:
+>
+> ```sh
+> grep -c SIP_RATE d-modem/slmodemd/modem.h   # 2 -> the fork's, use this
+> grep -c SIP_RATE slmodemd/modem.h           # 0 -> the reconstruction's
+> ```
+>
+> Note also that `chancall.sh` defaults `SLMODEMD` to the *reconstruction*, so
+> set it explicitly. Paths below that say `D-Modem-fork` should be read as
+> `sip-D-modem/d-modem`.
+
+
+
 What an hsfuser process has to do, byte for byte and frame for frame, to sit on
 the same audio socket as D-modem and the testbench's channel model.
 

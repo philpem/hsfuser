@@ -45,6 +45,8 @@ static int g_ctl_fd   = -1;
 static int g_offhook  = -1;      /* last state reported, -1 = never */
 static int g_dead;
 static int g_mode = MODEMLINK_RAW;
+/* HSF_NOCTL: peer's control channel speaks a format we do not, so ignore it. */
+static int g_noctl;
 
 static struct dmframe g_dm;
 /* Partial-frame accumulator: a stream socket may split a 324-byte frame, and
@@ -134,6 +136,7 @@ void modemlink_init(int audio_fd, int ctl_fd, int mode)
     g_mode     = mode;
     g_dead     = 0;
     g_part_n   = 0;
+    g_noctl    = getenv("HSF_NOCTL") ? 1 : 0;
     dmf_init(&g_dm);
     hwloop_set_transport(transport, NULL);
 }
@@ -143,7 +146,7 @@ int modemlink_self_paced(void) { return g_mode == MODEMLINK_DMFRAME; }
 
 void modemlink_service(void)
 {
-    if (g_dead) return;
+    if (g_dead || g_noctl) return;
 
     /* Report hook transitions: the exchange decides dial tone / ring / connect
      * from them, so it cannot infer them from the audio alone. */

@@ -13,40 +13,55 @@
  * and nothing about how it behaves on a real line. This is the piece that
  * makes the channel able to be bad, one impairment at a time.
  *
+ * WHY THIS EXISTS AND NOT SOMEONE ELSE'S. See docs/channel-models.md for the
+ * survey. The short version: chanshim.py is the bench's model but it is Python
+ * welded to a socket transport and cannot be called from our exchange;
+ * spandsp-sim's line_model/g1050 are the canonical C models but between them
+ * they have no settable seed (g1050 does srand48(time(NULL))), no configurable
+ * bulk delay, and no clock drift at all. The parameter vocabulary here is
+ * chanshim.py's, deliberately, so that results are comparable with their bench.
+ *
  * One object per DIRECTION, held by the caller and driven in place:
  *
  *     static struct impair a2b, b2a;          // ~64 KB each: NOT on the stack
- *     impair_init(&a2b, 8000);  impair_env(&a2b, "CHAN_A_");
- *     impair_init(&b2a, 8000);  impair_env(&b2a, "CHAN_B_");
+ *     impair_init(&a2b, 8000);  impair_env(&a2b, "CHAN_");
+ *     impair_init(&b2a, 8000);  impair_env(&b2a, "CHAN_");
  *     ...
  *     if (!impair_process(&a2b, payload, 160))
  *             ;   // frame lost; the payload is already zeroed for you
  *
- * USE TWO DIFFERENT PREFIXES, as above. Any key not found under the prefix
- * falls back to the bare CHAN_ name, so `CHAN_SNR=20` still configures both
- * directions -- but the prefix is also mixed into the PRNG stream, which is
- * what stops the two directions receiving bit-identical noise. Configuring
- * both objects with the same prefix gives correlated noise, which no real
- * pair of channels has.
- *
- * ENVIRONMENT (matching chanshim.py's CHAN_* where the impairments overlap;
- * /home/philpem/dev/sip-D-modem/testbench/chanshim.py):
+ * ENVIRONMENT. These match chanshim.py's CHAN_* exactly -- same name, same
+ * units, same default, same meaning
+ * (/home/philpem/dev/sip-D-modem/testbench/chanshim.py):
  *
  *   CHAN_SNR         dB, AWGN against the signal actually present   unset = off
  *   CHAN_LOSS        frame loss probability, 0..1                   0
- *   CHAN_DELAY_MS    bulk one-way delay                             0
+ *   CHAN_DELAY_MS    bulk one-way delay          0 (chanshim: 70; see below)
+ *   CHAN_SLIP        jitter-buffer underruns per second             0
+ *   CHAN_SLIP_MAX_MS cap on the queue a slip builds                 500
  *   CHAN_SEED        PRNG seed                                      12345
  *
- * and ours, which chanshim has no equivalent for. Names kept in the same
- * style so a bench script can set both:
+ * and ours, which chanshim has no equivalent for. Names kept in the same style
+ * so one bench script can set both:
  *
  *   CHAN_ATTEN_DB    flat attenuation                               0
  *   CHAN_BURST       mean loss burst length, in frames              1
  *   CHAN_JITTER_MS   delay varies over [delay, delay+jitter]        0
  *   CHAN_DRIFT_PPM   far-end clock offset, parts per million        0
- *   CHAN_SLACK_MS    elastic room for the drift walk                500
+ *   CHAN_SLIP_MS     audio a single slip inserts        10 (chanshim's fixed 10)
  *   CHAN_SNR_TC_MS   time constant of the signal-power estimate     200
- *   CHAN_STREAM      extra PRNG stream selector                     0
+ *   CHAN_STREAM      PRNG stream selector, to decorrelate           0
+ *
+ * ON THE SEED, AND WHY BOTH DIRECTIONS SHOULD USUALLY SHARE IT. chancall.sh
+ * requires CHAN_SEED to be identical on both shims: "the two shims model one
+ * channel, so different seeds would give the two directions independent noise,
+ * which no real line does". Calling impair_env with the same prefix for both
+ * directions reproduces that convention, and is the default we recommend for
+ * anything meant to be compared against their bench. If you want the two
+ * directions decorrelated instead -- which is the physical case for a
+ * four-wire or packet path -- give them different prefixes ("CHAN_A_",
+ * "CHAN_B_") or set CHAN_STREAM; any key missing under a prefix falls back to
+ * the bare CHAN_ name, so a single CHAN_SNR still configures both.
  *
  * DELIBERATE DIFFERENCES FROM chanshim.py, since bench comparability is the
  * point of matching it at all:
@@ -57,15 +72,13 @@
  *     running estimate (CHAN_SNR_TC_MS). Identical once the level is steady,
  *     different through a transition -- ours does not track a 20 ms dip.
  *   - CHAN_TILT is NOT implemented. The exchange already band-limits through
- *     resample.c/dmframe.c, and a second frequency-shaping stage here would
- *     be two filters fighting over the same octave.
- *   - CHAN_SLIP (chanshim's jitter-buffer underrun: a 10 ms repeat inserted
- *     at a Poisson rate) is NOT implemented. CHAN_JITTER_MS produces the same
- *     kind of event -- a step in delay concealed by repeating buffered audio
- *     -- but drawn uniformly on every frame rather than as a rare event, so
- *     do not read one as a substitute for the other.
- *   - Frame reordering, non-flat frequency response, phase jitter, frequency
- *     offset, impulse noise and echo are all NOT implemented.
+ *     resample.c/dmframe.c, and a second frequency-shaping stage here would be
+ *     two filters fighting over the same octave. It is the one chanshim
+ *     impairment we do not have.
+ *   - Frame reordering, non-flat frequency response, hybrid echo, DC offset,
+ *     mains hum, phase jitter, carrier frequency offset and impulse noise are
+ *     all NOT implemented. spandsp-sim's line_model has the middle four if
+ *     they are ever wanted; see docs/channel-models.md.
  */
 
 /*
@@ -85,7 +98,8 @@ struct impair {
     double   atten_db;
     double   loss_p, burst;
     double   delay_ms, jitter_ms;
-    double   drift_ppm, slack_ms;
+    double   drift_ppm;
+    double   slip_rate, slip_ms, slip_max_ms;
     uint64_t seed, salt, stream;
 
     /* derived */
@@ -93,13 +107,14 @@ struct impair {
     double   nscale;            /* sigma = nscale * sqrt(power)              */
     double   alpha;             /* one-pole coefficient for the power est.   */
     double   p_enter, p_leave;  /* Gilbert loss chain                        */
-    int      delay_n, jitter_n, slack_n, pad_n;
+    double   p_slip;            /* slip probability per block                */
+    int      delay_n, jitter_n, slip_n, elastic_n, pad_n;
 
     /* state */
     uint64_t rng_noise, rng_chan;   /* separate streams: see impair.c        */
     double   pow_est;               /* running mean square of the signal     */
     double   drift_acc;             /* fractional slips owed                 */
-    long     drift_off;             /* net samples inserted (+) / deleted(-) */
+    long     walk;                  /* net samples inserted (+) / dropped(-) */
     int      in_burst;
     int      primed;
     int      have_gauss;
@@ -112,7 +127,8 @@ struct impair {
     unsigned long lost;         /* frames zeroed by the loss model           */
     unsigned long ins;          /* samples repeated by the drift model       */
     unsigned long del;          /* samples dropped by the drift model        */
-    unsigned long rail_hits;    /* drift walked out of its elastic room      */
+    unsigned long slips;        /* jitter-buffer underrun events             */
+    unsigned long rail_hits;    /* delay walked out of its elastic room      */
 };
 
 /* Everything off: impair_process is then a bit-exact copy. */
