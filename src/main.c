@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <time.h>
 #include "hwloop.h"
+#include "pair.h"
 
 /* Per-module init entry points, renamed by build.sh from init_module. */
 int  hsf_init_dbgscr_mod(void);
@@ -73,9 +74,53 @@ static void run_ticks(int n)
     }
 }
 
+
+static unsigned long (*ccVersion)(void);
+static void *(*ccCreate)(void);
+static int   (*ccInit)(void *);
+static int   (*ccRead)(void *, void *, unsigned);
+static int   (*ccWrite)(void *, void *, unsigned);
+
+/* Printable rendering of a response buffer. */
+static char escbuf[4][1024];
+static int  escn;
+static const char *esc(const char *s)
+{
+    char *escbuf_ = escbuf[escn++ & 3];
+    char *o = escbuf_;
+    for (; *s && o < escbuf_ + 1024 - 5; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '\r')      { *o++ = '\\'; *o++ = 'r'; }
+        else if (c == '\n') { *o++ = '\\'; *o++ = 'n'; }
+        else if (c >= 32 && c < 127) *o++ = c;
+        else { o += sprintf(o, "\\x%02x", c); }
+    }
+    *o = 0;
+    return escbuf_;
+}
+
+/* Send an AT command and print whatever comes back within `rounds` * 200 ms. */
+static void at_cmd(void *h, const char *cmd, int rounds)
+{
+    char buf[256];
+    int total = 0;
+    ccWrite(h, (void *)cmd, strlen(cmd));
+    printf(">> %-12s", esc(cmd));
+    for (int r = 0; r < rounds && total < (int)sizeof(buf) - 1; r++) {
+        run_ticks(25);
+        int n = ccRead(h, buf + total, sizeof(buf) - 1 - total);
+        if (n > 0) total += n;
+        if (total && (strstr(buf, "OK") || strstr(buf, "ERROR"))) break;
+    }
+    buf[total] = 0;
+    printf("  << %s\n", total ? esc(buf) : "(nothing)");
+    fflush(stdout);
+}
+
 int main(int argc, char **argv)
 {
-    int stop_after = (argc > 1) ? atoi(argv[1]) : NMODS;
+    int pair_mode = (argc > 1 && strcmp(argv[1], "pair") == 0);
+    int stop_after = NMODS;
 
     printf("hsfuser harness\n");
     printf("===============\n\n");
@@ -103,78 +148,74 @@ int main(int argc, char **argv)
     printf("GetV90Interface()     = %p\n", GetV90Interface());
     printf("DevMgrGetInterface()  = %p\n", DevMgrGetInterface());
 
-    /*
-     * Bring up one modem instance. ComCtrlCreate/ComCtrlInit is what
-     * eventually reaches DevMgr_Open, which calls HW_Create + HW_Init on our
-     * backend. Slot names come from docs/comctrl-interface.md.
-     */
-    printf("\n=== opening a ComCtrl instance ===\n");
-    hwloop_trace = 1;
-
     void **cct = (void **)cc;
-    unsigned long (*ccVersion)(void)       = (unsigned long (*)(void))cct[0];
-    void *(*ccCreate)(void)                = (void *(*)(void))cct[1];
-    int   (*ccInit)(void *)                = (int (*)(void *))cct[3];
-    int   (*ccWrite)(void *, void *, unsigned) =
-                            (int (*)(void *, void *, unsigned))cct[9];
-    int   (*ccRead)(void *, void *, unsigned)  =
-                            (int (*)(void *, void *, unsigned))cct[8];
+    ccVersion = (unsigned long (*)(void))cct[0];
+    ccCreate  = (void *(*)(void))cct[1];
+    ccInit    = (int (*)(void *))cct[3];
+    ccRead    = (int (*)(void *, void *, unsigned))cct[8];
+    ccWrite   = (int (*)(void *, void *, unsigned))cct[9];
 
     printf("ComCtrlGetInterfaceVersion() = %lu\n", ccVersion());
-    fflush(stdout);
 
-    void *h = ccCreate();
-    printf("ComCtrlCreate() = %p\n", h);
-    fflush(stdout);
-
-    if (h) {
-        int r = ccInit(h);
-        printf("ComCtrlInit(%p) = %d\n", h, r);
+    int nmodems = pair_mode ? 2 : 1;
+    void *h[2] = { NULL, NULL };
+    for (int i = 0; i < nmodems; i++) {
+        h[i] = ccCreate();
+        int r = h[i] ? ccInit(h[i]) : -1;
+        printf("modem %d: ComCtrlCreate=%p ComCtrlInit=%d\n", i, h[i], r);
         fflush(stdout);
     }
-
     printf("hw instances created: %d\n", hwloop_instance_count());
 
-    printf("\n=== ticking the sample pump ===\n");
-    run_ticks(5);
-    printf("ticked 5 blocks without fault\n");
-
-    /*
-     * Issue an AT command and collect the response. The pump must run in real
-     * time here: jiffies is derived from the wall clock, so a loop that spins
-     * in microseconds never lets a driver timer expire.
-     */
-    if (h && hwloop_instance_count() > 0) {
+    if (!pair_mode) {
         static const char *cmds[] = { "ATE0\r", "AT\r", "ATI3\r" };
-        char buf[256];
+        for (unsigned c = 0; c < sizeof(cmds)/sizeof(cmds[0]); c++)
+            at_cmd(h[0], cmds[c], 25);
+        printf("\nreached end of harness\n");
+        return 0;
+    }
 
-        for (unsigned c = 0; c < sizeof(cmds) / sizeof(cmds[0]); c++) {
-            int w = ccWrite(h, (void *)cmds[c], strlen(cmds[c]));
-            printf("\n>> %-8s (ComCtrlWrite = %d)\n",
-                   cmds[c][strlen(cmds[c]) - 1] == '\r' ? cmds[c] : cmds[c], w);
+    /* ---------------- pair mode ---------------- */
+    pair_init(hwloop_instance_count());
+    hwloop_trace = 0;
 
-            int total = 0;
-            for (int round = 0; round < 25 && total < (int)sizeof(buf) - 1; round++) {
-                run_ticks(25);          /* 25 * 8 ms = 200 ms */
-                int n = ccRead(h, buf + total, sizeof(buf) - 1 - total);
-                if (n > 0) total += n;
-            }
-            buf[total > 0 ? total : 0] = '\0';
-            if (total > 0) {
-                printf("<< %d bytes: ", total);
-                for (int i = 0; i < total; i++) {
-                    unsigned char ch = (unsigned char)buf[i];
-                    if (ch == '\r') printf("\\r");
-                    else if (ch == '\n') printf("\\n");
-                    else if (ch >= 32 && ch < 127) putchar(ch);
-                    else printf("\\x%02x", ch);
-                }
-                printf("\n");
-            } else {
-                printf("<< (no response)\n");
-            }
+    printf("\n=== configuring both modems ===\n");
+    for (int i = 0; i < 2; i++) {
+        at_cmd(h[i], "ATE0\r", 10);      /* echo off  */
+        at_cmd(h[i], "ATM0\r", 10);      /* speaker off */
+        at_cmd(h[i], "ATX3\r", 10);      /* dial blind: no dial tone here */
+    }
+
+    printf("\n=== answering side: ATA ===\n");
+    int w = ccWrite(h[1], (void *)"ATA\r", 4);
+    printf("modem 1 << ATA (%d)\n", w);
+
+    run_ticks(60);   /* let the answer tone start */
+
+    printf("\n=== originating side: ATD ===\n");
+    w = ccWrite(h[0], (void *)"ATDT5551234\r", 12);
+    printf("modem 0 << ATDT5551234 (%d)\n", w);
+
+    printf("\n=== training (up to 60 s) ===\n");
+    char b0[512] = {0}, b1[512] = {0};
+    int n0 = 0, n1 = 0;
+    for (int round = 0; round < 300; round++) {
+        run_ticks(25);                      /* 200 ms */
+        int r;
+        r = ccRead(h[0], b0 + n0, sizeof(b0) - 1 - n0); if (r > 0) n0 += r;
+        r = ccRead(h[1], b1 + n1, sizeof(b1) - 1 - n1); if (r > 0) n1 += r;
+        if (strstr(b0, "CONNECT") && strstr(b1, "CONNECT")) break;
+        if ((round % 25) == 24) {
+            printf("  t=%3ds  m0=[%s]  m1=[%s]\n",
+                   (round + 1) / 5, esc(b0), esc(b1));
+            fflush(stdout);
         }
     }
+
+    printf("\n=== result ===\n");
+    printf("modem 0: [%s]\n", esc(b0));
+    printf("modem 1: [%s]\n", esc(b1));
+    pair_stats();
 
     printf("\nreached end of harness\n");
     return 0;
