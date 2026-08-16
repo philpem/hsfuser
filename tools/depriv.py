@@ -175,14 +175,20 @@ def patch_current(path):
 # exactly the symptom that led here.
 #
 # Userspace preserves FPU state across context switches for us, so there is
-# nothing to save, but the reinit and the MMX/x87 handover must be kept:
+# nothing to save. We keep only `emms`:
 #
-#     OSFloatPrefix:  emms ; fninit ; xor %eax,%eax ; ret
+#     OSFloatPrefix:  emms ; xor %eax,%eax ; ret
 #     OSFloatSuffix:  emms ; ret
+#
+# `fninit` was tried here too, on the reasoning that fnsave also reinitialises.
+# But the original RESTORED the saved state at suffix, whereas we cannot -- so
+# fninit would destroy caller state that the original preserved. Measured: the
+# link trains and passes data identically with emms alone, with emms+fninit,
+# and with plain `ret`, so none of this is load-bearing for the datapump. emms
+# alone is kept as the variant that is defensible on its own terms.
 #
 STUB_CODE = {
     'fpu_prefix': bytes((0x0F, 0x77,     # emms
-                         0xDB, 0xE3,     # fninit
                          0x31, 0xC0,     # xor %eax,%eax
                          0xC3)),         # ret
     'fpu_suffix': bytes((0x0F, 0x77,     # emms
