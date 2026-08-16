@@ -111,33 +111,67 @@ void panic(const char *fmt, ...)
 
 /* ------------------------------------------------------------------ time */
 
-/* Kernel 2.2 HZ was 100 on i386. jiffies must advance for timers to work. */
+/*
+ * The driver's clock is derived from the SAMPLE COUNT, not the wall clock.
+ *
+ * Everything the driver times is either a timeout or a duration measured
+ * against audio it processes 128 samples at a time: dial-tone timeouts, V.34
+ * training limits, and the ring detector's milliseconds-per-cycle test. Its
+ * whole world is samples, and it assumes 128 of them are 8 ms.
+ *
+ * Deriving time from the wall clock instead breaks that assumption the moment
+ * the machine is busy. We pace on real-time deadlines, so under contention the
+ * samples arrive late while wall time marches on -- and the driver sees a gap
+ * between the audio it has processed and the time it believes has passed. To a
+ * modem that is indistinguishable from dropouts on the line, and it responds
+ * the way it should: by rate-adapting downwards. Identical runs then produce
+ * different negotiated rates depending on what else the machine was doing,
+ * which is exactly the instability that made rate comparisons worthless.
+ *
+ * Locking the clock to the sample count removes the discrepancy by
+ * construction. A busy machine now makes the whole world run slightly slow
+ * together, which the driver cannot detect and does not care about.
+ *
+ * This also separates two things that were tangled: PACING (how fast we move
+ * samples in real time, which matters for SIP and for talking to a peer) is
+ * now independent of TIMEKEEPING (what the driver believes the time is). A
+ * consequence worth having: with the pacing sleep removed we can run faster
+ * than real time for tests, the same trick slmodemd's replay.py relies on.
+ */
+#define HSF_HZ        100
+#define HSF_RATE      16000
+
 unsigned long volatile jiffies = 0;
 
-static struct timespec t0;
+static unsigned long long hsf_samples;   /* audio samples elapsed */
+
+void hsf_time_advance(unsigned nsamples)
+{
+    hsf_samples += nsamples;
+    jiffies = (unsigned long)(hsf_samples * HSF_HZ / HSF_RATE);
+}
+
+unsigned long long hsf_time_samples(void) { return hsf_samples; }
 
 void hsf_time_init(void)
 {
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    hsf_samples = 0;
+    jiffies = 0;
 }
 
-void hsf_time_tick(void)
-{
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    long ms = (now.tv_sec - t0.tv_sec) * 1000L
-            + (now.tv_nsec - t0.tv_nsec) / 1000000L;
-    jiffies = (unsigned long)(ms / 10);   /* HZ=100 */
-}
+/* Retained so existing call sites keep working; advancing is explicit now. */
+void hsf_time_tick(void) { }
 
 struct ktimeval { long tv_sec; long tv_usec; };
 
 void do_gettimeofday(struct ktimeval *tv)
 {
-    struct timeval t;
-    gettimeofday(&t, NULL);
-    tv->tv_sec  = t.tv_sec;
-    tv->tv_usec = t.tv_usec;
+    /* Same sample-derived clock: OSGetSystemTime reduces this to milliseconds
+     * and the ring detector compares those against a count of ring cycles we
+     * inject per block, so the two must come from the same source or the
+     * comparison is meaningless. */
+    tv->tv_sec  = (long)(hsf_samples / HSF_RATE);
+    tv->tv_usec = (long)((hsf_samples % HSF_RATE) * 1000000ULL / HSF_RATE);
 }
 
 void get_fast_time(struct ktimeval *tv) { do_gettimeofday(tv); }

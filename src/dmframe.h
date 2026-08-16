@@ -58,6 +58,7 @@ int  dmf_take_frame(struct dmframe *d, uint8_t *frame324);   /* 1 if produced */
 /* channel -> engine */
 int  dmf_push_frame(struct dmframe *d, const uint8_t *frame324); /* 1 if audio */
 int  dmf_pull_block(struct dmframe *d, int16_t *blk16k, int n);  /* 0 on underrun */
+int  dmf_have_block(const struct dmframe *d, int n);
 
 void dmf_make_volume(uint8_t *frame324, int value);
 int  dmf_frame_type(const uint8_t *frame324);

@@ -88,6 +88,13 @@ int dmf_push_frame(struct dmframe *d, const uint8_t *frame324)
     return 1;
 }
 
+/* Can a full block be delivered now, respecting the prefill? */
+int dmf_have_block(const struct dmframe *d, int n)
+{
+    if (!d->primed) return d->rx_n >= dmf_prefill;
+    return d->rx_n >= n;
+}
+
 int dmf_pull_block(struct dmframe *d, int16_t *blk16k, int n)
 {
     if (n > DMF_BLOCK_16K) n = DMF_BLOCK_16K;

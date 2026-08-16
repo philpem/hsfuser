@@ -46,6 +46,7 @@ void hsf_fake_current_init(void);
 void hsf_sandbox_path(const char *name, char *out, size_t outsz);
 void hsf_time_init(void);
 void hsf_time_tick(void);
+void hsf_time_advance(unsigned nsamples);
 void hsf_run_timers(void);
 void hsf_run_task_queues(void);
 
@@ -77,7 +78,7 @@ static void run_ticks(int n)
     for (int t = 0; t < n; t++) {
         struct timespec ts = { 0, 8 * 1000 * 1000 };   /* 8 ms = 128 @ 16 kHz */
         nanosleep(&ts, NULL);
-        hsf_time_tick();
+        hsf_time_advance(128);   /* one block of audio = one tick of driver time */
         hsf_run_task_queues();
         hsf_run_timers();
         hwloop_tick();
@@ -251,6 +252,10 @@ int main(int argc, char **argv)
          * once the link is up. A human using the PTY can do it by hand
          * instead -- set HSF_NODIAL to stay quiet.
          */
+        struct timespec next;
+        clock_gettime(CLOCK_MONOTONIC, &next);
+        const long TICK_NS = (1000L * 1000L * 1000L / 16000) * 128;
+
         const char *dial = getenv("HSF_DIAL");
         int dial_at = getenv("HSF_NODIAL") ? -1 : 250;   /* after init settles */
         unsigned long n = 0;
@@ -260,11 +265,9 @@ int main(int argc, char **argv)
          * ourselves on absolute deadlines. In RAW mode the blocking read in the
          * transport paces us and an extra sleep here would halve the rate.
          */
-        struct timespec next;
-        clock_gettime(CLOCK_MONOTONIC, &next);
-        const long TICK_NS = (1000L * 1000L * 1000L / 16000) * 128;
-
         while (modemlink_alive()) {
+            /* RAW is paced by its blocking read; DMFRAME has nothing to block
+             * on, so it paces itself on absolute deadlines. */
             if (modemlink_self_paced()) {
                 next.tv_nsec += TICK_NS;
                 while (next.tv_nsec >= 1000000000L) {
@@ -273,7 +276,7 @@ int main(int argc, char **argv)
                 }
                 clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
             }
-            hsf_time_tick();
+            hsf_time_advance(128);
             hsf_run_task_queues();
             hsf_run_timers();
             hwloop_tick();          /* blocks in the transport: this is the pacing */

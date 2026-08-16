@@ -119,6 +119,7 @@ static void transport(void *ctx, int idx, const uint16_t *txu, uint16_t *rxu,
             modemlink_frames_out++;
         }
         read_frames();
+
         dmf_pull_block(&g_dm, rx, (int)n);
     }
 
