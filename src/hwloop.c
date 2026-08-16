@@ -404,7 +404,7 @@ void hwloop_send_ring(int idx)
      */
     {
         const char *q = getenv("HSF_RINGQ");
-        int quantum = q ? atoi(q) : (int)h->blockSamples;
+        int quantum = q ? atoi(q) : 1;   /* one ring cycle */
         h->status(h->ctx, COMMON_STATUS_RING, quantum, 0);
     }
 }

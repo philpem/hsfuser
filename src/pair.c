@@ -53,8 +53,22 @@ unsigned long pair_rings[MAXI];
  * the ring interrupt repeatedly for as long as ring voltage is present, so we
  * must assert it on every tick through the burst rather than once per burst.
  *
- * UK-ish cadence: 2 s ringing, 4 s silent.
+ * The quantum is one RING CYCLE, not a sample count. OSGetSystemTime (which
+ * RTMgr_Monitor code 0 returns) is in milliseconds, so the detector's window
+ *
+ *     acc*14 < elapsed_ms < acc*66
+ *
+ * is really "between 14 and 66 ms per counted cycle" -- i.e. a ring frequency
+ * between about 15 Hz and 71 Hz. That is the plausible ring-voltage band (France,
+ * per lin_hsf.inf, uses 50 Hz). So we must raise one event per ring cycle, not
+ * one per sample block: at 8 ms per block, one event per block gives a ratio of
+ * 8, below the floor of 14, and NO quantum can rescue it.
+ *
+ * 3 blocks = 24 ms ~= 42 Hz, comfortably inside the window.
+ *
+ * Cadence: 2 s ringing, 4 s silent.
  */
+#define RING_CYCLE_TICKS  3        /* 3 * 8 ms = 24 ms ~= 42 Hz ring */
 #define RING_ON_BLOCKS    250      /* 250 * 8 ms = 2.0 s */
 #define RING_CYCLE_BLOCKS 750      /* 750 * 8 ms = 6.0 s */
 
@@ -109,8 +123,8 @@ static void crossbar(void *ctx, int idx, const uint16_t *txu, uint16_t *rxu,
     /* Once the caller has dialled, the exchange starts ringing the callee. */
     if (!me_off && peer_off && peer < npeers && has_dialled[peer]) {
         unsigned long phase = pair_blocks[idx] % RING_CYCLE_BLOCKS;
-        if (phase < RING_ON_BLOCKS) {
-            pair_rings[idx]++;          /* counts asserted blocks, not bursts */
+        if (phase < RING_ON_BLOCKS && (phase % RING_CYCLE_TICKS) == 0) {
+            pair_rings[idx]++;          /* counts ring cycles */
             hwloop_send_ring(idx);
         }
     }
