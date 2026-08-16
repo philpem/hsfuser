@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 #include "hwloop.h"
 
 /* Per-module init entry points, renamed by build.sh from init_module. */
@@ -31,6 +32,7 @@ void *DevMgrGetInterface(void);
 void *ConfigMgrGetInterface(void);
 void *MemMgrGetInterface(void);
 
+void hsf_fake_current_init(void);
 void hsf_time_init(void);
 void hsf_time_tick(void);
 void hsf_run_timers(void);
@@ -55,6 +57,22 @@ static const struct modent mods[] = {
 
 #define NMODS ((int)(sizeof(mods) / sizeof(mods[0])))
 
+/*
+ * Advance the driver by n sample blocks of real time. jiffies is derived from
+ * the wall clock, so the sleep is what actually lets driver timers expire.
+ */
+static void run_ticks(int n)
+{
+    for (int t = 0; t < n; t++) {
+        struct timespec ts = { 0, 8 * 1000 * 1000 };   /* 8 ms = 128 @ 16 kHz */
+        nanosleep(&ts, NULL);
+        hsf_time_tick();
+        hsf_run_task_queues();
+        hsf_run_timers();
+        hwloop_tick();
+    }
+}
+
 int main(int argc, char **argv)
 {
     int stop_after = (argc > 1) ? atoi(argv[1]) : NMODS;
@@ -62,6 +80,7 @@ int main(int argc, char **argv)
     printf("hsfuser harness\n");
     printf("===============\n\n");
 
+    hsf_fake_current_init();
     hsf_time_init();
     hsf_time_tick();
 
@@ -117,25 +136,44 @@ int main(int argc, char **argv)
     printf("hw instances created: %d\n", hwloop_instance_count());
 
     printf("\n=== ticking the sample pump ===\n");
-    for (int t = 0; t < 5; t++) {
-        hsf_time_tick();
-        hsf_run_task_queues();
-        hsf_run_timers();
-        hwloop_tick();
-    }
+    run_ticks(5);
     printf("ticked 5 blocks without fault\n");
 
+    /*
+     * Issue an AT command and collect the response. The pump must run in real
+     * time here: jiffies is derived from the wall clock, so a loop that spins
+     * in microseconds never lets a driver timer expire.
+     */
     if (h && hwloop_instance_count() > 0) {
-        char at[] = "AT\r";
-        int w = ccWrite(h, at, sizeof(at) - 1);
-        printf("\nComCtrlWrite(\"AT\\r\") = %d\n", w);
-        for (int t = 0; t < 200; t++) {
-            hsf_time_tick(); hsf_run_task_queues(); hsf_run_timers();
-            hwloop_tick();
+        static const char *cmds[] = { "ATE0\r", "AT\r", "ATI3\r" };
+        char buf[256];
+
+        for (unsigned c = 0; c < sizeof(cmds) / sizeof(cmds[0]); c++) {
+            int w = ccWrite(h, (void *)cmds[c], strlen(cmds[c]));
+            printf("\n>> %-8s (ComCtrlWrite = %d)\n",
+                   cmds[c][strlen(cmds[c]) - 1] == '\r' ? cmds[c] : cmds[c], w);
+
+            int total = 0;
+            for (int round = 0; round < 25 && total < (int)sizeof(buf) - 1; round++) {
+                run_ticks(25);          /* 25 * 8 ms = 200 ms */
+                int n = ccRead(h, buf + total, sizeof(buf) - 1 - total);
+                if (n > 0) total += n;
+            }
+            buf[total > 0 ? total : 0] = '\0';
+            if (total > 0) {
+                printf("<< %d bytes: ", total);
+                for (int i = 0; i < total; i++) {
+                    unsigned char ch = (unsigned char)buf[i];
+                    if (ch == '\r') printf("\\r");
+                    else if (ch == '\n') printf("\\n");
+                    else if (ch >= 32 && ch < 127) putchar(ch);
+                    else printf("\\x%02x", ch);
+                }
+                printf("\n");
+            } else {
+                printf("<< (no response)\n");
+            }
         }
-        char buf[128] = {0};
-        int n = ccRead(h, buf, sizeof(buf) - 1);
-        printf("ComCtrlRead() = %d  \"%s\"\n", n, n > 0 ? buf : "");
     }
 
     printf("\nreached end of harness\n");

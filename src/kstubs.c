@@ -17,6 +17,9 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+#include <sys/mman.h>
 
 int  hsf_trace_enabled = 1;
 
@@ -29,11 +32,23 @@ int  hsf_trace_enabled = 1;
 
 /* ---------------------------------------------------------------- memory */
 
+/*
+ * OsMemDMAAllocate asks for 4 KiB blocks and retries (up to 256 times) until
+ * one comes back with its low 16 bits clear -- the old ISA-DMA trick to
+ * guarantee the buffer does not straddle a 64 KiB boundary. Plain malloc never
+ * satisfies that, so page-sized and larger requests get 64 KiB alignment and
+ * the very first attempt succeeds.
+ */
 void *kmalloc(size_t size, int flags)
 {
     (void)flags;
-    void *p = malloc(size);
-    return p;
+    if (size >= 4096) {
+        void *p = NULL;
+        if (posix_memalign(&p, 65536, size) == 0)
+            return p;
+        return NULL;
+    }
+    return malloc(size);
 }
 
 void kfree(const void *p)          { free((void *)p); }
@@ -278,28 +293,131 @@ static void sandbox_path(const char *name, char *out, size_t outsz)
     }
 }
 
+/*
+ * The driver uses the filp_open result as a Linux 2.2 `struct file` and calls
+ * through file->f_op. Field offsets were read out of NvmOpen in mod_octopus.o:
+ *
+ *   file->f_op   at +0x0c   (mov 0xc(%eax),%edx)
+ *   file->f_pos  at +0x14   (mov 0x14(%eax),%eax; lea 0x14(%edx),%eax)
+ *
+ * and the f_op slots from the indirect calls:
+ *
+ *   f_op->llseek at +0x00   called as llseek(file, loff_t 0, whence 0)
+ *   f_op->read   at +0x04   called as read(file, buf, 4, &file->f_pos)
+ *   f_op->write  at +0x08   (standard slot; same shape as read)
+ */
+struct kfile_operations;
+
+struct kfile {
+    /* 0x00 */ void *f_next;
+    /* 0x04 */ void *f_pprev;
+    /* 0x08 */ void *f_dentry;
+    /* 0x0c */ const struct kfile_operations *f_op;
+    /* 0x10 */ unsigned int f_mode;
+    /* 0x14 */ long long f_pos;
+    /* 0x1c */ unsigned int f_count;
+    /* 0x20 */ unsigned int f_flags;
+    /* pad generously: the driver may touch fields we have not identified */
+    /* 0x24 */ unsigned char pad[0x80 - 0x24];
+    /* private to us, past anything the kernel struct defined */
+    int fd;
+};
+
+struct kfile_operations {
+    long long (*llseek)(struct kfile *, long long, int);
+    int  (*read) (struct kfile *, char *, unsigned int, long long *);
+    int  (*write)(struct kfile *, const char *, unsigned int, long long *);
+    void *readdir, *poll, *ioctl, *mmap, *open, *flush, *release, *fsync;
+};
+
+static long long kf_llseek(struct kfile *f, long long off, int whence)
+{
+    off_t r = lseek(f->fd, (off_t)off, whence);
+    if (r == (off_t)-1) return -1;
+    f->f_pos = r;
+    return r;
+}
+
+static int kf_read(struct kfile *f, char *buf, unsigned int count, long long *ppos)
+{
+    off_t pos = ppos ? (off_t)*ppos : (off_t)f->f_pos;
+    ssize_t n = pread(f->fd, buf, count, pos);
+    if (n > 0 && ppos) *ppos = pos + n;
+    if (n > 0 && !ppos) f->f_pos = pos + n;
+    return (int)n;
+}
+
+static int kf_write(struct kfile *f, const char *buf, unsigned int count, long long *ppos)
+{
+    off_t pos = ppos ? (off_t)*ppos : (off_t)f->f_pos;
+    ssize_t n = pwrite(f->fd, buf, count, pos);
+    if (n > 0 && ppos) *ppos = pos + n;
+    if (n > 0 && !ppos) f->f_pos = pos + n;
+    return (int)n;
+}
+
+static const struct kfile_operations kf_ops = {
+    .llseek = kf_llseek,
+    .read   = kf_read,
+    .write  = kf_write,
+};
+
 void *filp_open(const char *name, int flags, int mode)
 {
     char path[1024];
     sandbox_path(name, path, sizeof(path));
 
-    /* Linux O_* values are the same ones the driver was compiled against. */
-    const char *fmode;
-    if (flags & O_CREAT)              fmode = (flags & O_APPEND) ? "a+b" : "w+b";
-    else if ((flags & O_ACCMODE) == O_RDONLY) fmode = "rb";
-    else                              fmode = "r+b";
+    int fd = open(path, flags, mode ? mode : 0644);
+    if (fd < 0) {
+        TRACE("filp_open(\"%s\" -> \"%s\") failed: %s", name, path, strerror(errno));
+        /* The driver tests for kernel error pointers (>= 0xf0000000). */
+        return (void *)(unsigned long)0xfffffff2UL;
+    }
 
-    FILE *f = fopen(path, fmode);
-    TRACE("filp_open(\"%s\" -> \"%s\", %#x, %o) = %p",
-          name, path, flags, mode, (void *)f);
+    struct kfile *f = calloc(1, sizeof(*f));
+    if (!f) { close(fd); return (void *)(unsigned long)0xfffffff4UL; }
+    f->f_op   = &kf_ops;
+    f->f_mode = 3;
+    f->f_pos  = 0;
+    f->f_count = 1;
+    f->f_flags = flags;
+    f->fd     = fd;
+
+    TRACE("filp_open(\"%s\" -> \"%s\", %#x) = %p (fd %d)",
+          name, path, flags, (void *)f, fd);
     return f;
 }
 
-int filp_close(void *f, void *id)
+int filp_close(void *fp, void *id)
 {
+    struct kfile *f = fp;
     (void)id;
-    if (f) fclose((FILE *)f);
+    if (!f || (unsigned long)f >= 0xf0000000UL) return 0;
+    if (f->fd >= 0) close(f->fd);
+    free(f);
     return 0;
+}
+
+/*
+ * Scratch page standing in for the kernel task_struct. tools/depriv.py rewrites
+ * every `mov $0xffffe000,%reg ; and %esp,%reg` sequence to load this address,
+ * so the driver's set_fs()/get_fs() writes land here instead of corrupting our
+ * stack. Must match FAKE_CURRENT in depriv.py.
+ */
+#define HSF_FAKE_CURRENT 0x30000000UL
+
+void hsf_fake_current_init(void)
+{
+    void *p = mmap((void *)HSF_FAKE_CURRENT, 8192,
+                   PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (p == MAP_FAILED || p != (void *)HSF_FAKE_CURRENT) {
+        fprintf(stderr, "[kstub] FATAL: cannot map fake current page at %#lx: %s\n",
+                HSF_FAKE_CURRENT, strerror(errno));
+        exit(1);
+    }
+    memset(p, 0, 8192);
+    TRACE("fake current page mapped at %#lx", HSF_FAKE_CURRENT);
 }
 
 /* ------------------------------------- IRQ / PCI  (mod_basic2 only) */

@@ -102,6 +102,67 @@ STUB_FUNCS = {
     'OSFloatSuffix': 'ret',
 }
 
+#
+# Kernel 2.2 found `current` by masking the stack pointer, because the
+# task_struct lived at the base of the 8 KiB kernel stack:
+#
+#     mov $0xffffe000,%ebx ; and %esp,%ebx     ; ebx = current
+#
+# In userspace that lands on an arbitrary point in our own stack, and the
+# driver then writes through it (set_fs(KERNEL_DS) stores to current+0xc),
+# corrupting whatever local happens to live there. Repoint the whole sequence
+# at a fixed scratch page that kstubs.c maps at this address:
+#
+#     mov $FAKE_CURRENT,%ebx ; nop ; nop
+#
+# The two forms are the same length (5 + 2 bytes), so this is a clean in-place
+# rewrite needing no relocation.
+#
+FAKE_CURRENT = 0x30000000
+KERNEL_STACK_MASK = 0xFFFFE000
+
+
+def patch_current(path):
+    """Rewrite `mov $0xffffe000,%rX ; and %esp,%rX` to use a fixed page."""
+    secs = section_map(path)
+    out = subprocess.run(['objdump', '-d', path],
+                         capture_output=True, text=True).stdout
+    sites, sec, prev = [], None, None
+    for line in out.splitlines():
+        m = re.match(r'^Disassembly of section (\S+):', line)
+        if m:
+            sec, prev = m.group(1), None
+            continue
+        m = re.match(r'^\s*([0-9a-f]+):\s+((?:[0-9a-f]{2} )+)\s*(.*)$', line)
+        if not m or sec is None:
+            prev = None
+            continue
+        addr, raw, txt = int(m.group(1), 16), m.group(2).split(), m.group(3)
+        # mov $0xffffe000,%reg  -> opcode b8+r, 5 bytes
+        if (len(raw) == 5 and 0xB8 <= int(raw[0], 16) <= 0xBF
+                and int(''.join(reversed(raw[1:])), 16) == KERNEL_STACK_MASK):
+            prev = (addr, int(raw[0], 16) - 0xB8)
+        elif (prev and len(raw) == 2 and int(raw[0], 16) == 0x21
+              and int(raw[1], 16) == 0xE0 + prev[1] and 'esp' in txt):
+            sites.append((sec, prev[0], addr))
+            prev = None
+        else:
+            prev = None
+
+    if not sites:
+        return 0
+    with open(path, 'r+b') as f:
+        blob = bytearray(f.read())
+        for sec, mov_vma, and_vma in sites:
+            svma, soff, _ = secs[sec]
+            mov_off = soff + (mov_vma - svma)
+            and_off = soff + (and_vma - svma)
+            blob[mov_off + 1:mov_off + 5] = FAKE_CURRENT.to_bytes(4, 'little')
+            blob[and_off:and_off + 2] = b'\x90\x90'
+        f.seek(0)
+        f.write(blob)
+    return len(sites)
+
 STUB_CODE = {'ret0': bytes((0x31, 0xC0, 0xC3)), 'ret': bytes((0xC3,))}
 
 
@@ -152,4 +213,7 @@ if __name__ == '__main__':
         s = stub(p)
         if s:
             print(f"   {p.split('/')[-1]:<20} stubbed {', '.join(s)}")
+        c = patch_current(p)
+        if c:
+            print(f"   {p.split('/')[-1]:<20} {c} current-from-esp site(s) repointed")
     print(f"   total: {total} privileged instruction(s) neutralised")
