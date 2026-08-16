@@ -135,6 +135,10 @@ int main(int argc, char **argv)
      * by hand; `exchange` is the one a person invokes. */
     int modem_mode = (argc > 4 && strcmp(argv[1], "modem") == 0);
     int exch_mode  = (argc > 1 && strcmp(argv[1], "exchange") == 0);
+    /* `modem <audio_fd> <ctl_fd> <role> [dmframe]` -- the optional 5th word
+     * selects the D-modem wire format instead of our raw block format. */
+    int link_mode = (argc > 5 && strcmp(argv[5], "dmframe") == 0)
+                        ? MODEMLINK_DMFRAME : MODEMLINK_RAW;
     int audio_fd = modem_mode ? atoi(argv[2]) : -1;
     int ctl_fd   = modem_mode ? atoi(argv[3]) : -1;
     const char *role = modem_mode ? argv[4] : "";
@@ -215,9 +219,10 @@ int main(int argc, char **argv)
          */
         pty_attach(h[0], ccRead, ccWrite);
         pty_set_tee(1, role);
-        modemlink_init(audio_fd, ctl_fd);
+        modemlink_init(audio_fd, ctl_fd, link_mode);
 
-        printf("modem[%s] pid %d -> %s\n", role, (int)getpid(), pty_name(0));
+        printf("modem[%s] pid %d -> %s%s\n", role, (int)getpid(), pty_name(0),
+               link_mode == MODEMLINK_DMFRAME ? "  [D-modem socket_frame]" : "");
         fflush(stdout);
 
         /* Init commands, issued one per block: the AT parser wants one line
@@ -245,7 +250,24 @@ int main(int argc, char **argv)
         int dial_at = getenv("HSF_NODIAL") ? -1 : 250;   /* after init settles */
         unsigned long n = 0;
 
+        /*
+         * In DMFRAME mode nothing blocks, so we must generate the 8 ms tick
+         * ourselves on absolute deadlines. In RAW mode the blocking read in the
+         * transport paces us and an extra sleep here would halve the rate.
+         */
+        struct timespec next;
+        clock_gettime(CLOCK_MONOTONIC, &next);
+        const long TICK_NS = (1000L * 1000L * 1000L / 16000) * 128;
+
         while (modemlink_alive()) {
+            if (modemlink_self_paced()) {
+                next.tv_nsec += TICK_NS;
+                while (next.tv_nsec >= 1000000000L) {
+                    next.tv_nsec -= 1000000000L;
+                    next.tv_sec++;
+                }
+                clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
+            }
             hsf_time_tick();
             hsf_run_task_queues();
             hsf_run_timers();
@@ -275,8 +297,10 @@ int main(int argc, char **argv)
             }
             n++;
         }
-        printf("modem[%s] exiting after %lu blocks (%lu rings)\n",
-               role, modemlink_blocks, modemlink_rings);
+        printf("modem[%s] exiting after %lu blocks (%lu rings, "
+               "frames in %lu / out %lu)\n",
+               role, modemlink_blocks, modemlink_rings,
+               modemlink_frames_in, modemlink_frames_out);
         return 0;
     }
 

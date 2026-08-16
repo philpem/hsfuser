@@ -55,6 +55,7 @@ struct line {
     int   dialled;          /* first non-silent transmit seen while off-hook */
     double phase[2];
     int16_t last[LINK_BLOCK_SAMPLES];
+    int16_t lastf[DMF_FRAME_8K];      /* most recent 8 kHz frame payload */
     int   have_last;
     unsigned long rings;
 };
@@ -83,6 +84,10 @@ static int dmchan;
  * D-modem's socket_frame carries.
  */
 static int compand;
+
+/* HSF_WIRE=dmframe makes the modem<->exchange link itself carry socket_frames,
+ * which is what a real d-modem or slmodemd would be handed. */
+static int wire_dmframe;
 static struct dmframe enc[NLINES], dec[NLINES];
 static unsigned long dm_frames;
 
@@ -92,6 +97,23 @@ static void gen_dialtone(struct line *l, int16_t *rx, unsigned n)
 {
     double s1 = 2.0 * M_PI * DIALTONE_F1 / LINK_RATE;
     double s2 = 2.0 * M_PI * DIALTONE_F2 / LINK_RATE;
+    for (unsigned i = 0; i < n; i++) {
+        double v = DIALTONE_AMPL * (sin(l->phase[0]) + sin(l->phase[1]));
+        if (v >  32767.0) v =  32767.0;
+        if (v < -32768.0) v = -32768.0;
+        rx[i] = (int16_t)v;
+        l->phase[0] += s1;
+        l->phase[1] += s2;
+        if (l->phase[0] > 2 * M_PI) l->phase[0] -= 2 * M_PI;
+        if (l->phase[1] > 2 * M_PI) l->phase[1] -= 2 * M_PI;
+    }
+}
+
+/* Dial tone at the channel's own 8 kHz rate, for frame-relay mode. */
+static void gen_dialtone_8k(struct line *l, int16_t *rx, unsigned n)
+{
+    double s1 = 2.0 * M_PI * DIALTONE_F1 / DMF_RATE_8K;
+    double s2 = 2.0 * M_PI * DIALTONE_F2 / DMF_RATE_8K;
     for (unsigned i = 0; i < n; i++) {
         double v = DIALTONE_AMPL * (sin(l->phase[0]) + sin(l->phase[1]));
         if (v >  32767.0) v =  32767.0;
@@ -123,7 +145,10 @@ static int spawn_line(struct line *l, const char *self, const char *role)
         close(a[1]); close(c[1]);
         snprintf(afd, sizeof(afd), "%d", a[0]);
         snprintf(cfd, sizeof(cfd), "%d", c[0]);
-        execl(self, self, "modem", afd, cfd, role, (char *)NULL);
+        if (wire_dmframe)
+            execl(self, self, "modem", afd, cfd, role, "dmframe", (char *)NULL);
+        else
+            execl(self, self, "modem", afd, cfd, role, (char *)NULL);
         _exit(127);
     }
     close(a[0]); close(c[0]);
@@ -149,21 +174,164 @@ static void service_ctl(struct line *l, int idx)
     }
 }
 
+/* ------------------------------------------------------------------------
+ * Frame-relay mode.
+ *
+ * Both modems speak the D-modem socket_frame format and pace themselves at
+ * real time, so the exchange has no clock to keep: it just forwards frames and
+ * runs the line model. This is also the natural home for a channel model,
+ * because the payload here is already at the channel's own 8 kHz rate -- no
+ * resampling, no reframing, exactly the samples that would cross a trunk.
+ * ------------------------------------------------------------------------ */
+
+struct fr_state {
+    uint8_t part[DMF_FRAME_BYTES];
+    int     n;
+};
+
+/* Read complete frames without blocking; returns count, -1 if peer closed. */
+static int fr_drain(int fd, struct fr_state *st,
+                    uint8_t out[][DMF_FRAME_BYTES], int maxout)
+{
+    int got = 0;
+    while (got < maxout) {
+        struct pollfd p = { .fd = fd, .events = POLLIN };
+        if (poll(&p, 1, 0) <= 0 || !(p.revents & POLLIN)) break;
+        ssize_t r = read(fd, st->part + st->n, (size_t)(DMF_FRAME_BYTES - st->n));
+        if (r == 0) return -1;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            return -1;
+        }
+        st->n += (int)r;
+        if (st->n == DMF_FRAME_BYTES) {
+            memcpy(out[got++], st->part, DMF_FRAME_BYTES);
+            st->n = 0;
+        }
+    }
+    return got;
+}
+
+static int exchange_run_frames(void)
+{
+    struct fr_state st[NLINES];
+    memset(st, 0, sizeof(st));
+
+    struct timespec t0, now;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    unsigned long ring_ms_last = 0;
+    unsigned long frames = 0;
+
+    printf("[exchange] frame-relay mode%s\n",
+           compand == G711_ALAW ? " (G.711 A-law)"
+         : compand == G711_ULAW ? " (G.711 mu-law)" : "");
+    fflush(stdout);
+
+    while (!stop) {
+        for (int i = 0; i < NLINES; i++) service_ctl(&L[i], i);
+
+        for (int i = 0; i < NLINES; i++) {
+            uint8_t fr[8][DMF_FRAME_BYTES];
+            int n = fr_drain(L[i].audio, &st[i], fr, 8);
+            if (n < 0) { fprintf(stderr, "[exchange] line %d closed\n", i); stop = 1; break; }
+
+            int peer = i ^ 1;
+            for (int k = 0; k < n; k++) {
+                frames++;
+                if (dmf_frame_type(fr[k]) != (int)DMF_TYPE_AUDIO) continue;
+
+                int16_t *tx = (int16_t *)(fr[k] + 4);
+
+                /* First non-silence while off-hook means dialling started, and
+                 * a real exchange cuts dial tone on the first digit. */
+                if (L[i].offhook && !L[i].dialled) {
+                    for (int s2 = 0; s2 < DMF_FRAME_8K; s2++)
+                        if (tx[s2]) { L[i].dialled = 1; break; }
+                }
+                memcpy(L[i].lastf, tx, DMF_FRAME_8K * 2);
+                L[i].have_last = 1;
+
+                /*
+                 * One frame in from a line earns one frame back to it, which
+                 * keeps the flow balanced without the exchange needing a clock.
+                 * What it contains is the line model.
+                 */
+                uint8_t out[DMF_FRAME_BYTES];
+                uint32_t type = DMF_TYPE_AUDIO;
+                memset(out, 0, sizeof(out));
+                memcpy(out, &type, 4);
+                int16_t *rxp = (int16_t *)(out + 4);
+
+                if (L[i].offhook && L[peer].offhook) {
+                    if (L[peer].have_last)
+                        memcpy(rxp, L[peer].lastf, DMF_FRAME_8K * 2);
+                    if (compand)
+                        g711_roundtrip(rxp, DMF_FRAME_8K, compand);
+                } else if (L[i].offhook && !L[i].dialled) {
+                    gen_dialtone_8k(&L[i], rxp, DMF_FRAME_8K);
+                } else {
+                    L[i].phase[0] = L[i].phase[1] = 0.0;
+                }
+
+                if (link_write_all(L[i].audio, out, DMF_FRAME_BYTES) < 0) {
+                    fprintf(stderr, "[exchange] line %d write failed\n", i);
+                    stop = 1;
+                    break;
+                }
+            }
+        }
+        if (stop) break;
+
+        /* Ring cadence from the wall clock: 2 s of ~42 Hz bursts every 6 s. */
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        unsigned long ms = (now.tv_sec - t0.tv_sec) * 1000UL
+                         + (now.tv_nsec - t0.tv_nsec) / 1000000UL;
+        if (ms != ring_ms_last && (ms % 24) == 0) {
+            ring_ms_last = ms;
+            for (int i = 0; i < NLINES; i++) {
+                int peer = i ^ 1;
+                if (!L[i].offhook && L[peer].offhook && L[peer].dialled
+                    && (ms % 6000) < 2000) {
+                    L[i].rings++;
+                    link_send_ctl(L[i].ctl, LINK_MSG_RING);
+                }
+            }
+        }
+
+        struct timespec nap = { 0, 1000000 };   /* 1 ms */
+        nanosleep(&nap, NULL);
+    }
+
+    printf("[exchange] frame relay: %lu frames; rings %lu / %lu\n",
+           frames, L[0].rings, L[1].rings);
+    return 0;
+}
+
 int exchange_run(const char *self, int max_blocks)
 {
     signal(SIGINT, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    if (spawn_line(&L[0], self, "originate") != 0 ||
-        spawn_line(&L[1], self, "answer") != 0) {
-        fprintf(stderr, "exchange: cannot spawn modem processes\n");
-        return 1;
-    }
+    /* Read configuration BEFORE spawning: wire_dmframe decides the children's
+     * argv, so setting it afterwards leaves them speaking a different format
+     * from the one the relay expects -- silently, since both sides just stop
+     * making sense to each other. */
     dmchan = getenv("HSF_DMCHAN") ? 1 : 0;
+    {
+        const char *w = getenv("HSF_WIRE");
+        wire_dmframe = (w && !strcmp(w, "dmframe"));
+    }
     {
         const char *c = getenv("HSF_COMPAND");
         compand = (c && !strcmp(c, "alaw")) ? G711_ALAW
                 : (c && !strcmp(c, "ulaw")) ? G711_ULAW : G711_NONE;
+    }
+
+    if (spawn_line(&L[0], self, "originate") != 0 ||
+        spawn_line(&L[1], self, "answer") != 0) {
+        fprintf(stderr, "exchange: cannot spawn modem processes\n");
+        return 1;
     }
     for (int i = 0; i < NLINES; i++) { dmf_init(&enc[i]); dmf_init(&dec[i]); }
     printf("[exchange] line 0 pid %d, line 1 pid %d%s\n", L[0].pid, L[1].pid,
@@ -171,6 +339,16 @@ int exchange_run(const char *self, int max_blocks)
                    : compand == G711_ULAW ? "  [8 kHz channel, G.711 mu-law]"
                                           : "  [8 kHz channel, linear]") : "");
     fflush(stdout);
+
+    if (wire_dmframe) {
+        int rc = exchange_run_frames();
+        for (int i = 0; i < NLINES; i++) {
+            close(L[i].audio); close(L[i].ctl);
+            if (L[i].pid > 0) kill(L[i].pid, SIGTERM);
+        }
+        for (int i = 0; i < NLINES; i++) { int s2; if (L[i].pid > 0) waitpid(L[i].pid, &s2, 0); }
+        return rc;
+    }
 
     int16_t tx[NLINES][LINK_BLOCK_SAMPLES];
     int16_t rx[NLINES][LINK_BLOCK_SAMPLES];

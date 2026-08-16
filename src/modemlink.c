@@ -1,72 +1,145 @@
 /*
  * modemlink.c - the hwloop transport for a modem running in its own process.
  *
- * Replaces the in-memory crossbar of pair.c: instead of handing the peer's
- * samples over directly, we write our transmit block to the audio fd and read
- * the receive block back from it.
+ * Two wire modes:
  *
- * The blocking read is deliberate and is what paces the modem. The exchange
- * process produces exactly one receive block per transmit block, so the modem
- * advances in lock-step with it and cannot free-run ahead. That keeps phase 1
- * drift-free on purpose: the point here is to prove the process split, not to
- * test clock recovery. Introducing real drift is a later, separate exercise --
- * and it is the interesting one, since drift is what actually threatens an RTP
- * transport.
+ *   RAW      our own format: 128-sample 16 kHz blocks, one written and one
+ *            read per tick. Used between our own modem and exchange processes.
+ *
+ *   DMFRAME  the D-modem fork's format: 324-byte socket_frames carrying 160
+ *            samples S16LE at 8 kHz. Used to talk to a real d-modem or
+ *            slmodemd.
+ *
+ * The pacing differs between them, and that is the substantive part.
+ *
+ * In RAW mode exactly one block goes out and one comes back per tick, so
+ * blocking on the read keeps us in step for free and the exchange is the clock.
+ *
+ * In DMFRAME mode the rates do not line up -- two frames per five blocks -- so
+ * there is nothing to block on tick by tick. Nor does the peer have a clock:
+ * slmodemd simply selects, reads a frame, processes it and writes one back, as
+ * fast or as slow as it is fed. So in DMFRAME mode WE are the clock, the caller
+ * paces on absolute deadlines, and frame I/O is non-blocking with the FIFO
+ * absorbing the mismatch.
+ *
+ * That is not a preference. Our engine's timers come from the wall clock while
+ * its notion of elapsed audio comes from the sample count, so it cannot be run
+ * faster or slower than real time -- unlike their datapump, which can.
  */
 #define _GNU_SOURCE
+#include <errno.h>
+#include <poll.h>
 #include <stdio.h>
-#include <string.h>
-#include <unistd.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <string.h>
+#include <unistd.h>
 
 #include "hwloop.h"
 #include "link.h"
+#include "dmframe.h"
 #include "modemlink.h"
 
 static int g_audio_fd = -1;
 static int g_ctl_fd   = -1;
 static int g_offhook  = -1;      /* last state reported, -1 = never */
 static int g_dead;
+static int g_mode = MODEMLINK_RAW;
+
+static struct dmframe g_dm;
+/* Partial-frame accumulator: a stream socket may split a 324-byte frame, and
+ * treating a short read as fatal (as d-modem's own get_frame does) is a bug we
+ * should not copy. */
+static uint8_t g_part[DMF_FRAME_BYTES];
+static int     g_part_n;
 
 unsigned long modemlink_blocks;
 unsigned long modemlink_rings;
 unsigned long modemlink_tx_nz, modemlink_rx_nz;
+unsigned long modemlink_frames_in, modemlink_frames_out;
 
-static void transport(void *ctx, int idx, const uint16_t *tx, uint16_t *rx,
+/* Drain whatever complete frames are available, without blocking. */
+static void read_frames(void)
+{
+    for (;;) {
+        struct pollfd p = { .fd = g_audio_fd, .events = POLLIN };
+        if (poll(&p, 1, 0) <= 0 || !(p.revents & POLLIN)) return;
+
+        ssize_t r = read(g_audio_fd, g_part + g_part_n,
+                         (size_t)(DMF_FRAME_BYTES - g_part_n));
+        if (r == 0) { g_dead = 1; return; }
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+            g_dead = 1;
+            return;
+        }
+        g_part_n += (int)r;
+        if (g_part_n == DMF_FRAME_BYTES) {
+            g_part_n = 0;
+            modemlink_frames_in++;
+            dmf_push_frame(&g_dm, g_part);
+        }
+    }
+}
+
+static void transport(void *ctx, int idx, const uint16_t *txu, uint16_t *rxu,
                       unsigned n)
 {
     (void)ctx; (void)idx;
+    const int16_t *tx = (const int16_t *)txu;
+    int16_t       *rx = (int16_t *)rxu;
 
     if (g_dead || n != LINK_BLOCK_SAMPLES) {
-        memset(rx, 0, n * sizeof(uint16_t));
+        memset(rx, 0, n * sizeof(int16_t));
         return;
     }
 
-    if (link_write_all(g_audio_fd, tx, LINK_BLOCK_BYTES) < 0 ||
-        link_read_all(g_audio_fd, rx, LINK_BLOCK_BYTES) < 0) {
-        /* Exchange has gone away. Fall silent rather than spin on a dead fd. */
-        if (!g_dead) fprintf(stderr, "modemlink: audio link closed\n");
-        g_dead = 1;
-        memset(rx, 0, n * sizeof(uint16_t));
-        return;
+    if (g_mode == MODEMLINK_RAW) {
+        if (link_write_all(g_audio_fd, tx, LINK_BLOCK_BYTES) < 0 ||
+            link_read_all(g_audio_fd, rx, LINK_BLOCK_BYTES) < 0) {
+            /* Peer has gone away. Fall silent rather than spin on a dead fd. */
+            if (!g_dead) fprintf(stderr, "modemlink: audio link closed\n");
+            g_dead = 1;
+            memset(rx, 0, n * sizeof(int16_t));
+            return;
+        }
+    } else {
+        uint8_t fr[DMF_FRAME_BYTES];
+
+        dmf_push_block(&g_dm, tx, (int)n);
+        while (dmf_take_frame(&g_dm, fr)) {
+            if (link_write_all(g_audio_fd, fr, DMF_FRAME_BYTES) < 0) {
+                if (!g_dead) fprintf(stderr, "modemlink: audio link closed\n");
+                g_dead = 1;
+                break;
+            }
+            modemlink_frames_out++;
+        }
+        read_frames();
+        dmf_pull_block(&g_dm, rx, (int)n);
     }
+
     for (unsigned i = 0; i < n; i++) {
-        if (((const int16_t *)tx)[i]) modemlink_tx_nz++;
-        if (((const int16_t *)rx)[i]) modemlink_rx_nz++;
+        if (tx[i]) modemlink_tx_nz++;
+        if (rx[i]) modemlink_rx_nz++;
     }
     modemlink_blocks++;
 }
 
-void modemlink_init(int audio_fd, int ctl_fd)
+void modemlink_init(int audio_fd, int ctl_fd, int mode)
 {
     g_audio_fd = audio_fd;
     g_ctl_fd   = ctl_fd;
+    g_mode     = mode;
     g_dead     = 0;
+    g_part_n   = 0;
+    dmf_init(&g_dm);
     hwloop_set_transport(transport, NULL);
 }
 
-int modemlink_alive(void) { return !g_dead; }
+int modemlink_alive(void)      { return !g_dead; }
+int modemlink_self_paced(void) { return g_mode == MODEMLINK_DMFRAME; }
 
 void modemlink_service(void)
 {

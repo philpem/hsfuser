@@ -1,9 +1,17 @@
 #ifndef HSFUSER_MODEMLINK_H
 #define HSFUSER_MODEMLINK_H
-void modemlink_init(int audio_fd, int ctl_fd);
+
+/* Wire format on the audio fd. */
+#define MODEMLINK_RAW      0   /* our 128-sample 16 kHz blocks; peer paces us */
+#define MODEMLINK_DMFRAME  1   /* D-modem 324-byte socket_frames; we pace     */
+
+void modemlink_init(int audio_fd, int ctl_fd, int mode);
 void modemlink_service(void);
 int  modemlink_alive(void);
+int  modemlink_self_paced(void);   /* caller must supply the 8 ms tick itself */
+
 extern unsigned long modemlink_blocks;
 extern unsigned long modemlink_rings;
 extern unsigned long modemlink_tx_nz, modemlink_rx_nz;
+extern unsigned long modemlink_frames_in, modemlink_frames_out;
 #endif
