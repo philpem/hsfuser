@@ -95,20 +95,63 @@ static void run(struct impair *s, const int16_t *src, int16_t *dst,
 
 /* ------------------------------------------------------------------------ */
 
+/*
+ * The environment this test runs in is not ours -- build.sh runs it, and a
+ * bench script may well have CHAN_SNR exported. Clear both the prefixed and
+ * the bare name of every key, or "defaults" means "whatever the shell had".
+ */
+static const char *const KEYS[] = {
+    "SNR", "SNR_TC_MS", "ATTEN_DB", "LOSS", "BURST", "DELAY_MS", "JITTER_MS",
+    "DRIFT_PPM", "SLIP", "SLIP_MS", "SLIP_MAX_MS", "SEED", "STREAM", NULL
+};
+
+static void clean_env(void)
+{
+    char nm[64];
+    int i;
+    for (i = 0; KEYS[i]; i++) {
+        snprintf(nm, sizeof(nm), "CHAN_%s", KEYS[i]);       unsetenv(nm);
+        snprintf(nm, sizeof(nm), "CHAN_T_%s", KEYS[i]);     unsetenv(nm);
+    }
+}
+
 static void t_transparent(void)
 {
     char b[80];
     int n = 160, frames = 200;
+    double got;
 
-    printf("\n1. DEFAULTS -- every impairment off\n");
+    printf("\n1. DEFAULTS AND THE ENVIRONMENT\n");
+    clean_env();
     impair_init(&I, 8000);
-    impair_env(&I, "CHAN_NOTHING_");     /* nothing set: pure defaults */
+    impair_env(&I, "CHAN_T_");
     gen_noise(in, frames * n, 8000);
     run(&I, in, out, frames, n);
     snprintf(b, sizeof(b), "(%d samples)", frames * n);
     check("off by default: output is bit-identical to input",
           memcmp(in, out, (size_t)frames * n * sizeof(int16_t)) == 0 &&
           !impair_active(&I), b);
+
+    /* The documented fallback: a bare CHAN_ name configures every direction,
+     * and a prefixed one overrides it for that direction only. */
+    setenv("CHAN_ATTEN_DB", "6", 1);
+    impair_init(&I, 8000);
+    impair_env(&I, "CHAN_T_");
+    run(&I, in, out, frames, n);
+    got = -20.0 * log10(rms(out, 0, frames * n) / rms(in, 0, frames * n));
+    snprintf(b, sizeof(b), "(CHAN_ATTEN_DB=6 -> %.2f dB)", got);
+    check("an unprefixed CHAN_ key reaches a prefixed object",
+          fabs(got - 6.0) < 0.1, b);
+
+    setenv("CHAN_T_ATTEN_DB", "3", 1);
+    impair_init(&I, 8000);
+    impair_env(&I, "CHAN_T_");
+    run(&I, in, out, frames, n);
+    got = -20.0 * log10(rms(out, 0, frames * n) / rms(in, 0, frames * n));
+    snprintf(b, sizeof(b), "(CHAN_T_ATTEN_DB=3 -> %.2f dB)", got);
+    check("the prefixed key wins over the bare one",
+          fabs(got - 3.0) < 0.1, b);
+    clean_env();
 }
 
 static void t_atten(void)

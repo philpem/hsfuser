@@ -32,6 +32,7 @@
 #include "link.h"
 #include "dmframe.h"
 #include "g711.h"
+#include "impair.h"
 #include "exchange.h"
 
 #define NLINES 2
@@ -88,6 +89,18 @@ static int compand;
 /* HSF_WIRE=dmframe makes the modem<->exchange link itself carry socket_frames,
  * which is what a real d-modem or slmodemd would be handed. */
 static int wire_dmframe;
+
+/*
+ * Channel impairments, one object per DIRECTION, applied to what each line
+ * sends. That matches chanshim.py's model, where each shim impairs its own
+ * transmit -- and it is why we need our own copy at all: as slmodemd's -e
+ * child we take the place of the shim that used to impair OUR transmit, so
+ * connecting to theirs unmodified would leave one direction clean and quietly
+ * half-model the channel.
+ *
+ * Heap, not stack: the struct carries the delay/jitter ring and is ~64 KB.
+ */
+static struct impair *imp[NLINES];
 static struct dmframe enc[NLINES], dec[NLINES];
 static unsigned long dm_frames;
 
@@ -223,6 +236,18 @@ static int exchange_run_frames(void)
     unsigned long ring_ms_last = 0;
     unsigned long frames = 0;
 
+    for (int i = 0; i < NLINES; i++) {
+        /* Heap: the delay/jitter ring makes this ~64 KB, too big for stack. */
+        imp[i] = calloc(1, sizeof(struct impair));
+        if (!imp[i]) { fprintf(stderr, "[exchange] out of memory\n"); return 1; }
+        impair_init(imp[i], DMF_RATE_8K);
+        impair_env(imp[i], "CHAN_");
+        if (impair_active(imp[i])) {
+            char d[256];
+            impair_describe(imp[i], d, sizeof(d));
+            printf("[exchange] line %d transmit impairments: %s\n", i, d);
+        }
+    }
     printf("[exchange] frame-relay mode%s\n",
            compand == G711_ALAW ? " (G.711 A-law)"
          : compand == G711_ULAW ? " (G.711 mu-law)" : "");
@@ -266,6 +291,16 @@ static int exchange_run_frames(void)
                 if (L[i].offhook && L[peer].offhook) {
                     if (L[peer].have_last)
                         memcpy(rxp, L[peer].lastf, DMF_FRAME_8K * 2);
+                    /* The peer's transmit crossing to us: its impairments,
+                     * then the codec, in that order -- the trunk companding
+                     * happens after the line, not before it. A lost frame is
+                     * already zeroed and still consumes from the ring, so the
+                     * call is never skipped. */
+                    /* Skip entirely when nothing is configured: the model
+                     * always runs the delay/jitter ring, so leaving it in the
+                     * path costs latency even with every impairment off. */
+                    if (impair_active(imp[peer]))
+                        impair_process(imp[peer], rxp, DMF_FRAME_8K);
                     if (compand)
                         g711_roundtrip(rxp, DMF_FRAME_8K, compand);
                 } else if (L[i].offhook && !L[i].dialled) {
