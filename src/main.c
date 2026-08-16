@@ -40,6 +40,7 @@ extern char *scr_file_name;
 extern int   scr_active;
 
 void hsf_fake_current_init(void);
+void hsf_sandbox_path(const char *name, char *out, size_t outsz);
 void hsf_time_init(void);
 void hsf_time_tick(void);
 void hsf_run_timers(void);
@@ -134,8 +135,19 @@ int main(int argc, char **argv)
 
     hwloop_trace = getenv("HSF_TRACE") ? 1 : 0;
     if (getenv("HSF_SCR")) {
+        char real[1024];
         scr_file_name = getenv("HSF_SCR");
-        printf("SCR trace -> %s\n", scr_file_name);
+        /*
+         * filp_open sandboxes every path under $HSFUSER_ROOT, so the file does
+         * NOT appear where HSF_SCR says. Print where it actually lands -- not
+         * doing so cost a false "the trace produces no output" conclusion.
+         * Note the name must contain XXXX: literal names are opened O_TRUNC
+         * and so are re-truncated on every open.
+         */
+        hsf_sandbox_path(scr_file_name, real, sizeof(real));
+        printf("SCR trace -> %s\n", real);
+        if (!strstr(scr_file_name, "XXXX"))
+            printf("  warning: no XXXX in name; it will be truncated on each open\n");
     }
     hsf_fake_current_init();
     hsf_time_init();

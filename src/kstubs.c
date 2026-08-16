@@ -275,7 +275,9 @@ void __put_user_4(void) { UNIMPL("__put_user_4"); }
  * file). Redirect everything under a sandbox so we neither need root nor
  * scribble outside the build tree. HSFUSER_ROOT overrides the default.
  */
-static void sandbox_path(const char *name, char *out, size_t outsz)
+void hsf_sandbox_path(const char *name, char *out, size_t outsz);
+
+void hsf_sandbox_path(const char *name, char *out, size_t outsz)
 {
     const char *root = getenv("HSFUSER_ROOT");
     if (!root) root = "build/root";
@@ -365,7 +367,7 @@ static const struct kfile_operations kf_ops = {
 void *filp_open(const char *name, int flags, int mode)
 {
     char path[1024];
-    sandbox_path(name, path, sizeof(path));
+    hsf_sandbox_path(name, path, sizeof(path));
 
     int fd = open(path, flags, mode ? mode : 0644);
     if (fd < 0) {
