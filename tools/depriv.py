@@ -235,6 +235,73 @@ def stub(path):
     return done
 
 
+#
+# fbks_mod.o caches the V.32/V.32bis datapump in a module-global singleton
+# (`pV32`), the only singleton in the datapump set -- fsks/v34/v90 all allocate
+# unconditionally. With two modem instances in ONE process they share it:
+#
+#   answering side allocates the CV32
+#   originating side is handed the SAME object from the cache
+#   originating side's teardown runs ~CV32 (resetting the vptr to the abstract
+#     base __vt_6CModem) and operator delete
+#   answering side keeps calling Apply() every 8 ms -> ~89 "pure virtual method
+#     called" per run, on a freed object
+#
+# It survives only because MemMgr_Free's arena range check rejects the
+# cross-instance free, so the memory is not actually recycled. That is a
+# use-after-free we are relying on being harmless.
+#
+# This is a latent defect in the original driver, dormant on the single-card
+# hardware it shipped for (two HSF cards in 2000 would have hit it too), and
+# exposed by our harness running two instances in one address space. Forcing a
+# fresh allocation removes it. The real fix is one modem per process, which
+# removes this and every other module-global aliasing hazard at once.
+#
+SINGLETON_PATCH = {
+    'fbks_mod.o': {
+        'symbol': 'GetModemInstance__FUs',
+        'offset': 0x30,
+        # mov pV32,%eax ; test %eax,%eax ; jne <return cached>
+        'expect': bytes((0xA1, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC0, 0x75)),
+        'patch_at': 7,                       # the jne
+        'replace': bytes((0x90, 0x90)),      # nop nop -> always allocate
+    },
+}
+
+
+def patch_singleton(path):
+    """Force per-instance allocation of the cached V.32 datapump."""
+    import os.path
+    base = os.path.basename(path)
+    spec = SINGLETON_PATCH.get(base)
+    if not spec:
+        return None
+    syms = symbol_offsets(path)
+    name = next((n for n in syms if n.startswith('GetModemInstance')), None)
+    if not name:
+        return None
+    secs = section_map(path)
+    sec, vma = syms[name]
+    if sec not in secs:
+        return None
+    svma, soff, _ = secs[sec]
+    off = soff + (vma - svma) + spec['offset']
+    with open(path, 'r+b') as f:
+        blob = bytearray(f.read())
+        got = bytes(blob[off:off + len(spec['expect'])])
+        if got != spec['expect']:
+            # Fail loudly rather than corrupting an object we do not recognise.
+            print(f"   ! {base}: singleton pattern not found at {name}+"
+                  f"{spec['offset']:#x} (saw {got.hex()}) -- NOT patched",
+                  file=sys.stderr)
+            return None
+        at = off + spec['patch_at']
+        blob[at:at + len(spec['replace'])] = spec['replace']
+        f.seek(0)
+        f.write(blob)
+    return name
+
+
 if __name__ == '__main__':
     total = 0
     for p in sys.argv[1:]:
@@ -248,4 +315,7 @@ if __name__ == '__main__':
         c = patch_current(p)
         if c:
             print(f"   {p.split('/')[-1]:<20} {c} current-from-esp site(s) repointed")
+        g = patch_singleton(p)
+        if g:
+            print(f"   {p.split('/')[-1]:<20} de-singletoned {g} (per-instance V.32)")
     print(f"   total: {total} privileged instruction(s) neutralised")
