@@ -1,0 +1,65 @@
+#!/bin/bash
+# Build the userspace HSF harness from the year-2000 PCI_56K_V2 driver objects.
+#
+# The 2.2 kernel gave each module its own symbol namespace, exporting only the
+# symbols listed in its __ksymtab. v34module and v90_mod both carry hundreds of
+# identical C++ symbols, so we must reproduce that privacy or the link collides.
+# objcopy --keep-global-symbol does exactly that: named symbols stay global,
+# everything else becomes local.
+set -eu
+
+TOP="$(cd "$(dirname "$0")" && pwd)"
+DRV="${DRV:-/home/philpem/dev/softmodems/conexant/PCI_56K_V2}"
+OBJ="$TOP/build/obj"
+mkdir -p "$OBJ"
+
+# Modules to link. mod_basic2 (PCI hardware) and myserial (TTY) are included
+# for the go/no-go link test; both get replaced by our own code later.
+MODULES="dbgscr_mod fsks_mod tones_mod v34module v90_mod fbks_mod \
+         mod_octopus mod_basic2 mod_dev_mgr mod_session_ctrl myserial"
+
+echo "== privatising module symbols =="
+for m in $MODULES; do
+    src="$DRV/$m.o"
+    dst="$OBJ/$m.o"
+
+    # Public surface = the module's ksymtab exports, plus init/cleanup which we
+    # rename per-module so they don't collide.
+    nm --defined-only "$src" | sed -n 's/.*__ksymtab_//p' | sort -u > "$OBJ/$m.keep"
+    printf 'init_module\ncleanup_module\n' >> "$OBJ/$m.keep"
+    sort -u -o "$OBJ/$m.keep" "$OBJ/$m.keep"
+
+    # Everything else global becomes local -- EXCEPT symbols living in
+    # .gnu.linkonce.* sections. GCC 2.x emits C++ template instantiations and
+    # vtables there for cross-object deduplication; localising them makes the
+    # linker discard the section while references to it remain.
+    nm -f sysv --defined-only "$src" \
+        | awk -F'|' 'NR>6 && NF>6 {
+              name=$1; cls=$3; sect=$7;
+              gsub(/ /,"",name); gsub(/ /,"",cls); gsub(/[ \t]/,"",sect);
+              if (cls ~ /^[A-Z]$/ && sect !~ /^\.gnu\.linkonce/) print name;
+          }' | sort -u > "$OBJ/$m.allglob"
+
+    comm -23 "$OBJ/$m.allglob" "$OBJ/$m.keep" > "$OBJ/$m.local"
+
+    objcopy --localize-symbols="$OBJ/$m.local" \
+            --redefine-sym "init_module=hsf_init_$m" \
+            --redefine-sym "cleanup_module=hsf_cleanup_$m" \
+            "$src" "$dst"
+
+    printf "   %-18s %4d localised, %d exported\n" \
+        "$m" "$(wc -l < "$OBJ/$m.local")" "$(( $(wc -l < "$OBJ/$m.keep") - 2 ))"
+done
+
+echo "== compiling support code =="
+CFLAGS="-m32 -g -O1 -fno-strict-aliasing -Wall -Wno-unused-parameter -Wno-builtin-declaration-mismatch"
+gcc $CFLAGS -c "$TOP/src/kstubs.c" -o "$OBJ/kstubs.o"
+gcc $CFLAGS -c "$TOP/src/main.c"   -o "$OBJ/main.o"
+
+echo "== linking =="
+gcc -m32 -g -no-pie -o "$TOP/build/hsfuser" \
+    "$OBJ/main.o" "$OBJ/kstubs.o" \
+    $(for m in $MODULES; do echo "$OBJ/$m.o"; done) \
+    -Wl,--no-as-needed -lm -lpthread
+
+echo "== done: $TOP/build/hsfuser =="
