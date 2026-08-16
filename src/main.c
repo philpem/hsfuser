@@ -13,6 +13,7 @@
 #include <time.h>
 #include "hwloop.h"
 #include "pair.h"
+#include "pty.h"
 
 /* Per-module init entry points, renamed by build.sh from init_module. */
 int  hsf_init_dbgscr_mod(void);
@@ -125,6 +126,7 @@ static void at_cmd(void *h, const char *cmd, int rounds)
 int main(int argc, char **argv)
 {
     int pair_mode = (argc > 1 && strcmp(argv[1], "pair") == 0);
+    int pty_mode  = (argc > 1 && strcmp(argv[1], "pty")  == 0);
     int stop_after = NMODS;
 
     printf("hsfuser harness\n");
@@ -167,7 +169,7 @@ int main(int argc, char **argv)
 
     printf("ComCtrlGetInterfaceVersion() = %lu\n", ccVersion());
 
-    int nmodems = pair_mode ? 2 : 1;
+    int nmodems = (pair_mode || pty_mode) ? 2 : 1;
     void *h[2] = { NULL, NULL };
     for (int i = 0; i < nmodems; i++) {
         h[i] = ccCreate();
@@ -176,6 +178,30 @@ int main(int argc, char **argv)
         fflush(stdout);
     }
     printf("hw instances created: %d\n", hwloop_instance_count());
+
+    if (pty_mode) {
+        /*
+         * Expose both modems on pseudo-terminals and run the exchange
+         * indefinitely, so they can be driven from ordinary terminal software.
+         * The line model is the same one pair mode uses, so a call placed with
+         * ATD from one PTY rings the other.
+         */
+        pair_init(hwloop_instance_count());
+        for (int i = 0; i < nmodems; i++) {
+            int p = pty_attach(h[i], ccRead, ccWrite);
+            if (p < 0) { fprintf(stderr, "pty attach failed\n"); return 1; }
+            printf("modem %d -> %s\n", i, pty_name(p));
+        }
+        printf("\nBoth modems are on the line model from pair.c:\n"
+               "  set one to answer   : ATS0=1\n"
+               "  dial from the other : ATDT5551234\n"
+               "Ctrl-C to stop.\n\n");
+        fflush(stdout);
+        for (;;) {
+            run_ticks(1);
+            pty_pump();
+        }
+    }
 
     if (!pair_mode) {
         static const char *cmds[] = { "ATE0\r", "AT\r", "ATI3\r" };
