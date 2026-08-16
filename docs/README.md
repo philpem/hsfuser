@@ -21,6 +21,8 @@ so an orphaned driver can run without its original silicon.
 | **[session-start.md](session-start.md)** | What gates a modem session, the ATD/ATA path, and why `ATX` cannot disable dial-tone detection. |
 | **[comctrl-interface.md](comctrl-interface.md)** | The DTE (AT command / data) API and its 2010 equivalent. |
 | **[nvm-format.md](nvm-format.md)** | The `inf2bin` config container: header, index table, all 18 codes, and authoring hazards. |
+| **[debug-trace.md](debug-trace.md)** | The driver's own SCR trace: how to switch it on, and why there are no categories to enable. |
+| **[pure-virtual.md](pure-virtual.md)** | The V.32 singleton use-after-free that two in-process instances triggered. |
 
 ---
 
@@ -73,6 +75,11 @@ to re-derive them.
 - **The ring quantum is a flag, or a sample count.** Neither: it is one ring
   cycle, and the *notification rate* matters as much as the value. See
   §5 of `ring-detection.md`.
+- **The SCR trace produces no entries.** It produces ~1730 lines. The file is
+  not where `HSF_SCR` says (`filp_open` sandboxes it) and the name must contain
+  `XXXX` or `O_TRUNC` empties it on every open.
+- **`pure virtual method called` means a gap in our backend.** No — it is a
+  use-after-free in the original `fbks_mod.o`, dormant on one-card hardware.
 - **Missing `emms` was turning the datapump's float maths to NaN.** Plausible,
   and wrong — fixing it changed nothing. The fix is retained as more faithful,
   not as a bug fix.
@@ -87,15 +94,26 @@ to re-derive them.
 Working: module load, AT command prompt, NVM config, dialling, ring detection,
 auto-answer, training to `CONNECT 115200` between two instances.
 
+Also working: data verified byte-for-byte in both directions; ~29 kbps measured
+with incompressible payload (a real V.34 rate) and ~84 kbps with compressible,
+confirming V.42bis is active; each modem exposed on a PTY so ordinary serial
+software can drive it; and the driver's own SCR trace producing ~1730 lines per
+call.
+
 Open:
 
-- **Data has not been verified over the trained link.** `CONNECT` proves the
-  handshake completed, not that bytes flow.
-- `pure virtual method called` is logged repeatedly during the answer path. It
-  does not prevent training, but something's vtable slot is unimplemented.
-- The driver's own SCR trace is switched on and writes a header, but no module
-  emits entries; enabling categories probably runs through
-  `DebugMgrGetInterface` / `SetDebugMgrGlobals`.
+- **One modem per process.** The driver objects carry module-global state and
+  were written for one card per address space. We found and patched one
+  aliasing hazard (the V.32 singleton, see `pure-virtual.md`) but there is no
+  reason to think it is the only one — just the one that produced a visible
+  symptom. Two processes over a socket removes the class, and is the topology
+  the SIP work needs anyway.
+- **Floats print as `-2147483648.-2147483648` in the trace.** `Float2Str` is a
+  hand-written x87 routine and INT_MIN in both halves is exactly its
+  invalid-conversion result, so the values are NaN or ±infinity. Not caused by
+  our FPU stubs (tested). Unresolved whether the infinities are legitimate.
+- **Long-run stability unmeasured.** An 8 KB transfer is not minutes of traffic
+  with retrain counting.
 - Everything so far is on the 2000 driver. The 2010 `hsfmodem` build has the
   same architecture behind an obfuscated 29/30-entry vtable — see the analysis
   in the parent directory for the mapping between them.
