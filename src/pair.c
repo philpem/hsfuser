@@ -45,11 +45,18 @@ unsigned long pair_connected[MAXI];
 unsigned long pair_rings[MAXI];
 
 /*
- * Ring cadence. The caller going off-hook makes the exchange ring the other
- * end; a burst every 3 s is close enough to UK/US cadence for a modem whose
- * S0 is set to answer on the first ring.
+ * Ring cadence.
+ *
+ * CRingDetector::RingDetected is a timed state machine, not an edge trigger:
+ * SM_LOOK4RINGON reads a timestamp from the RTMgr on every call and measures
+ * how long ring has been asserted (this->[0xc0]/[0xc4]). Real hardware raises
+ * the ring interrupt repeatedly for as long as ring voltage is present, so we
+ * must assert it on every tick through the burst rather than once per burst.
+ *
+ * UK-ish cadence: 2 s ringing, 4 s silent.
  */
-#define RING_PERIOD_BLOCKS 375     /* 375 * 8 ms = 3.0 s */
+#define RING_ON_BLOCKS    250      /* 250 * 8 ms = 2.0 s */
+#define RING_CYCLE_BLOCKS 750      /* 750 * 8 ms = 6.0 s */
 
 static unsigned count_nonzero(const int16_t *p, unsigned n)
 {
@@ -101,8 +108,9 @@ static void crossbar(void *ctx, int idx, const uint16_t *txu, uint16_t *rxu,
 
     /* Once the caller has dialled, the exchange starts ringing the callee. */
     if (!me_off && peer_off && peer < npeers && has_dialled[peer]) {
-        if ((pair_blocks[idx] % RING_PERIOD_BLOCKS) == 1) {
-            pair_rings[idx]++;
+        unsigned long phase = pair_blocks[idx] % RING_CYCLE_BLOCKS;
+        if (phase < RING_ON_BLOCKS) {
+            pair_rings[idx]++;          /* counts asserted blocks, not bursts */
             hwloop_send_ring(idx);
         }
     }
