@@ -311,6 +311,62 @@ int main(int argc, char **argv)
     printf("\n0 -> 1: %s\n", ok01 ? "VERIFIED (256 bytes byte-for-byte)" : "FAILED");
     printf("1 -> 0: %s\n", ok10 ? "VERIFIED (256 bytes byte-for-byte)" : "FAILED");
 
+    /*
+     * Throughput. CONNECT 115200 is the DTE speed, not the line rate, so the
+     * only honest way to know what the carrier is doing is to time a bulk
+     * transfer. Sent one direction only, to measure the link rather than the
+     * harness's ability to interleave.
+     */
+    if (ok01 && ok10 && getenv("HSF_THROUGHPUT")) {
+        const int BULK = 8192;
+        static unsigned char tx[8192], rx[16384];
+        /*
+         * Incompressible payload. A structured pattern lets V.42bis compress
+         * it and reports a rate far above any real line rate, which measures
+         * the compressor rather than the carrier. HSF_COMPRESSIBLE=1 switches
+         * back to a repetitive pattern to show the difference.
+         */
+        if (getenv("HSF_COMPRESSIBLE")) {
+            for (int i = 0; i < BULK; i++) tx[i] = (unsigned char)(i * 31 + i / 251);
+        } else {
+            unsigned int lcg = 0x1234567u;
+            for (int i = 0; i < BULK; i++) {
+                lcg = lcg * 1103515245u + 12345u;
+                tx[i] = (unsigned char)(lcg >> 16);
+            }
+        }
+
+        int sent = 0, recv = 0;
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+
+        /* drain anything left over from the verification phase */
+        while (ccRead(h[1], rx, sizeof(rx)) > 0) { }
+
+        for (int round = 0; round < 4000 && recv < BULK; round++) {
+            if (sent < BULK) {
+                int k = ccWrite(h[0], tx + sent, BULK - sent);
+                if (k > 0) sent += k;
+            }
+            run_ticks(2);
+            int k = ccRead(h[1], rx + recv, (int)sizeof(rx) - recv);
+            if (k > 0) recv += k;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+
+        double secs = (t1.tv_sec - t0.tv_sec)
+                    + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+        int match = (recv >= BULK) && memcmp(rx, tx, BULK) == 0;
+
+        printf("\n=== throughput (0 -> 1) ===\n");
+        printf("sent %d, received %d in %.2f s\n", sent, recv, secs);
+        if (secs > 0.0)
+            printf("effective rate: %.0f bytes/s  (~%.0f bps payload)\n",
+                   recv / secs, recv * 8.0 / secs);
+        printf("content: %s\n", match ? "VERIFIED"
+                                      : (recv >= BULK ? "MISMATCH" : "SHORT"));
+    }
+
     printf("\nreached end of harness\n");
     return (ok01 && ok10) ? 0 : 1;
 }
