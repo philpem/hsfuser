@@ -88,6 +88,25 @@ def main():
 
         ok01 = got_b[:128] == pat_a
         ok10 = got_a[:128] == pat_b
+
+        # Throughput, one direction, incompressible payload. A structured
+        # pattern gets eaten by V.42bis and measures the compressor instead
+        # of the carrier.
+        if ok01 and ok10 and os.environ.get("HSF_THROUGHPUT"):
+            import random
+            rnd = random.Random(1234)
+            bulk = bytes(rnd.getrandbits(8) for _ in range(4096))
+            drain(a, 0.5); drain(b, 0.5)
+            t0 = time.time()
+            os.write(a, bulk)
+            got = b""
+            while time.time() - t0 < 120 and len(got) < len(bulk):
+                got += drain(b, 0.2)
+            el = time.time() - t0
+            ok = got[:len(bulk)] == bulk
+            print(f"throughput: {len(got)} bytes in {el:.1f}s "
+                  f"= {len(got)/el:.0f} B/s (~{len(got)*8/el:.0f} bps), "
+                  f"{'VERIFIED' if ok else 'MISMATCH'}")
         print(f"originate -> answer: {'VERIFIED' if ok01 else 'FAILED'} "
               f"({len(got_b)} bytes)")
         print(f"answer -> originate: {'VERIFIED' if ok10 else 'FAILED'} "
