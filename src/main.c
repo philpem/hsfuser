@@ -223,8 +223,15 @@ int main(int argc, char **argv)
         /* Init commands, issued one per block: the AT parser wants one line
          * at a time, and cramming several into a single write leaves later
          * ones unprocessed -- which silently costs auto-answer. */
-        static const char *init_answer[]    = { "ATE0\r", "ATM0\r", "ATS0=1\r", NULL };
-        static const char *init_originate[] = { "ATE0\r", "ATM0\r", "ATX3\r",   NULL };
+        /* HSF_W selects what the CONNECT result code reports; W2 should give
+         * the carrier (DCE) rate rather than the DTE rate. */
+        static char wcmd[16];
+        snprintf(wcmd, sizeof(wcmd), "%s\r",
+                 getenv("HSF_W") ? getenv("HSF_W") : "ATW2");
+        static const char *init_answer[]    = { "ATE0\r", "ATM0\r", NULL, "ATS0=1\r", NULL };
+        static const char *init_originate[] = { "ATE0\r", "ATM0\r", NULL, "ATX3\r",   NULL };
+        init_answer[2] = wcmd;
+        init_originate[2] = wcmd;
         const char **init = (strcmp(role, "answer") == 0) ? init_answer
                                                           : init_originate;
         int init_i = 0;

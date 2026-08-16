@@ -95,18 +95,38 @@ def main():
         if ok01 and ok10 and os.environ.get("HSF_THROUGHPUT"):
             import random
             rnd = random.Random(1234)
-            bulk = bytes(rnd.getrandbits(8) for _ in range(4096))
+            nbytes = int(os.environ.get("HSF_BULK", "65536"))
+            bulk = bytes(rnd.getrandbits(8) for _ in range(nbytes))
             drain(a, 0.5); drain(b, 0.5)
-            t0 = time.time()
-            os.write(a, bulk)
+
+            # Feed continuously; a single write only queues what the PTY
+            # buffer holds, which then measures the buffer, not the carrier.
+            sent = 0
             got = b""
-            while time.time() - t0 < 120 and len(got) < len(bulk):
-                got += drain(b, 0.2)
-            el = time.time() - t0
-            ok = got[:len(bulk)] == bulk
-            print(f"throughput: {len(got)} bytes in {el:.1f}s "
-                  f"= {len(got)/el:.0f} B/s (~{len(got)*8/el:.0f} bps), "
+            t0 = time.time()
+            t_first = None
+            while time.time() - t0 < 300 and len(got) < nbytes:
+                if sent < nbytes:
+                    try:
+                        k = os.write(a, bulk[sent:sent + 4096])
+                        sent += k
+                    except BlockingIOError:
+                        pass
+                chunk = drain(b, 0.05)
+                if chunk and t_first is None:
+                    t_first = time.time()      # exclude call-setup latency
+                got += chunk
+            t_end = time.time()
+
+            ok = got[:nbytes] == bulk
+            el_total = t_end - t0
+            el_steady = (t_end - t_first) if t_first else el_total
+            print(f"throughput: {len(got)}/{nbytes} bytes, "
                   f"{'VERIFIED' if ok else 'MISMATCH'}")
+            print(f"  including startup : {len(got)/el_total:8.0f} B/s "
+                  f"(~{len(got)*8/el_total:6.0f} bps) over {el_total:.1f}s")
+            print(f"  steady state      : {len(got)/el_steady:8.0f} B/s "
+                  f"(~{len(got)*8/el_steady:6.0f} bps) over {el_steady:.1f}s")
         print(f"originate -> answer: {'VERIFIED' if ok01 else 'FAILED'} "
               f"({len(got_b)} bytes)")
         print(f"answer -> originate: {'VERIFIED' if ok10 else 'FAILED'} "
