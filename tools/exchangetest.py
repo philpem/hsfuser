@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""
+exchangetest.py - end-to-end test of the split (one-modem-per-process) setup.
+
+Starts `hsfuser exchange`, which spawns a modem process per line, discovers the
+PTY each one publishes, waits for both to train, then pushes a distinct byte
+pattern each way and verifies it. Everything is driven through /dev/pts only --
+no internal APIs -- so this exercises the same path a real application would.
+
+Distinct patterns per direction on purpose: a loopback anywhere in the transport
+would otherwise look identical to a working link.
+"""
+import os
+import re
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BIN = os.path.join(HERE, os.pardir, "build", "hsfuser")
+
+
+def drain(fd, timeout=0.3):
+    out = b""
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            chunk = os.read(fd, 4096)
+            if chunk:
+                out += chunk
+                continue
+        except BlockingIOError:
+            pass
+        except OSError:
+            break
+        time.sleep(0.02)
+    return out
+
+
+def main():
+    proc = subprocess.Popen([BIN, "exchange", "0"], stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True)
+
+    ptys = {}
+    end = time.time() + 40
+    while time.time() < end and len(ptys) < 2:
+        line = proc.stdout.readline()
+        if not line:
+            break
+        m = re.search(r"modem\[(\w+)\].*-> (/dev/pts/\d+)", line)
+        if m:
+            ptys[m.group(1)] = m.group(2)
+    if len(ptys) < 2:
+        print(f"FAIL: found {len(ptys)} PTYs, expected 2")
+        proc.kill()
+        return 1
+    print(f"originate on {ptys['originate']}, answer on {ptys['answer']}")
+
+    a = os.open(ptys["originate"], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    b = os.open(ptys["answer"], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    rc = 1
+    try:
+        # The modem processes place the call themselves; just watch for it.
+        print("waiting for training (up to 120 s)...")
+        buf_a = buf_b = b""
+        end = time.time() + 120
+        while time.time() < end:
+            buf_a += drain(a, 0.2)
+            buf_b += drain(b, 0.2)
+            if b"CONNECT" in buf_a and b"CONNECT" in buf_b:
+                break
+        print(f"  originate: {buf_a[-40:]!r}")
+        print(f"  answer:    {buf_b[-40:]!r}")
+        if not (b"CONNECT" in buf_a and b"CONNECT" in buf_b):
+            print("FAIL: no CONNECT")
+            return 1
+
+        pat_a = bytes((ord('A') + (i % 26)) for i in range(128))
+        pat_b = bytes((ord('0') + (i % 10)) for i in range(128))
+        os.write(a, pat_a)
+        os.write(b, pat_b)
+
+        got_a = got_b = b""
+        end = time.time() + 60
+        while time.time() < end and (len(got_b) < 128 or len(got_a) < 128):
+            got_a += drain(a, 0.2)
+            got_b += drain(b, 0.2)
+
+        ok01 = got_b[:128] == pat_a
+        ok10 = got_a[:128] == pat_b
+        print(f"originate -> answer: {'VERIFIED' if ok01 else 'FAILED'} "
+              f"({len(got_b)} bytes)")
+        print(f"answer -> originate: {'VERIFIED' if ok10 else 'FAILED'} "
+              f"({len(got_a)} bytes)")
+        rc = 0 if (ok01 and ok10) else 1
+    finally:
+        os.close(a)
+        os.close(b)
+        proc.kill()
+        proc.wait()
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
