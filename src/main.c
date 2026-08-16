@@ -232,6 +232,59 @@ int main(int argc, char **argv)
     printf("modem 1: [%s]\n", esc(b1));
     pair_stats();
 
+    /*
+     * CONNECT only proves the handshake completed. Prove the carrier actually
+     * carries data: push a known pattern each way and verify content and order.
+     */
+    if (!(strstr(b0, "CONNECT") && strstr(b1, "CONNECT"))) {
+        printf("\nnot trained -- skipping data test\n");
+        printf("\nreached end of harness\n");
+        return 1;
+    }
+
+    printf("\n=== data test over the trained link ===\n");
+    fflush(stdout);
+
+    enum { PATLEN = 256 };
+    static char pat0[PATLEN], pat1[PATLEN];
+    for (int i = 0; i < PATLEN; i++) {
+        pat0[i] = (char)('A' + (i % 26));
+        pat1[i] = (char)('0' + (i % 10));
+    }
+
+    static char got0[4096], got1[4096];
+    int sent0 = 0, sent1 = 0, n0d = 0, n1d = 0;
+
+    for (int round = 0; round < 400; round++) {
+        if (sent0 < PATLEN) {
+            int k = ccWrite(h[0], pat0 + sent0, PATLEN - sent0);
+            if (k > 0) sent0 += k;
+        }
+        if (sent1 < PATLEN) {
+            int k = ccWrite(h[1], pat1 + sent1, PATLEN - sent1);
+            if (k > 0) sent1 += k;
+        }
+        run_ticks(25);
+        int k;
+        k = ccRead(h[0], got0 + n0d, (int)sizeof(got0) - 1 - n0d);
+        if (k > 0) n0d += k;
+        k = ccRead(h[1], got1 + n1d, (int)sizeof(got1) - 1 - n1d);
+        if (k > 0) n1d += k;
+        if (n0d >= PATLEN && n1d >= PATLEN) break;
+    }
+
+    printf("0 -> 1: sent %d, received %d\n", sent0, n1d);
+    printf("1 -> 0: sent %d, received %d\n", sent1, n0d);
+
+    int ok01 = (n1d >= PATLEN) && memcmp(got1, pat0, PATLEN) == 0;
+    int ok10 = (n0d >= PATLEN) && memcmp(got0, pat1, PATLEN) == 0;
+
+    if (!ok01 && n1d > 0) printf("  0->1 got: [%.48s]\n", got1);
+    if (!ok10 && n0d > 0) printf("  1->0 got: [%.48s]\n", got0);
+
+    printf("\n0 -> 1: %s\n", ok01 ? "VERIFIED (256 bytes byte-for-byte)" : "FAILED");
+    printf("1 -> 0: %s\n", ok10 ? "VERIFIED (256 bytes byte-for-byte)" : "FAILED");
+
     printf("\nreached end of harness\n");
-    return 0;
+    return (ok01 && ok10) ? 0 : 1;
 }
