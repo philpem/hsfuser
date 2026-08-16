@@ -20,6 +20,8 @@ void hwloop_set_transport(hwloop_transport_fn fn, void *ctx);
 void hwloop_tick(void);
 int  hwloop_instance_count(void);
 int  hwloop_is_running(int idx);
+int  hwloop_is_offhook(int idx);
+void hwloop_send_ring(int idx);
 
 extern int hwloop_trace;
 

@@ -208,20 +208,50 @@ static int HW_SetSpeakerVolume(void *self, unsigned long vol)
 { (void)self; T("SetSpeakerVolume %lu", vol); return 1; }
 
 static int HW_Sleep(void *self)  { (void)self; return 1; }
-static int HW_Wakeup(void *self) { (void)self; return 1; }
+
+/*
+ * DevMgr_Control(dev, 0x0A, 3) runs SignalMgrReset -> CFifo::Reset, which zeroes
+ * all four ring cursors and re-prefills Tx, and only THEN calls HW_Wakeup. Real
+ * hardware restarts its DMA from the top here. If our cursor keeps free-running
+ * we desynchronise from the engine at exactly the moment a call starts.
+ */
+static int HW_Wakeup(void *self)
+{
+    struct hwloop *h = self;
+    if (h) h->cursor = 0;
+    T("Wakeup (ring cursor reset)");
+    return 1;
+}
 
 static int HW_SetExternalSpeaker(void *self, int on)
 { (void)self; (void)on; return 1; }
+
+/*
+ * DAA_RELAY_CODE, decoded from DevMgr_Control(dev,10,code) which computes
+ * arg = gRelays[code] & gRelays[0] from a 12-entry table in mod_dev_mgr .data:
+ *
+ *   0 = program the GPIO output-enable mask (always issued first)
+ *   3 = OFF-HOOK  (AnswerStartTraining, DialerDialString)
+ *   4 = ON-HOOK   (DataSessionRealHangup, DialerEndDial)
+ *
+ * `arg` is an opaque board-specific GPIO word, not a mask or a duration --
+ * key on `code`, never on `arg`.
+ */
+#define DAA_RELAY_GPIO_MASK 0
+#define DAA_RELAY_OFFHOOK   3
+#define DAA_RELAY_ONHOOK    4
 
 static int HW_SetDAARelay(void *self, int code, unsigned long arg)
 {
     struct hwloop *h = self;
     if (h) {
         h->daa_relay = (unsigned)code;
-        /* Relay code semantics are not yet decoded; log so the off-hook
-         * transition can be identified from a real call attempt. */
+        if (code == DAA_RELAY_OFFHOOK)      h->offhook = 1;
+        else if (code == DAA_RELAY_ONHOOK)  h->offhook = 0;
     }
-    T("SetDAARelay code=%d arg=%lu", code, arg);
+    T("SetDAARelay code=%d arg=%lu%s", code, arg,
+      code == DAA_RELAY_OFFHOOK ? "  [OFF-HOOK]" :
+      code == DAA_RELAY_ONHOOK  ? "  [ON-HOOK]"  : "");
     return 1;
 }
 
@@ -250,10 +280,12 @@ static int HW_ConnectHandset(void *self, int a, int b)
 
 static int HW_VoiceChannelsSupported(void *self, void *a, void *b)
 {
-    /* Report no voice channels: the PoC only needs the line path. */
+    /* The original returns 0 (mod_basic2.o 0x283c: xor %eax,%eax; ret).
+     * Returning non-zero sets sigmgr[0]=1 and enables every voice path with a
+     * zero sample count. */
     (void)self; (void)a; (void)b;
     T("VoiceChannelsSupported -> 0");
-    return 1;
+    return 0;
 }
 
 static int HW_SetMemoryAllocator(void *alloc, void *self, void *freefn)
@@ -320,6 +352,29 @@ void hwloop_tick(void)
 }
 
 int hwloop_instance_count(void) { return g_ninstances; }
+
+/*
+ * Ring is not a relay poll: it is delivered through the status callback that
+ * HW_Init was given, as CommonStatus 0x3FD (HWEventDetected -> RingDetRingDetected).
+ * HW_GetDAARelay is never called by either object, so a real modem learns about
+ * an incoming call only this way.
+ */
+#define COMMON_STATUS_RING 0x3FD
+
+void hwloop_send_ring(int idx)
+{
+    if (idx < 0 || idx >= g_ninstances || !g_instances[idx]) return;
+    struct hwloop *h = g_instances[idx];
+    if (!h->inited || !h->status) return;
+    T("-> RING (status 0x%03X) to instance %d", COMMON_STATUS_RING, idx);
+    h->status(h->ctx, COMMON_STATUS_RING, 0, 0);
+}
+
+int hwloop_is_offhook(int idx)
+{
+    if (idx < 0 || idx >= g_ninstances || !g_instances[idx]) return 0;
+    return g_instances[idx]->offhook;
+}
 
 int hwloop_is_running(int idx)
 {

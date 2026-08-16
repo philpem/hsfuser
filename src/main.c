@@ -196,14 +196,18 @@ int main(int argc, char **argv)
         at_cmd(h[i], "ATX3\r", 10);      /* dial blind: no dial tone here */
     }
 
-    printf("\n=== answering side: ATA ===\n");
-    int w = ccWrite(h[1], (void *)"ATA\r", 4);
-    printf("modem 1 << ATA (%d)\n", w);
+    /*
+     * Auto-answer rather than bare ATA: AnswerStart needs a ring (or S1 != 0),
+     * otherwise it arms a ring-burst notification and waits silently. The
+     * exchange in pair.c rings this side once the other goes off-hook.
+     */
+    printf("\n=== answering side: ATS0=1 (auto-answer) ===\n");
+    at_cmd(h[1], "ATS0=1\r", 10);
 
-    run_ticks(60);   /* let the answer tone start */
+    run_ticks(20);
 
     printf("\n=== originating side: ATD ===\n");
-    w = ccWrite(h[0], (void *)"ATDT5551234\r", 12);
+    int w = ccWrite(h[0], (void *)"ATDT5551234\r", 12);
     printf("modem 0 << ATDT5551234 (%d)\n", w);
 
     printf("\n=== training (up to 60 s) ===\n");
