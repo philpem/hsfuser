@@ -270,6 +270,10 @@ int main(void)
         /* The same nominal offset, done by slipping whole samples. */
         static struct impair I;
         impair_init(&I, PROBE_RATE);
+        /* Keep the elastic store small: a deleting drift is pre-charged a pad
+         * of CHAN_SLIP_MAX_MS, and the default 500 ms puts the whole signal
+         * beyond the correlator's search window. */
+        impair_config(&I, "slip_max_ms", "50");
         impair_config(&I, "drift_ppm", "200");
         memcpy(rx, ref, sizeof(int16_t) * n);
         for (i = 0; i + PROBE_FRAME <= n; i += PROBE_FRAME)
@@ -279,17 +283,16 @@ int main(void)
                  R.ppm, R.worst_residual, R.jumps);
         check("slip of the same size is called SLIPPING", R.slipping == 1, b);
         /*
-         * MAGNITUDE, not sign, and that is a finding rather than a fudge:
-         * impair.c and drift.c disagree about which way positive ppm points.
-         * impair's positive CHAN_DRIFT_PPM INSERTS samples and grows the delay
-         * (far end slow); drift.c's positive CHAN_SMOOTH_PPM time-compresses
-         * and shrinks it (far end fast). The probe reports one convention --
-         * positive means the far end runs fast -- so it necessarily reads one
-         * of the two models with the opposite sign. Worth reconciling in the
-         * models; the probe is not the place to paper over it.
+         * SIGN AS WELL AS MAGNITUDE. This once had to check magnitude only,
+         * because impair.c and drift.c disagreed about which way positive ppm
+         * pointed and the probe necessarily read one of them backwards. That
+         * is now fixed in the models -- positive means the far end is fast in
+         * both -- so the sign is a real assertion again, and this is the place
+         * it would show up if either model were flipped back.
          */
-        snprintf(b, sizeof(b), "(|%.1f| ppm, want 200)", R.ppm);
-        check("and its magnitude is right", fabs(fabs(R.ppm) - 200.0) < 30.0, b);
+        snprintf(b, sizeof(b), "(%+.1f ppm, want +200)", R.ppm);
+        check("and its sign and magnitude are right",
+              fabs(R.ppm - 200.0) < 30.0, b);
     }
 
     /* --------------------------------------------------------------------

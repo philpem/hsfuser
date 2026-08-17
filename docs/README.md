@@ -22,7 +22,7 @@ so an orphaned driver can run without its original silicon.
 | **[comctrl-interface.md](comctrl-interface.md)** | The DTE (AT command / data) API and its 2010 equivalent. |
 | **[channel-results.md](channel-results.md)** | Measured rates over modelled channels: the 8 kHz path, G.711, noise, and a realistic ATA response. Start here for what the modem actually achieves. |
 | **[nvm-format.md](nvm-format.md)** | The `inf2bin` config container: header, index table, all 18 codes, and authoring hazards. |
-| **[debug-trace.md](debug-trace.md)** | The driver's own SCR trace: how to switch it on, and why there are no categories to enable. |
+| **[debug-trace.md](debug-trace.md)** | The driver's own SCR trace: how to switch it on, why there are no categories to enable, and why every float on an affected line is junk (§9). |
 | **[pure-virtual.md](pure-virtual.md)** | The V.32 singleton use-after-free that two in-process instances triggered. |
 
 ---
@@ -83,7 +83,19 @@ to re-derive them.
   use-after-free in the original `fbks_mod.o`, dormant on one-card hardware.
 - **Missing `emms` was turning the datapump's float maths to NaN.** Plausible,
   and wrong — fixing it changed nothing. The fix is retained as more faithful,
-  not as a bug fix.
+  not as a bug fix. Re-tested properly since: `HSF_FPU_STUB` now builds the
+  `OSFloatPrefix`/`OSFloatSuffix` replacement four ways, including a faithful
+  `fnsave`/`frstor` pair (neither instruction is privileged, so the original is
+  reproducible exactly), and all four produce byte-identical SCR traces.
+- **The trace's `-2147483648` floats mean the DSP is producing NaN or ±∞.**
+  No. The non-finite values are real, but nothing the DSP computed ever reaches
+  the formatter: `CDbgScr::Format`'s `%f` consumes an 8-byte `double` and a
+  minority of the driver's own call sites push a 4-byte `float *`, so those
+  conversions read two consecutive *pointers* as one IEEE double — an arena
+  pointer pair overflows to −∞, a stack pointer pair is a NaN. A vendor bug,
+  visible here only because 3 GB of user address space puts the pointers where
+  the exponent field saturates. `debug-trace.md` §9; the practical consequence
+  is that on an affected line **every** number is junk, including the `0.0`s.
 - **The vtable entries use `COM_STATUS` where 0 means success.** Flipping all of
   them changed nothing; reverted rather than left as an unevidenced change.
   Only `HW_Init`'s success value (1) is actually proven.
@@ -109,10 +121,6 @@ Open:
   reason to think it is the only one — just the one that produced a visible
   symptom. Two processes over a socket removes the class, and is the topology
   the SIP work needs anyway.
-- **Floats print as `-2147483648.-2147483648` in the trace.** `Float2Str` is a
-  hand-written x87 routine and INT_MIN in both halves is exactly its
-  invalid-conversion result, so the values are NaN or ±infinity. Not caused by
-  our FPU stubs (tested). Unresolved whether the infinities are legitimate.
 - **Long-run stability unmeasured.** An 8 KB transfer is not minutes of traffic
   with retrain counting.
 - Everything so far is on the 2000 driver. The 2010 `hsfmodem` build has the

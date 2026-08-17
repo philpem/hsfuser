@@ -94,22 +94,30 @@ Patching the privileged instructions individually would leave the function
 restoring garbage, so **both functions are replaced wholesale**:
 
 ```
-OSFloatPrefix:  emms ; fninit ; xor %eax,%eax ; ret
+OSFloatPrefix:  emms ; xor %eax,%eax ; ret
 OSFloatSuffix:  emms ; ret
 ```
 
-Not a bare `ret`, for two reasons:
-
-1. `fnsave` both **saves and reinitialises** x87; the datapump relies on the
-   reinit, hence `fninit`.
-2. On x86 the MMX registers alias the x87 stack. Once the datapump touches MMX,
-   every later x87 instruction reads a tagged-full register and yields NaN
-   unless `emms` has run — a datapump whose float maths silently becomes NaN
-   still runs happily, it just emits silence.
+Not a bare `ret`, because on x86 the MMX registers alias the x87 stack: once the
+datapump touches MMX, every later x87 instruction reads a tagged-full register
+and yields NaN unless `emms` has run — a datapump whose float maths silently
+becomes NaN still runs happily, it just emits silence. `emms` also leaves the
+same state the original left, since `fnsave` both saves *and reinitialises*: an
+empty register stack either way.
 
 *(Honesty note: this was tried as a fix for a silence symptom and did **not**
 resolve it. It is kept because it is strictly more faithful than a bare `ret`,
 not because it was the bug.)*
+
+**It has since been tested rather than argued.** `HSF_FPU_STUB` selects the
+replacement — `emms` (default), `ret`, `fninit`, or `save`. `save` is the
+faithful one: `fnsave` and `frstor` are not privileged, only the CR0 read and
+`clts` around them were, so the original's semantics are reproducible exactly in
+userspace (through a fixed scratch address inside the 8 KiB page `kstubs.c` maps
+at `HSF_FAKE_CURRENT`, because a patched instruction cannot carry a relocation).
+All four variants train to `CONNECT 115200`, pass data byte-for-byte, and
+produce byte-identical SCR traces. Nothing here is load-bearing. See
+`debug-trace.md` §9.6.
 
 ---
 
