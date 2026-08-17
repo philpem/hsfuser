@@ -655,27 +655,67 @@ nested pairs would already have clobbered each other.
 
 Confidence: **certain** for the measurement.
 
-### 9.7 Why this is not fixed
+### 9.7 Why this is not fixed yet
 
-It is cosmetic — the trace is the only consumer, and with `HSF_SCR` unset
-`Format` returns at its `m_bConnected` test without touching the arguments. The
-values are not recoverable at print time either: the broken sites never
-dereference the pointer, so the number the driver computed is simply never read.
+Not fixed **yet** — the decision is deferred, not closed, and §9.8 sets out how
+to pick it up.
 
-A fix is possible in principle. The two argument forms are distinguishable
-(a `double` that came from `fstpl` of a `float` always has a float-representable
-exponent; a pointer pair never does — the boundary is a high dword of
-`0x47f00000`), so `Format`'s `%f` case could test it and fall back to the `%C`
-argument handling, adjusting the cursor by one slot instead of two.
+The reason to leave it for now is that it is cosmetic: the trace is the only
+consumer, and with `HSF_SCR` unset `Format` returns at its `m_bConnected` test
+without touching the arguments. Nothing about modem operation depends on it.
 
-It is declined on the same grounds this tree already records for the
-`COM_STATUS` flip: it is a **heuristic**, applied by patching six copies of
-shipped vendor code, and it would **change what the trace says**. A
-reverse-engineering record is better served by a diagnostic that is honestly
-broken and completely explained than by one silently repaired on a guess. The
-enumerated list in §9.4 gives a reader everything the patch would have.
+The reason not to rush it is that any fix patches shipped vendor code and
+**changes what the trace says**, which is the same objection this tree already
+records for the `COM_STATUS` flip. A reverse-engineering record is better served
+by a diagnostic that is honestly broken and completely explained than by one
+silently repaired on a guess — and §9.4's enumerated list already gives a reader
+everything a patch would have.
 
-### 9.8 What this looked like in 2000 — inferred
+### 9.8 If we come back to fix it
+
+**Correction to a natural assumption first: the values ARE recoverable.** It is
+tempting to conclude they are lost, because the broken sites never dereference
+the pointer. But the pointer is still *pushed*, and `%C` at `0x3347` proves it
+points at real floats — `flds (%eax)` then `flds 0x4(%eax)`. So a formatter that
+recognised the pointer form could dereference it and print the number the driver
+actually computed. **A fix would recover the values, not merely stop printing
+`INT_MIN`**, which is a considerably better prize and is the main argument for
+bothering.
+
+**Where the code is.** Seven vendor objects carry their own copy of the `%f`
+handler (`fbks_mod`, `fsks_mod`, `mod_basic2`, `mod_dev_mgr`, `tones_mod`,
+`v34module`, `v90_mod`) — `.gnu.linkonce` template dedup means six survive the
+link. Any byte-patching approach has to handle all of them, which `depriv.py`
+already does for other patterns.
+
+**How to tell the two forms apart.** Every legitimate `%f` argument reached
+`Format` by C's promotion of a `float`, so its exponent is always
+float-representable; the boundary is a high dword of `0x47f00000`. A pointer
+pair in our address space (`0xf7…`, `0xf9…`, `0xffff…`) never lands below it.
+So on *this* memory map the discrimination is **exact, not heuristic** — the
+misgiving in §9.7 is about principle rather than about a real risk of
+misclassification here. Note that it would *not* have been exact in 2000: kernel
+addresses `0xc0…`–`0xc7…` sit inside float range (§9.9), which is precisely why
+the bug printed plausible finite numbers there.
+
+**Four ways to do it, roughly in order of preference:**
+
+| approach | recovers values? | cost / risk |
+|---|---|---|
+| **Shim `Format` in C** — implement our own and let it win at link time, using the exponent test above | yes | Best option. Readable, unit-testable, no byte-patching. `build.sh` already localises symbols per module, so overriding is plausible. Cost is faithfully reimplementing the whole format language (`%f`, `%C`, `%d`, `%s`, …) — get one wrong and other lines silently change |
+| **Patch the `%f` case** in all seven objects: test the high dword, and on the pointer form dereference and advance the cursor by 1 instead of 2 | yes | Surgical and needs no knowledge of the format language, but it is hand-written x87 inserted into a fixed-size instruction stream in seven places. `depriv.py` grows a fragile edit |
+| **Patch the call sites** to push a `double` | yes, and fixes the real bug | Impractical: pushing 8 bytes where 4 were pushed changes instruction lengths, so it cannot be done in place without trampolines |
+| **Post-process the trace** — flag affected lines from §9.4's list rather than touching the driver | no | Zero risk and honestly labelled, but adds only a warning. Worth doing anyway if any tooling ever parses these traces |
+
+**The cursor desync is the part that bites hardest**, whichever route is taken:
+the broken sites advance `Format`'s argument cursor by two slots where the
+caller pushed one, so *every subsequent* `%f` on the same line reads past the
+argument list. That is why §9.4 warns that plausible `0.0`s on an affected line
+are stack leftovers rather than values. Any fix must correct the cursor, not
+just the one conversion — fixing only the printed number would leave the rest of
+the line quietly wrong, which is worse than leaving it obviously wrong.
+
+### 9.9 What this looked like in 2000 — inferred
 
 On the hardware this shipped for, the same call sites read the same pointer
 pairs, but the pointers were Linux 2.2 kernel addresses. A high dword of

@@ -157,3 +157,8 @@ repository; point `DRV` at your own copy.
 - [bench-matrix.md](bench-matrix.md) — the live Asterisk bench: what is on it,
   what each call path actually tests, and the safety position now that
   d-modem's dial allow-list is being removed.
+
+Open, deferred: the SCR trace prints floats as `-2147483648` on some lines —
+root-caused to a vendor bug in `CDbgScr::Format` and fully documented in
+[debug-trace.md](debug-trace.md) §9. Cosmetic, but the values *are* recoverable
+if we choose to fix it; §9.8 lays out the four ways and their trade-offs.
