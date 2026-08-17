@@ -298,6 +298,16 @@ static int exchange_run_frames(void)
             char d[256];
             impair_describe(imp[i], d, sizeof(d));
             printf("[exchange] line %d transmit impairments: %s\n", i, d);
+            /*
+             * SAY SO LOUDLY IF THEY WILL NOT BE APPLIED.
+             *
+             * The channel model lives in the frame-relay path, so CHAN_* are
+             * silently ignored on the default 16 kHz block wire. Measured:
+             * CHAN_SNR=18 gives 33600 without HSF_WIRE=dmframe and 14400 with
+             * it. An impairment that is configured, reported, and then not
+             * applied is the worst possible failure mode for a measurement --
+             * it produces a clean-channel result wearing an impaired label.
+             */
         }
     }
     printf("[exchange] frame-relay mode%s\n",
@@ -441,6 +451,36 @@ int exchange_run(const char *self, int max_blocks)
         const char *c = getenv("HSF_COMPAND");
         compand = (c && !strcmp(c, "alaw")) ? G711_ALAW
                 : (c && !strcmp(c, "ulaw")) ? G711_ULAW : G711_NONE;
+    }
+
+    /*
+     * SAY SO IF THE CHANNEL MODEL WILL NOT RUN.
+     *
+     * The model lives entirely in the frame-relay path, so every CHAN_* is
+     * silently ignored on the default 16 kHz block wire -- the impairment
+     * objects are not even constructed. Measured: CHAN_SNR=18 gives 33600
+     * without HSF_WIRE=dmframe and 14400 with it.
+     *
+     * That is the worst failure mode a measurement rig can have: it produces a
+     * clean-channel result wearing an impaired label, with nothing on screen to
+     * say so. Cheap to detect, so detect it.
+     *
+     * stdout rather than stderr, because tools/exchangetest.py sends the
+     * child's stderr to DEVNULL -- a warning there would be invisible in
+     * exactly the place it is needed.
+     */
+    if (!wire_dmframe) {
+        extern char **environ;
+        int n = 0;
+        for (char **e = environ; *e; e++)
+            if (!strncmp(*e, "CHAN_", 5)) n++;
+        if (n) {
+            printf("[exchange] *** %d CHAN_* setting(s) IGNORED: the channel "
+                   "model only runs on the frame-relay wire.\n"
+                   "[exchange] *** Set HSF_WIRE=dmframe, or this is a CLEAN "
+                   "channel measurement.\n", n);
+            fflush(stdout);
+        }
     }
 
     if (spawn_line(&L[0], self, "originate") != 0 ||

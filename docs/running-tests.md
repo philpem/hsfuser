@@ -60,6 +60,13 @@ Expect `+MRR: 33600, 33600` and `VERIFIED` twice.
 nothing reading the PTYs fills the master buffers and stalls the DTE, which
 looks exactly like a training failure.
 
+**`CHAN_*` only apply with `HSF_WIRE=dmframe`.** The channel model lives in the
+frame-relay path, so on the default 16 kHz block wire every impairment is
+ignored and the impairment objects are not even built. Measured: `CHAN_SNR=18`
+gives 33600 without it and 14400 with it — a clean-channel result wearing an
+impaired label. The exchange now prints `*** CHAN_* IGNORED ***` when that
+happens, but set the wire and do not rely on noticing.
+
 Impairments are `CHAN_*` environment variables, documented in `src/impair.h`:
 
 ```sh

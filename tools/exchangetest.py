@@ -47,6 +47,13 @@ def main():
         line = proc.stdout.readline()
         if not line:
             break
+        # Surface warnings rather than eating them. This loop consumes the
+        # exchange's stdout to find the PTYs, so anything it does not match is
+        # discarded -- which silently hid the "CHAN_* IGNORED" warning, i.e.
+        # exactly the message that says this measurement is not measuring what
+        # you asked for.
+        if "***" in line:
+            print(line.rstrip())
         m = re.search(r"modem\[(\w+)\].*-> (/dev/pts/\d+)", line)
         if m:
             ptys[m.group(1)] = m.group(2)
