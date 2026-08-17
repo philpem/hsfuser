@@ -513,10 +513,18 @@ data pumps offered (`V90`, `V34 Duplex`, `V32`), the INFO0 fields one at a time
 then the rate selection above. It is the most direct answer to "what actually
 happened on that call".
 
-**But tracing is not free.** It writes ~100 KB per call and does file I/O on the
-audio path: a traced call to the SupraExpress failed to train where the untraced
-one reached 31200 reliably. Trace when the question is *why*, and measure rates
-untraced.
+**Tracing used to change the result, and no longer does.** It writes ~100 KB per
+call, and that used to be one `pwrite()` per line from the driver's own
+execution — which is the audio path. 1820 syscalls for a `pair` run, measured,
+against zero untraced; a traced call to the SupraExpress failed to train where
+the untraced one reached 31200 reliably.
+
+The audio path now only appends to a preallocated ring and a writer thread does
+the syscalls (`src/kstubs.c`), taking it to 210 syscalls, none of them on the
+audio path. Traced and untraced agree at 33600 across repeated runs, and the
+trace content is byte-identical to before. If the ring ever overflows it drops
+rather than blocks and writes a `*** TRACE GAP ***` marker into the trace at the
+point of loss, so a gap is never silent; `HSF_SCR_BUF` sizes it.
 
 ### Identifying the modems
 
