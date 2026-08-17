@@ -34,6 +34,7 @@
 #include "g711.h"
 #include "impair.h"
 #include "linemodel.h"
+#include "echo.h"
 #include "drift.h"
 #include "exchange.h"
 
@@ -135,6 +136,13 @@ static struct linemodel *lmod[NLINES];
  * like is the question that decides whether V.34 can cross it.
  */
 static struct drift *dr[NLINES];
+
+/*
+ * Echo is per-LINE, not per-direction, because it is a line's own transmit
+ * coming back at it. ec[i] remembers what modem i sent and mixes the
+ * reflection into what modem i hears.
+ */
+static struct echo *ec[NLINES];
 static struct dmframe enc[NLINES], dec[NLINES];
 static unsigned long dm_frames;
 
@@ -276,6 +284,15 @@ static int exchange_run_frames(void)
         if (!imp[i]) { fprintf(stderr, "[exchange] out of memory\n"); return 1; }
         impair_init(imp[i], DMF_RATE_8K);
         impair_env(imp[i], "CHAN_");
+        ec[i] = calloc(1, sizeof(struct echo));
+        if (!ec[i]) { fprintf(stderr, "[exchange] out of memory\n"); return 1; }
+        echo_init(ec[i], DMF_RATE_8K);
+        echo_env(ec[i], "CHAN_");
+        if (echo_active(ec[i]) && i == 0) {
+            char d[128];
+            echo_describe(ec[i], d, sizeof(d));
+            printf("[exchange] hybrid echo: %s\n", d);
+        }
         if (getenv("CHAN_SMOOTH_PPM")) {
             dr[i] = calloc(1, sizeof(struct drift));
             if (!dr[i]) { fprintf(stderr, "[exchange] out of memory\n"); return 1; }
@@ -290,9 +307,13 @@ static int exchange_run_frames(void)
             lmod[i] = calloc(1, sizeof(struct linemodel));
             if (!lmod[i]) { fprintf(stderr, "[exchange] out of memory\n"); return 1; }
             double tilt = getenv("CHAN_TILT") ? atof(getenv("CHAN_TILT")) : 0.0;
+            /* CHAN_LINE names the curve: "vg204" for the original, anything
+             * else for the one measured on this bench. */
+            linemodel_curve(getenv("CHAN_LINE"));
             linemodel_init(lmod[i], DMF_RATE_8K, tilt);
             if (i == 0)
-                printf("[exchange] line response: VG204 fit, tilt %.1f dB\n", tilt);
+                printf("[exchange] line response: %s, tilt %.1f dB\n",
+                       linemodel_curve_name(), tilt);
         }
         if (impair_active(imp[i])) {
             char d[256];
@@ -336,6 +357,12 @@ static int exchange_run_frames(void)
                     for (int s2 = 0; s2 < DMF_FRAME_8K; s2++)
                         if (tx[s2]) { L[i].dialled = 1; break; }
                 }
+                /* Remember line i's own transmit, so its hybrid can reflect it
+                 * back later. Pushed here, where the line's transmit is in
+                 * hand, and consumed where its receive is assembled. */
+                if (echo_active(ec[i]))
+                    echo_push(ec[i], tx, DMF_FRAME_8K);
+
                 /* Enqueue for the PEER: this is audio travelling towards it. */
                 {
                     struct line *pl = &L[peer];
@@ -392,6 +419,15 @@ static int exchange_run_frames(void)
                         impair_process(imp[peer], rxp, DMF_FRAME_8K);
                     if (compand)
                         g711_roundtrip(rxp, DMF_FRAME_8K, compand);
+                    /*
+                     * Echo last, so it is a reflection of what actually went
+                     * out on the line rather than of a cleaner copy upstream
+                     * of the codec -- a hybrid sits at the far end of all of
+                     * it. ec[i] holds line i's own transmit; this frame is
+                     * what line i is about to hear.
+                     */
+                    if (echo_active(ec[i]))
+                        echo_apply(ec[i], rxp, DMF_FRAME_8K);
                 } else if (L[i].offhook && !L[i].dialled) {
                     gen_dialtone_8k(&L[i], rxp, DMF_FRAME_8K);
                 } else {

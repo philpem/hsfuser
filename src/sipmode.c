@@ -444,6 +444,21 @@ static int spawn_modem(const char *self, const char *role, int *audio, int *ctl)
         close(a[1]); close(c[1]);
         snprintf(afd, sizeof(afd), "%d", a[0]);
         snprintf(cfd, sizeof(cfd), "%d", c[0]);
+        /*
+         * HSF_SIP_PROBE swaps the modem for the line probe, which speaks the
+         * same socket_frame on the same fd and records TX/RX as it goes.
+         *
+         * This exists because echo cannot be measured from a modem call at all.
+         * Both ends of a V.34 call transmit the SAME standardised sequences, so
+         * correlating our transmit against our receive finds that similarity
+         * and reports it as echo -- measured, an unrelated pair of calls
+         * correlates just as strongly as a matched one. A stimulus the far end
+         * does not reproduce is the only way to separate the two, and the probe
+         * is exactly that.
+         */
+        const char *pw = getenv("HSF_SIP_PROBE");
+        if (pw && *pw)
+            execl(self, self, "probe", afd, pw, (char *)NULL);
         /* Always dmframe: d-modem speaks socket_frame and nothing else. */
         execl(self, self, "modem", afd, cfd, role, "dmframe", (char *)NULL);
         _exit(127);
@@ -563,6 +578,19 @@ int sipmode_run(const char *self, const char *dialstr)
     fflush(stdout);
 
     sip_init(&c, m_audio, m_ctl, d_audio, d_ctl, dialstr, answer);
+
+    /*
+     * The probe has no AT layer and so never reports going off-hook, which is
+     * what normally triggers the dial. Drive it here instead, or the call is
+     * never placed and the probe measures silence.
+     */
+    if (getenv("HSF_SIP_PROBE") && !answer) {
+        c.offhook = 1;
+        c.dt_active = 0;          /* nothing here is waiting for dial tone */
+        printf("[sip] probe mode: dialling without a hook report\n");
+        fflush(stdout);
+        if (on_modem_offhook(&c) < 0) return 1;
+    }
 
     struct timespec t0, now;
     clock_gettime(CLOCK_MONOTONIC, &t0);
