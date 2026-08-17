@@ -7,6 +7,9 @@
  * understood traps loudly rather than silently returning a plausible value.
  */
 #define _GNU_SOURCE
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -394,6 +397,7 @@ struct kfile {
 #define KTB_DRAIN_US 20000u          /* 20 ms; ~1 audio frame of latency */
 
 struct ktracebuf {
+    int   sink;                /* HSF_SCR_SINK tee, or -1; see ktb_open_sink */
     unsigned char *buf;
     size_t         size;
     volatile size_t head;            /* producer only */
@@ -447,10 +451,72 @@ static void *ktb_writer(void *arg)
 
         ssize_t w = pwrite(t->fd, t->buf + off, n, (off_t)t->fpos);
         if (w <= 0) { usleep(KTB_DRAIN_US); continue; }
+        /* Best-effort tee; see ktb_open_sink. Errors are deliberately ignored:
+         * losing the monitor must never cost us the trace. */
+        if (t->sink >= 0 && send(t->sink, t->buf + off, (size_t)w, MSG_NOSIGNAL) < 0)
+            ;
         t->fpos += w;
         __atomic_store_n(&t->tail, tail + (size_t)w, __ATOMIC_RELEASE);
     }
     return NULL;
+}
+
+/*
+ * HSF_SCR_SINK: tee the trace somewhere live, as well as to the file.
+ *
+ * The file is a post-mortem; a sink lets you WATCH a call negotiate as it
+ * happens -- `nc -u -l 9000` alongside a live call shows the V.8 exchange, the
+ * INFO0 fields and the rate selection arriving in real time, which is a
+ * different and often better tool than reading 90 KB afterwards.
+ *
+ *     HSF_SCR_SINK=udp:127.0.0.1:9000     datagrams, never blocks
+ *     HSF_SCR_SINK=tcp:127.0.0.1:9000     stream, connected once
+ *     HSF_SCR_SINK=/tmp/scr.fifo          a FIFO
+ *
+ * Additive and best-effort by design: it never replaces the file and never
+ * holds anything up. Everything is non-blocking and a failed send is dropped
+ * silently, because the alternative -- a writer thread stalled on a socket with
+ * no reader -- would back the ring up and start dropping the trace itself. A
+ * monitor that misses lines is a monitor; a monitor that costs you the trace is
+ * a bug.
+ */
+static int ktb_open_sink(void)
+{
+    const char *spec = getenv("HSF_SCR_SINK");
+    char host[128];
+    int port, fd, is_udp;
+    struct sockaddr_in sa;
+
+    if (!spec || !*spec) return -1;
+
+    if (spec[0] == '/') {                      /* a FIFO */
+        fd = open(spec, O_WRONLY | O_NONBLOCK);
+        if (fd < 0) fprintf(stderr, "[scr] sink %s: %s (is a reader attached?)\n",
+                            spec, strerror(errno));
+        return fd;
+    }
+
+    is_udp = !strncmp(spec, "udp:", 4);
+    if (!is_udp && strncmp(spec, "tcp:", 4)) {
+        fprintf(stderr, "[scr] sink must be udp:host:port, tcp:host:port or /path\n");
+        return -1;
+    }
+    if (sscanf(spec + 4, "%127[^:]:%d", host, &port) != 2) return -1;
+
+    fd = socket(AF_INET, is_udp ? SOCK_DGRAM : SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port   = htons((unsigned short)port);
+    if (!inet_aton(host, &sa.sin_addr)) { close(fd); return -1; }
+    /* Connect even for UDP, so the writer can just send(). */
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        fprintf(stderr, "[scr] sink %s: %s\n", spec, strerror(errno));
+        close(fd); return -1;
+    }
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    fprintf(stderr, "[scr] tracing to %s as well as the file\n", spec);
+    return fd;
 }
 
 static struct ktracebuf *ktb_create(int fd)
@@ -467,6 +533,7 @@ static struct ktracebuf *ktb_create(int fd)
     t->size = sz;
     t->fd   = fd;
     t->expect = -1;
+    t->sink = ktb_open_sink();
     if (pthread_create(&t->th, NULL, ktb_writer, t) == 0) t->running = 1;
     else { free(t->buf); free(t); return NULL; }
     return t;

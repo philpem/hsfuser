@@ -225,3 +225,38 @@ PROBE_CLOCK_S=60 ./build/hsfuser probe-file in.wav
 
 Anything below that is a finding — check the control first, then the rig, then
 believe the channel.
+
+---
+
+## 8. Watching a call negotiate, live
+
+`HSF_SCR=scrXXXX.log` writes the driver's own trace — the V.8 state machine,
+`AnsAm` detection, the data pumps offered, the INFO0 fields one at a time, and
+the V.34 rate selection. The filename **must** contain `XXXX` or the driver
+truncates it on every open, and the path is sandboxed under `$HSFUSER_ROOT`.
+
+The trace is a post-mortem. To watch it happen instead, tee it somewhere live:
+
+```sh
+nc -u -l -p 9000 &                     # or: nc -u -l 9000, depending on netcat
+HSF_SCR=scrXXXX.log HSF_SCR_SINK=udp:127.0.0.1:9000     tools/livecall.sh ~/dev/sip-D-modem/asterisk-login-4242.secret 1902 100 watched
+```
+
+`HSF_SCR_SINK` takes `udp:host:port`, `tcp:host:port`, or a path to a FIFO. It
+is **additive** — the file is still written — and best-effort: everything is
+non-blocking and a failed send is dropped, because a writer thread stalled on a
+socket with no reader would back the ring up and start costing us the trace
+itself. A monitor that misses lines is a monitor; a monitor that costs you the
+trace is a bug.
+
+### Tracing no longer changes the result
+
+It used to. The trace was written synchronously from the driver's own execution,
+which is the audio path, and a traced call to a hardware modem failed to train
+where the untraced call reached 31200 reliably.
+
+The audio path now only `memcpy`s into a preallocated ring and a writer thread
+does the syscalls — measured 1820 → 214 `pwrite64` per run, and traced and
+untraced now agree at 33600. If the ring ever does fill, it drops rather than
+blocks and injects a `*** TRACE GAP: N bytes dropped ***` marker at the point of
+loss, so a truncated trace says so rather than quietly lying.
