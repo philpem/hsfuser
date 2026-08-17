@@ -103,6 +103,14 @@ void sip_init(struct sipcall *c, int modem_audio, int modem_ctl,
         c->dial_max = v ? atoi(v) : 3;
         if (c->dial_max < 1) c->dial_max = 1;
     }
+    /*
+     * HSF_SIP_FAST: answer without a ring cadence and cut dial tone on our own
+     * dialling. Both are right in principle -- the INVITE already says a call is
+     * here, and coupling the tone to the far end's audio is what makes an
+     * instant answer starve the originator. Opt-in because the pair does not yet
+     * train end to end; see docs/channel-results.md.
+     */
+    c->dt_fast = getenv("HSF_SIP_FAST") ? 1 : 0;
     c->answer_mode = answer_mode;
     c->offhook     = -1;            /* unknown until the modem reports */
 }
@@ -211,12 +219,24 @@ static int service_dm_ctl(struct sipcall *c)
 
         if (strcmp(msg, "SR") == 0) {
             /*
-             * Incoming call. We do NOT answer it here: we ring the modem and
-             * let its own ring detector and ATS0 decide, so the inbound path
-             * is the same one the exchange exercises rather than a special
-             * case that only SIP takes.
+             * Incoming call.
+             *
+             * Ringing the modem and letting its own detector decide keeps the
+             * inbound path identical to the one the exchange exercises, which
+             * is why it was written that way. It also costs 3-4 s: the detector
+             * needs a burst of ring events AND needs the burst to stop before
+             * it declares a ring and ATS0 fires.
+             *
+             * On SIP that detection is answering a question already answered --
+             * the INVITE is the notification. HSF_SIP_RING=1 restores the ring
+             * path for comparing against the exchange.
              */
             c->ring_pending = 1;
+            if (c->dt_fast) {
+                link_send_ctl(c->modem_ctl, LINK_MSG_ANSWER);
+                printf("[sip] answering immediately (no ring cadence)\n");
+                fflush(stdout);
+            }
         } else if (strcmp(msg, "SH") == 0) {
             /*
              * Remote hung up. Cutting the audio is what makes the modem notice:
@@ -367,6 +387,21 @@ static int relay_audio(struct sipcall *c)
     if (n < 0) return -1;
     for (int i = 0; i < n; i++) {
         if (dmf_frame_type(fr[i]) != (int)DMF_TYPE_AUDIO) continue;
+        /*
+         * A real exchange cuts dial tone when the caller starts DIALLING, which
+         * is exactly what exchange.c keys on. Cutting it on the far end's audio
+         * instead couples the two ends: answer the inbound call quickly enough
+         * and its audio arrives before this modem has waited out S6 and dialled,
+         * the tone vanishes underneath it, and it reports NO DIALTONE and never
+         * places the call at all. Measured -- that is precisely how immediate
+         * answer broke the originator.
+         */
+        if (c->dt_fast && c->dt_active && frame_has_audio(fr[i])) {
+            c->dt_active = 0;
+            printf("[sip] dial tone off after %lu frames (%.1f s), modem is dialling\n",
+                   c->dt_frames, c->dt_frames * 0.02);
+            fflush(stdout);
+        }
         if (link_write_all(c->dm_audio, fr[i], DMF_FRAME_BYTES) < 0) return -1;
         c->frames_to_dm++;
         if (c->recording && dmf_frame_type(fr[i]) == DMF_TYPE_AUDIO)
@@ -384,11 +419,17 @@ static int relay_audio(struct sipcall *c)
         if (dmf_frame_type(fr[i]) != (int)DMF_TYPE_AUDIO) continue;
         if (c->remote_hung) memset(fr[i] + 4, 0, DMF_FRAME_8K * 2);
         if (c->dt_active) {
-            if (frame_has_audio(fr[i]) || ++c->dt_frames > DT_MAX_FR) {
+            /*
+             * Default: stop when the far end has audio, which is what trains.
+             * Under HSF_SIP_FAST the cut moves to our own modem dialling (see
+             * the transmit path) -- correct in principle, and the coupling it
+             * removes is real, but it is not yet the behaviour that connects.
+             */
+            if ((!c->dt_fast && frame_has_audio(fr[i])) ||
+                ++c->dt_frames > DT_MAX_FR) {
                 c->dt_active = 0;
-                printf("[sip] dial tone off after %lu frames (%.1f s)%s\n",
-                       c->dt_frames, c->dt_frames * 0.02,
-                       c->dt_frames > DT_MAX_FR ? " -- timed out" : ", far end has audio");
+                printf("[sip] dial tone off after %lu frames (%.1f s)\n",
+                       c->dt_frames, c->dt_frames * 0.02);
                 fflush(stdout);
             } else {
                 int16_t dt[DMF_FRAME_8K];

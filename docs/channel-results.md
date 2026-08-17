@@ -872,6 +872,68 @@ Take the change date from the config header rather than the file's mtime: the
 older file was *saved* five days after the change it records, which would put a
 measurement on the wrong side of the boundary if trusted.
 
+## 10. Where the pre-training time goes
+
+`tools/phasetime.py` segments a stereo capture spectrally, so the timeline of a
+call can be read from its recording without instrumenting anything. On a SIP
+call that trained to 33600:
+
+| | |
+|---|---|
+| 0.0-1.4 s | silence -- the seven-command init sequence, one per 200 ms |
+| 1.4-3.0 s | dial tone |
+| 3.0-4.3 s | DTMF dialling |
+| 4.3-6.7 s | wait / ringback |
+| 6.7-9.1 s | answer tone (ANSam) |
+| 9.1 s -> | V.34 training proper |
+
+Timed directly against the exchange, the split is **~4.7 s of pre-training and
+~16.7 s of V.34 training**. The training half is protocol-bound. The other half
+is PSTN ritual, and on a SIP path we generate all of it ourselves -- the DTMF
+digits go into a loopback, because `sipmode` places the call with the `MD` verb.
+
+### What does not reclaim it
+
+Measured, not assumed. Each of these was tried and did nothing:
+
+- **Faster init.** `HSF_INIT_BLOCKS=5` cuts the init sequence from 1.4 s to
+  0.29 s, confirmed in the log -- and time-to-CONNECT does not move. The saving
+  is absorbed downstream.
+- **Shorter dialling.** One digit instead of seven, and `S11=50` for faster
+  DTMF: 22.1 s either way.
+- **`S6=0`** (no wait before blind dialling) and **`S7=15`**: the call fails
+  outright.
+- **Dialling sooner.** Pulling the dial forward from block 250 to just after
+  init makes the SIP path report `NO DIALTONE`. The settle time is doing
+  something real and is not slack.
+- **A shorter ring burst.** Suggestive on single runs (answer 4.68 s -> 3.00 s),
+  and gone when repeated through the harness -- 22.1 s either way. A reminder
+  that one run is not a measurement.
+
+The answering modem picks up at the same absolute time regardless of when the
+call is dialled, so the cost sits in the driver's own ring detector: it needs a
+burst of ring events **and needs the burst to stop** before it declares a ring
+and `ATS0` fires. That is correct for a PSTN line and is not tunable from
+outside.
+
+### HSF_SIP_FAST, which does not yet work
+
+The obvious answer on SIP is not to ring at all: the INVITE has already said a
+call is here, so `LINK_MSG_ANSWER` makes the modem child issue `ATA` directly.
+That part works -- the answering side goes `SR` -> `ATA` -> `MA` in
+milliseconds.
+
+It breaks the *other* end, and the reason is worth recording. Dial tone was
+being cut when the far end's audio appeared. Answer instantly and that audio
+arrives 0.6 s in, before the originating modem has waited out `S6` and dialled
+-- the tone vanishes underneath it and it reports `NO DIALTONE`. The two ends
+are coupled through a rule that looked local.
+
+Cutting the tone on *our own* modem dialling instead is what `exchange.c`
+already does and is clearly right, but the pair still does not train end to end.
+So `HSF_SIP_FAST` is **opt-in and off by default**; the default path is
+unchanged and still trains at 33600.
+
 ## What is not modelled## What is not modelled
 
 - **Real network transport with independent clocks.** §7 is a real network, but

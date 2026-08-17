@@ -48,6 +48,7 @@ struct sipcall {
     int call_up;              /* MD or MA has been sent */
     int remote_hung;          /* SH seen */
     unsigned long ring_ms_last;
+    int  dt_fast;                  /* HSF_SIP_FAST: skip the PSTN ritual */
 
     struct dmf_stream st_modem, st_dm_audio, st_dm_ctl;
 

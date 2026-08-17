@@ -12,6 +12,7 @@ int  modemlink_self_paced(void);   /* caller must supply the 8 ms tick itself */
 
 extern unsigned long modemlink_blocks;
 extern unsigned long modemlink_rings;
+extern int modemlink_answer_req;
 extern unsigned long modemlink_tx_nz, modemlink_rx_nz;
 extern unsigned long modemlink_frames_in, modemlink_frames_out;
 #endif

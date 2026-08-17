@@ -35,6 +35,16 @@
 
 /* CTL messages, exchange -> modem */
 #define LINK_MSG_RING      "RING"
+/*
+ * Answer NOW, without a ring cadence.
+ *
+ * RING drives the driver's own ring detector, which has to see a burst of ring
+ * events and then see it STOP before it declares a ring and ATS0 fires --
+ * measured at 3-4 s from the call arriving. On a PSTN line that is correct and
+ * unavoidable. On a SIP path it is pure ceremony: the INVITE already told us a
+ * call is here, so there is nothing to detect.
+ */
+#define LINK_MSG_ANSWER    "ANSWER"
 
 /* Read/write exactly n bytes, restarting on partial transfers and EINTR.
  * Returns n, or -1 on error/EOF. */

@@ -337,8 +337,16 @@ int main(int argc, char **argv)
          */
         int ninit = 0;
         while (init[ninit]) ninit++;
+        /*
+         * Dial once init has drained, but never sooner than the 250 blocks the
+         * original constant allowed. Dialling earlier measurably breaks the SIP
+         * path -- the modem reports NO DIALTONE -- so the settle time is doing
+         * something real and is not slack to be reclaimed. A faster init still
+         * helps a slow one; it just cannot pull the dial forward.
+         */
+        int dial_ready = ninit * init_blocks + init_blocks;
         int dial_at = getenv("HSF_NODIAL") ? -1
-                    : ninit * init_blocks + init_blocks;   /* one tick to settle */
+                    : (dial_ready > 250 ? dial_ready : 250);
 
         /*
          * In DMFRAME mode nothing blocks, so we must generate the 8 ms tick
@@ -377,6 +385,20 @@ int main(int argc, char **argv)
                        role, modemlink_blocks, modemlink_rings,
                        hwloop_is_offhook(0),
                        modemlink_tx_nz, modemlink_rx_nz), fflush(stdout);
+            /*
+             * Answer on request rather than on a detected ring. The ring
+             * detector needs a burst of ring events and then needs the burst to
+             * STOP before ATS0 fires -- 3-4 s, measured. That is right for a
+             * PSTN line and pure ceremony on SIP, where the INVITE already said
+             * a call is here. Issued once; a second ATA mid-call would be a
+             * command to a modem that is no longer listening for one.
+             */
+            if (modemlink_answer_req) {
+                modemlink_answer_req = 0;
+                ccWrite(h[0], (void *)"ATA\r", 4);
+                printf("modem[%s] >> ATA (answer requested)\n", role);
+                fflush(stdout);
+            }
             if (dial_at > 0 && (long)n == dial_at &&
                 strcmp(role, "originate") == 0) {
                 const char *cmd = dial ? dial : "ATDT5551234\r";

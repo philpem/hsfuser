@@ -57,6 +57,7 @@ static int     g_part_n;
 
 unsigned long modemlink_blocks;
 unsigned long modemlink_rings;
+int modemlink_answer_req;   /* ANSWER seen; main.c issues the ATA */
 unsigned long modemlink_tx_nz, modemlink_rx_nz;
 unsigned long modemlink_frames_in, modemlink_frames_out;
 
@@ -162,7 +163,11 @@ void modemlink_service(void)
     while (link_poll_ctl(g_ctl_fd, msg, sizeof(msg))) {
         if (getenv("HSF_CTLDBG"))
             fprintf(stderr, "[modemlink] ctl <- \"%s\"\n", msg);
-        if (strcmp(msg, LINK_MSG_RING) == 0) {
+        if (strcmp(msg, LINK_MSG_ANSWER) == 0) {
+            /* The AT layer owns the DTE, not us -- flag it and let main.c
+             * write the ATA on its next pass. */
+            modemlink_answer_req = 1;
+        } else if (strcmp(msg, LINK_MSG_RING) == 0) {
             modemlink_rings++;
             hwloop_send_ring(0);
         }
