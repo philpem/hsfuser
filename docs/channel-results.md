@@ -70,22 +70,71 @@ VG204 ATA — which attenuates V.34's own 3429-baud upper edge by 14.9 dB —
 imposes unavoidably, and V.34 rides through both because its equaliser and
 pre-emphasis exist for exactly this.
 
+## 4. Loss, jitter and sample slip
+
+This is where V.34 actually breaks, and the results are lopsided.
+
+| impairment | modulation | rx / tx | training |
+|---|---|---|---|
+| 0.1 % frame loss | V34 | 33600, 33600 | 22.1 s |
+| 1 % frame loss | V34 | 33600, 33600 | 36.2 s |
+| 1 % loss, bursts of 5 | V34 | 33600, 33600 | 22.1 s |
+| 20 ms jitter | — | **no connect** | — |
+| drift 5 ppm | V34 | 33600, 33600 | 22.5 s |
+| drift 10 ppm | — | **no connect** | — |
+| drift 20 ppm | — | **no connect** | — |
+| drift 50 ppm | — | **no connect** | — |
+| drift 100 ppm | V34 | **4800, 4800** | 52.6 s |
+| drift 1000 ppm | — | **no connect** | — |
+
+**Loss is survivable; timing is not.** Frame loss up to 1 %, bursty or not,
+costs nothing at all — V.34 holds full rate. Jitter and drift destroy it.
+
+### What "drift" means here, precisely
+
+`impair.c` implements drift by inserting or deleting **whole samples** when the
+accumulator crosses one sample. That is a phase discontinuity each time, i.e.
+what a jitter buffer does when it runs dry or overflows — **not** a smooth
+frequency offset. The distinction matters: a real clock offset is a continuous
+frequency difference, and V.34's timing recovery is designed to track it,
+because the PSTN's own clocks differ.
+
+So the honest reading of the table is a **slip rate**, not a clock tolerance:
+
+| drift | slips/s at 8 kHz | one every | expected during a 22 s training |
+|---|---|---|---|
+| 5 ppm | 0.04 | 25 s | ~0.9 |
+| 10 ppm | 0.08 | 12.5 s | ~1.8 |
+| 100 ppm | 0.80 | 1.25 s | ~17.6 |
+
+The 5-to-10 ppm cliff is therefore not a tolerance limit at all — it is the
+point at which a slip becomes *likely to land inside the training window*.
+**One abrupt sample slip during V.34 negotiation is enough to break it.** At
+100 ppm, with ~18 slips during training, it still connects but collapses to
+4800.
+
+### Consequence for RTP
+
+An RTP path that reconciles endpoint clock offset by **dropping or duplicating
+samples will not carry V.34**, at any plausible offset: consumer crystals are
+±20–100 ppm, and two independent endpoints can differ by more than 200 ppm,
+which is a slip every few hundred milliseconds.
+
+A path that reconciles it by **resampling smoothly** may well be fine — V.34
+tracks a frequency offset by design. That case is **not tested here**, and
+testing it needs a drift model that interpolates rather than slips. It is the
+single most valuable thing left to measure, because it decides whether the SIP
+endgame needs an asynchronous sample-rate converter or is simply not viable.
+
 ---
 
 ## What is not modelled
 
-The three things that would actually threaten a SIP transport are implemented
-in `impair.c` but **not exercised in any figure above**:
-
-- **packet loss** (and burst loss, which is what causes retrains rather than
-  just noise)
-- **jitter**
-- **independent clock drift between endpoints**
-
-The last is the important one and the least tested: both modems currently run
-on one machine and share one notion of time, so nothing here has exercised
-sample slip at all. Until that is done, "V.34 survives a SIP-like channel"
-means the *frequency response and codec* of one, not its *transport*.
+- **Smooth clock offset**, as opposed to the whole-sample slip measured above.
+  This is the important gap; see §4.
+- **Real network transport.** Both modems run on one machine over socketpairs,
+  so there is no genuine two-oscillator drift, only the modelled kind.
+- **Second and subsequent calls** in one process lifetime.
 
 ## Reproducing
 
