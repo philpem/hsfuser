@@ -376,6 +376,65 @@ int main(void)
         for (int i = 0; i < 10 && rc == 0; i++) rc = sip_step(&r.c, clk++);
         check("a closed d-modem is reported as an error", rc < 0, "");
     }
+    /*
+     * REDIAL CAP. A modem that fails to train hangs up and tries again, and on
+     * this path every attempt is a real call on a PBX wired to the PSTN. The
+     * single deliberate call is safe by construction -- the number is fixed in
+     * argv -- but the retry loop is exactly what d-modem's allow-list was the
+     * last line of defence against, so it has to be bounded here.
+     */
+    printf("\n6. REDIAL CAP\n");
+    {
+        struct rig r;
+        setenv("HSF_DIAL_MAX", "2", 1);
+        rig_init(&r, "4242", 0);
+        clk = 0;
+        int dials = 0, refused = 0, rc = 0;
+        for (int attempt = 0; attempt < 5 && !refused; attempt++) {
+            link_send_ctl(r.mod_ctl, "OFFHOOK");
+            for (int i = 0; i < 5 && rc == 0; i++) rc = sip_step(&r.c, clk++);
+            if (rc < 0) { refused = 1; break; }
+            /* Count MD verbs specifically -- MH1 also lands in the queue. */
+            int n = drain_verbs(&r.dm_ctl, verbs, 16);
+            for (int i = 0; i < n; i++)
+                if (strncmp(verbs[i], "MD", 2) == 0) dials++;
+            link_send_ctl(r.mod_ctl, "ONHOOK");
+            for (int i = 0; i < 5 && rc == 0; i++) rc = sip_step(&r.c, clk++);
+            if (rc < 0) { refused = 1; break; }
+            drain_verbs(&r.dm_ctl, verbs, 16);
+        }
+        char b[96];
+        snprintf(b, sizeof(b), "(%d dials, then refused=%d; cap is 2)",
+                 dials, refused);
+        check("redial stops at HSF_DIAL_MAX", refused && dials == 2, b);
+        unsetenv("HSF_DIAL_MAX");
+    }
+
+    /* --- Dial guards. The bench PBX reaches the PSTN; these are the only
+       remaining barrier now that d-modem's allow-list is being removed. --- */
+    {
+        unsetenv("HSF_DIAL_ALLOW");
+        check("unset allow-list permits any number",
+              sip_dial_allowed("4242") && sip_dial_allowed("01234"), "");
+
+        setenv("HSF_DIAL_ALLOW", "4242,4343", 1);
+        check("listed numbers are permitted",
+              sip_dial_allowed("4242") && sip_dial_allowed("4343"), "");
+        check("unlisted number is refused", !sip_dial_allowed("999"), "");
+        /* A prefix must not pass for the whole: "424" is not "4242", and a
+         * substring match here would let a wrong number through. */
+        check("a prefix of a listed number is refused",
+              !sip_dial_allowed("424"), "");
+        check("a listed number as a prefix is refused",
+              !sip_dial_allowed("42425"), "");
+        check("empty number is refused", !sip_dial_allowed(""), "");
+
+        setenv("HSF_DIAL_ALLOW", " 4242 , 4343 ", 1);
+        check("surrounding spaces in the list are tolerated",
+              sip_dial_allowed("4242") && sip_dial_allowed("4343"), "");
+        unsetenv("HSF_DIAL_ALLOW");
+    }
+
 
     printf("\n%s\n", fail ? "FAILED" : "all checks passed");
     return fail;

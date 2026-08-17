@@ -52,7 +52,26 @@ struct sipcall {
     unsigned long rings_sent;
     unsigned long frames_to_dm, frames_to_modem;
     unsigned long verbs_sent;
+    unsigned long dials;      /* outbound MD attempts this process             */
+    int  dial_max;            /* cap on those; HSF_DIAL_MAX                     */
 };
+
+/*
+ * Is this number allowed to be dialled?
+ *
+ * The bench PBX reaches the PSTN. That risk used to be covered by an allow-list
+ * enforced in three separate places, the last of them inside d-modem itself --
+ * deliberately, because it was the only layer that covered a call the MODEM
+ * placed on its own rather than one a human typed. That copy is being removed,
+ * so the guard has to live here now.
+ *
+ * HSF_DIAL_ALLOW is a comma-separated list. Unset means no restriction, which
+ * is the right default only because of how narrow this path already is: the
+ * number comes from argv and is fixed for the process, and the digits the modem
+ * dials go nowhere. A destination is therefore always something a human typed.
+ * What is NOT safe by construction is repetition, which HSF_DIAL_MAX covers.
+ */
+int sip_dial_allowed(const char *number);
 
 void sip_init(struct sipcall *c, int modem_audio, int modem_ctl,
               int dm_audio, int dm_ctl, const char *dialstr, int answer_mode);

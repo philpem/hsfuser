@@ -50,15 +50,42 @@ line was bad" into a prediction that can be confirmed or refuted.
 
 ## Order of work
 
-1. Model tandem A-law/μ-law transcoding and measure the rate cost.
-2. SIP extension to SIP extension, both hsfuser. Control case.
-3. SIP extension to the USR Courier. The interop result that matters.
-4. Same-operator trunk loop — real independent clocks.
-5. Cross-operator, against the transcoding prediction from (1).
+**Local calls are free and come first.** Trunk calls cost money, so they are
+worth spending only on questions a local call cannot answer.
 
-The setup notes offer a fallback if the cross-operator line proves unusable: an
-extension can be created with that operator as the outgoing route, so calls from
-it go out that way deliberately rather than incidentally.
+1. Model tandem A-law/μ-law transcoding offline. Costs nothing, and turns the
+   cross-operator question into a prediction.
+2. **SIP extension → SIP extension**, both hsfuser. Free. The control case.
+3. **SIP extension → the hardware modems**, especially the USR Courier. Free,
+   and the interop result that matters most.
+4. **Same-operator trunk loop.** The first path with two genuinely independent
+   oscillators, at low latency. Costs money but answers something local calls
+   cannot.
+5. **Characterise the cross-operator path before any modem call crosses it** —
+   see below.
+
+### Characterise the cross-operator path before dialling a modem over it
+
+A modem call is a *bad* first probe of an unknown line: V.34 either trains or
+does not, and a failure conflates every possible cause. Measure the path first
+with known signals, and the modem result afterwards becomes a check on a
+prediction rather than an anecdote.
+
+What to establish, all of which our existing tooling already measures on the
+modelled channel and so can be compared directly:
+
+| property | how | why it matters here |
+|---|---|---|
+| **Codec / transcoding** | quantise a known ramp and see which decision levels the samples land on | A-law and μ-law have different segment boundaries; a tandem pass is the thing the setup notes suspect |
+| **Frequency response** | a stepped sine sweep, 300–3700 Hz | §3 measured what an ATA's rolloff costs; this says whether the trunk adds more |
+| **Level / attenuation** | RMS of a known tone | pre-emphasis and the equaliser trade against SNR at the top of the band |
+| **Round-trip delay** | a marker burst | harmless to 256 ms, so this is mostly a sanity check |
+| **Loss and jitter** | frame arrival timing against our own 20 ms clock | §4 and §6: about 0.5 % is free, and jitter only matters if the buffer fails to cover it |
+| **Clock offset** | accumulated sample count over minutes | **the important one.** §5 says smooth offset is fine to 700 ppm but a slip regime is fatal, and this is the first path where the two oscillators are genuinely independent |
+
+The setup notes offer a fallback if that line proves unusable: an extension can
+be created with that operator as the outgoing route, so calls from it go out
+that way deliberately rather than incidentally.
 
 ## Safety
 

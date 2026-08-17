@@ -75,6 +75,11 @@ void sip_init(struct sipcall *c, int modem_audio, int modem_ctl,
     c->dm_audio    = dm_audio;
     c->dm_ctl      = dm_ctl;
     c->dialstr     = dialstr ? dialstr : "";
+    {
+        const char *v = getenv("HSF_DIAL_MAX");
+        c->dial_max = v ? atoi(v) : 3;
+        if (c->dial_max < 1) c->dial_max = 1;
+    }
     c->answer_mode = answer_mode;
     c->offhook     = -1;            /* unknown until the modem reports */
 }
@@ -100,8 +105,26 @@ static int on_modem_offhook(struct sipcall *c)
      * started with. MD places the call, MH1 then tells d-modem the line is off
      * hook, matching what slmodemd sends.
      */
+    /*
+     * REDIAL CAP. A modem that fails to train hangs up and tries again, and
+     * this path turns each of those into a real call on a PBX that reaches the
+     * PSTN. One deliberate call is inherently a human decision -- the number
+     * is fixed in argv and the modem cannot choose it -- but a retry loop is
+     * not, and that is precisely the case d-modem's allow-list was the last
+     * line of defence for. Bound it.
+     */
+    if (c->dials >= (unsigned long)c->dial_max) {
+        fprintf(stderr, "[sip] refusing to dial: %lu attempts already, "
+                        "cap is %d (HSF_DIAL_MAX)\n", c->dials, c->dial_max);
+        return -1;
+    }
+    c->dials++;
+
     char md[DMF_SIP_INFO_MAX];
     snprintf(md, sizeof(md), "MD%s", c->dialstr);
+    printf("[sip] dialling %s (attempt %lu of %d)\n",
+           c->dialstr, c->dials, c->dial_max);
+    fflush(stdout);
     if (sip_send_verb(c, md) < 0) return -1;
     c->call_up = 1;
     return sip_send_verb(c, "MH1");
@@ -260,6 +283,28 @@ static int spawn_modem(const char *self, const char *role, int *audio, int *ctl)
     return (int)pid;
 }
 
+int sip_dial_allowed(const char *number)
+{
+    const char *allow = getenv("HSF_DIAL_ALLOW");
+    const char *p;
+    size_t n;
+
+    if (!allow || !*allow) return 1;          /* unset: no restriction */
+    if (!number || !*number) return 0;
+
+    n = strlen(number);
+    for (p = allow; *p; ) {
+        const char *e = strchr(p, ',');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        while (len && (*p == ' ' || *p == '\t')) { p++; len--; }
+        while (len && (p[len-1] == ' ' || p[len-1] == '\t')) len--;
+        if (len == n && memcmp(p, number, n) == 0) return 1;
+        if (!e) break;
+        p = e + 1;
+    }
+    return 0;
+}
+
 static int spawn_dmodem(const char *dialstr, int *audio, int *ctl)
 {
     int a[2], c[2];
@@ -316,6 +361,16 @@ int sipmode_run(const char *self, const char *dialstr)
         fprintf(stderr, "sip: cannot spawn modem process\n");
         return 1;
     }
+    /*
+     * Check before spawning anything: a refusal should cost nothing and happen
+     * where it is obvious, not after two children are running.
+     */
+    if (!answer && !sip_dial_allowed(dialstr)) {
+        fprintf(stderr, "[sip] \"%s\" is not in HSF_DIAL_ALLOW -- refusing\n",
+                dialstr ? dialstr : "");
+        return 1;
+    }
+
     d_pid = spawn_dmodem(answer ? "" : dialstr, &d_audio, &d_ctl);
     if (d_pid < 0) {
         fprintf(stderr, "sip: cannot spawn d-modem\n");
