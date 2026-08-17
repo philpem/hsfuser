@@ -7,3 +7,6 @@ third_party/pjproject/pjlib/include/pj/config_site.h
 
 # Unpacked by build.sh from the archive beside it; the ARCHIVE is what we track.
 third_party/olitec/PCI_56K_V2/
+
+# Python leaves these behind when a tool is imported by another
+__pycache__/
