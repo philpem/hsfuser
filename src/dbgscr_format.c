@@ -51,6 +51,71 @@ extern int   __ls__7CDbgScrPc(void *self, const char *s);
  * exactly: a shim that is merely safer still counts as changed output. */
 #define STR_LIMIT 0x190
 
+/*
+ * How many float conversions does this format string actually contain, and
+ * does it contain a %C?
+ *
+ * THIS DECIDES WHETHER THE FIX IS APPLIED AT ALL, so it has to walk the string
+ * exactly as Format does below. A naive scan for "%f" disagrees with the walker
+ * on precisely the strings that matter:
+ *
+ *   - An out-of-range specifier is SWALLOWED WITHOUT ADVANCING pos, so the
+ *     character after '%' is re-read as a literal. "%%f" therefore contains a
+ *     literal 'f' and NO conversion at all.
+ *   - %C consumes a float* but is not %e/%f/%g, and it advances TWO slots while
+ *     the caller pushes one (section 9.9.0). A string mixing %C with %f desyncs
+ *     regardless of what we do at the %f, so those are excluded too.
+ *
+ * Returns the %e/%f/%g count; sets *has_C if any %C is present.
+ */
+static int count_float_convs(const char *fmt, int flen, int *has_C)
+{
+    int pos = 0, n = 0;
+
+    *has_C = 0;
+    while (pos < flen) {
+        unsigned char ch;
+        int idx;
+
+        if (fmt[pos] != '%') { pos++; continue; }
+
+        pos++;                               /* step past '%' */
+        if (pos >= flen) break;
+        ch  = (unsigned char)fmt[pos];
+        idx = (signed char)(unsigned char)(ch - 0x43);
+
+        /* Unsigned test, as the original: below 'C' wraps and lands here too. */
+        if ((unsigned)idx > 0x35u)
+            continue;                        /* swallow: pos NOT advanced */
+
+        if (ch == 'e' || ch == 'f' || ch == 'g') n++;
+        else if (ch == 'C') *has_C = 1;
+        pos++;
+    }
+    return n;
+}
+
+/*
+ * Counters for the diagnostic guard below. Read by the harness after a run to
+ * establish whether the single-conversion restriction is nearly right or
+ * fundamentally wrong.
+ */
+unsigned long fmt_reject_count;
+const char   *fmt_last_reject;
+
+/*
+ * Could this be a pointer into our address space at all? The driver's data sits
+ * in the mmapped arena and on the stack; a genuine double's low half is mantissa
+ * bits and is usually neither aligned nor in range.
+ */
+static int fmt_ptr_plausible(const void *p)
+{
+    unsigned long v = (unsigned long)p;
+    if (v < 0x08000000UL || v > 0xfffff000UL) return 0;
+    if (v & 3UL) return 0;
+    return 1;
+}
+
 int Format__7CDbgScrPce(void *self, const char *fmt, ...);
 
 int Format__7CDbgScrPce(void *self, const char *fmt, ...)
@@ -77,6 +142,7 @@ int Format__7CDbgScrPce(void *self, const char *fmt, ...)
     int pos = 0;            /* read position in fmt  (%esi) */
     int len = 0;            /* output length         (%ebx) */
     int flen;
+    int nfloat, has_C, may_fix;
 
     out[0] = '\0';
     tmp[0] = '\0';
@@ -90,6 +156,28 @@ int Format__7CDbgScrPce(void *self, const char *fmt, ...)
     }
 
     flen = OsStrLen(fmt);
+
+    /*
+     * WHY THE FIX IS RESTRICTED TO A SINGLE FLOAT CONVERSION.
+     *
+     * Recovering the pointer form consumes ONE slot where the vendor consumes
+     * two, which is right -- one is what the caller pushed. But on a string with
+     * a LATER float conversion, the vendor's over-advance has already put the
+     * cursor past the end of the argument list, so that later conversion reads
+     * arbitrary stack. Those bytes are correctly judged not-a-float and would
+     * then be DEREFERENCED as a pointer, which is a segfault. That is exactly
+     * how the unrestricted version of this shim died.
+     *
+     * With one conversion there is nothing after it to misread: the over-advance
+     * lands at the end of the argument list and no one looks. So this is safe by
+     * construction rather than by measurement. %C is excluded for the same
+     * reason -- it advances two slots against a caller's one.
+     *
+     * Every other string prints exactly as the vendor prints it, INT_MIN and
+     * all. Bug-compatible on purpose.
+     */
+    nfloat  = count_float_convs(fmt, flen, &has_C);
+    may_fix = (nfloat == 1 && !has_C);
 
     while (pos < flen) {
         char c = fmt[pos];
@@ -196,8 +284,18 @@ int Format__7CDbgScrPce(void *self, const char *fmt, ...)
                 va_end(peek);
                 f = (float)d;
 
-                if (f - f == 0.0f) {           /* finite: a real double */
-                    (void)va_arg(ap, double);  /* two slots, as the vendor */
+                /*
+                 * f - f == 0 is true for every finite value INCLUDING zero and
+                 * denormals, and false for inf and NaN. A caller legitimately
+                 * passing 0.0 -- common; "Default 0.0dB" is in the trace -- must
+                 * take the finite branch, and does.
+                 */
+                if (f - f == 0.0f || !may_fix) {
+                    /* Finite, or a string we have decided not to touch: consume
+                     * two slots exactly as the vendor does. When !may_fix and
+                     * the value is a pointer pair, Float2Str renders INT_MIN,
+                     * which is precisely the vendor's output. */
+                    (void)va_arg(ap, double);
                     Float2Str__FPcf(tmp, f);
                 } else {
                     /*
@@ -213,7 +311,24 @@ int Format__7CDbgScrPce(void *self, const char *fmt, ...)
                      * thing being repaired.
                      */
                     const float *p = va_arg(ap, const float *);   /* ONE slot */
-                    Float2Str__FPcf(tmp, p ? p[0] : 0.0f);
+
+                    /*
+                     * DIAGNOSTIC GUARD. Restricting to a single conversion was
+                     * supposed to make the dereference safe, and it is not: a
+                     * traced run still faulted here. So the slot is not always
+                     * a pointer even when the string has one conversion, and we
+                     * need to know how often before deciding anything.
+                     *
+                     * Reject anything that cannot be a pointer into this address
+                     * space, count it, and fall back to what the vendor prints.
+                     */
+                    if (!fmt_ptr_plausible(p)) {
+                        fmt_reject_count++;
+                        fmt_last_reject = fmt;
+                        Float2Str__FPcf(tmp, f);   /* vendor behaviour: INT_MIN */
+                    } else {
+                        Float2Str__FPcf(tmp, p[0]);
+                    }
                 }
                 OsStrCat(out, tmp);
                 len += OsStrLen(tmp);

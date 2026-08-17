@@ -93,7 +93,7 @@ for m in $MODULES; do
     # Default builds keep the vendor Format, which is honestly broken rather
     # than dangerous.
     FMT_SYM=Format__7CDbgScrPce
-    if [ -n "$HSF_FORMAT_SHIM" ] && grep -qx "$FMT_SYM" "$OBJ/$m.local"; then
+    if [ -n "${HSF_FORMAT_SHIM:-}" ] && grep -qx "$FMT_SYM" "$OBJ/$m.local"; then
         grep -vx "$FMT_SYM" "$OBJ/$m.local" > "$OBJ/$m.local.tmp"
         mv "$OBJ/$m.local.tmp" "$OBJ/$m.local"
         weaken=(--weaken-symbol="$FMT_SYM")
@@ -124,7 +124,7 @@ echo "== compiling support code =="
 CFLAGS="-m32 -g -O1 -fno-strict-aliasing -Wall -Wno-unused-parameter -Wno-builtin-declaration-mismatch"
 gcc $CFLAGS -c "$TOP/src/kstubs.c" -o "$OBJ/kstubs.o"
 gcc $CFLAGS -c "$TOP/src/hwloop.c" -o "$OBJ/hwloop.o"
-if [ -n "$HSF_FORMAT_SHIM" ]; then
+if [ -n "${HSF_FORMAT_SHIM:-}" ]; then
     gcc $CFLAGS -c "$TOP/src/dbgscr_format.c" -o "$OBJ/dbgscr_format.o"
     echo "   CDbgScr::Format shim ENABLED (HSF_FORMAT_SHIM) -- see docs 9.11"
 else

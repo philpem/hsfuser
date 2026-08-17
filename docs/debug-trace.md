@@ -980,3 +980,62 @@ Confidence: **inferred** from the address arithmetic, not observed — we have n
 | filter by category | not possible in the driver; filter the text afterwards on the `ALL/...` node path | n/a |
 | read a float out of the trace | check the line against §9.4 first — if it contains `-2147483648`, **every** number on it is junk, including the `0.0`s | n/a |
 | re-test the FPU stubs | `HSF_FPU_STUB=save ./build.sh` (also `ret`, `fninit`; default `emms`), then diff the SCR files — see §9.6 | none |
+
+### 9.12 The narrowed shim: what it recovers, and what it rests on
+
+`HSF_FORMAT_SHIM=1`, still opt-in; default builds use the vendor `Format`.
+
+**The single-conversion restriction alone is NOT sufficient.** The premise was
+that restricting the fix to format strings with exactly one `%e`/`%f`/`%g` (and
+no `%C`) made the dereference safe *by construction*, because the cursor
+over-advance would then land at the end of the argument list with nothing after
+it to misread. That reasoning is sound as far as it goes, and it is not enough:
+**a traced run still segfaulted inside `Format`.**
+
+The gap is that a single-conversion string does not guarantee the slot holds a
+pointer. A caller can legitimately pass a value that is genuinely non-finite, or
+push something that is neither a `double` nor a `float *`; the discriminator
+correctly says "not a float-promoted double" and the code then dereferences four
+bytes that were never an address.
+
+So the shim also carries a **pointer plausibility check** — in range, aligned —
+and falls back to the vendor's `INT_MIN` when it fails. That is a heuristic, and
+it is the honest weak point of this version. Measured on one traced call, it
+fires on **7 lines**, i.e. seven places where the restriction alone would have
+dereferenced a non-pointer.
+
+**What it recovers.** INT_MIN lines fall from **75 to 14** on the same
+conditions. Of the 14 remaining, 7 are multi-float strings deliberately left
+alone (3 with two conversions, 4 with three) and 7 are plausibility rejects.
+
+**The values are real, and this is the strong evidence.** They track ground
+truth dialled into the channel model:
+
+| condition | RxLevel reported | SNR reported |
+|---|---|---|
+| clean | −12.20 dBm | 58.2 dB |
+| `CHAN_ATTEN_DB=12` | **−24.21 dBm** (−12.00 exactly) | 58.4 dB |
+| `CHAN_SNR=24` | −12.19 dBm | **22.19 dB** |
+
+Attenuation moves the reported receive level by precisely the dB dialled in, and
+dialled-in noise moves the reported SNR. Plausible garbage does not do that. The
+echo-canceller figures corroborate it from the other side: `Near End Echo Power`
+and `Far End Echo Power` both read −200.0 dBm, which is correct — the modelled
+channel has no echo at all (§9 of channel-results.md, and task #39).
+
+**The before/after diff cannot give a clean answer, and the reason is
+structural.** Both modem processes write to the *same* trace file, interleaved,
+so content varies run to run independent of anything we change. A control of
+vendor against vendor on identical conditions differs by **13-14 distinct line
+shapes**; vendor against shim differs by 34 in one direction and 1 in the other.
+The gap is suggestive but it is not a clean "changed and should not have" count,
+and it would be dishonest to present it as one. Getting that number properly
+needs one trace file per modem process, which is a change to the trace plumbing
+rather than to this shim.
+
+**Honest recommendation: do not merge yet.** It is materially better than the
+unrestricted version — no crash, 61 of 75 lines recovered, values validated
+against ground truth — but it is not the "safe by construction" fix the plan
+assumed. It rests on a pointer-range heuristic that fires seven times per call,
+and the verification that would settle it is blocked behind per-process trace
+files. Both are tractable; neither is done.
