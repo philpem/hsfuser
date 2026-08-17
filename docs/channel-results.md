@@ -100,6 +100,13 @@ the top of the band.
 
 ## 4. Loss, jitter and sample slip
 
+> **These figures are being re-measured and should not be relied on.**
+> They were taken with `CHAN_SEED` fixed at its default, so each condition
+> is one realization of the impairment rather than a sample of it — a
+> different and worse defect than low n. See
+> [the note on seeds](#on-seeds-and-what-it-invalidated) below.
+
+
 This is where V.34 actually breaks, and the results are lopsided.
 
 | impairment | modulation | rx / tx | training |
@@ -226,6 +233,13 @@ the entire connection, which is a sharper constraint than its ppm accuracy.
 
 ## 6. Jitter, through a jitter buffer
 
+> **These figures are being re-measured and should not be relied on.**
+> They were taken with `CHAN_SEED` fixed at its default, so each condition
+> is one realization of the impairment rather than a sample of it — a
+> different and worse defect than low n. See
+> [the note on seeds](#on-seeds-and-what-it-invalidated) below.
+
+
 The `20 ms jitter → no connect` result above was an artefact of the model, in
 the same way the drift results were. `impair.c` redrew the read pointer's
 position *every block*, so 20 ms of jitter meant a phase discontinuity of up to
@@ -327,3 +341,35 @@ separate so the two can be compared). `HSF_COMPAND=alaw|ulaw`, `HSF_WIRE=dmframe
 **Always drive through `tools/exchangetest.py`.** Running `hsfuser exchange`
 with nothing reading the PTYs fills the master buffers and stalls the DTE,
 which looks exactly like a training failure.
+
+---
+
+## On seeds, and what it invalidated
+
+`tools/sweep.py` runs many trials per condition so a connect *rate* can be
+reported instead of a single call. The first version of it left `CHAN_SEED` at
+its default, so every trial of a condition replayed the **identical** drop
+sequence. Twenty trials of "1.82 % loss" were twenty trials against one
+realization of 1.82 % loss.
+
+It surfaced as a result that could not be true. Jitter-discard and plain loss,
+at the same measured rate, came back 5/20 and 20/20 — non-overlapping intervals,
+apparently a large effect. But the two mechanisms fire on **opposite tails of
+the same uniform stream** (jitter when `uni() > 0.975`, loss when
+`uni() < 0.018`), so at any given seed they drop *disjoint* sets of frames:
+measured overlap is exactly zero at every seed tried. Each condition drew one
+different realization and repeated it. The comparison was between two channels,
+not two impairments.
+
+**What this invalidates:** everything measured with discrete random events —
+all of §4's loss rows and all of §6's jitter table. Those are not merely
+imprecise, they are *unmeasured*, because a lucky or unlucky realization is
+indistinguishable from the effect of the rate.
+
+**What it does not invalidate:** §2's SNR figures (AWGN is insensitive to
+realization over these lengths), §3's line and pre-emphasis results, and §5's
+clock offset, which has no randomness in it at all.
+
+Trials now use `seed0 + i`, with the same seeds reused across conditions so
+conditions are compared against the same set of channels — and both directions
+still share the seed within a trial, since they are one channel.
