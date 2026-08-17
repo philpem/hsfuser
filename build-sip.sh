@@ -104,11 +104,15 @@ fi
 echo "== compiling hsfsip (64-bit) =="
 mkdir -p "$OUT/obj64"
 
+# asrc.c and drift.c come along for the same reason: the sample-rate converter
+# is the whole point of hsfsip existing rather than d-modem, and it must be the
+# same interpolator the channel model uses, not a second one that could differ
+# in passband.
 # dmframe.c and resample.c are shared with the 32-bit modem build but contain
 # no 32-bit assumptions, so they are simply compiled again at 64-bit here
 # rather than duplicated. Sharing the socket_frame codec is the point: if the
 # two ends ever disagreed about the wire format, this is where it would show.
-for c in dmframe resample; do
+for c in dmframe resample asrc drift; do
     gcc -O2 -Wall -c "$TOP/src/$c.c" -o "$OUT/obj64/$c.o"
 done
 
@@ -119,6 +123,7 @@ gcc -O2 -Wall -I"$TOP/src" $CFLAGS_PJ \
 # shellcheck disable=SC2086
 gcc -o "$OUT/hsfsip" \
     "$OUT/obj64/hsfsip.o" "$OUT/obj64/dmframe.o" "$OUT/obj64/resample.o" \
+    "$OUT/obj64/asrc.o" "$OUT/obj64/drift.o" \
     $LDFLAGS_PJ $LIBS_PJ -lm -lpthread
 
 echo "== done: $OUT/hsfsip =="

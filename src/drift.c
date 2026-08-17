@@ -83,7 +83,9 @@ static void build_table(void)
     tbl_built = 1;
 }
 
-void drift_init(struct drift *d, int rate_hz, double ppm)
+/* The part both initialisers share; `lag` is the priming silence, in samples. */
+static void drift_setup(struct drift *d, int rate_hz, double ppm,
+                        unsigned long lag)
 {
     build_table();
     memset(d, 0, sizeof(*d));
@@ -91,6 +93,35 @@ void drift_init(struct drift *d, int rate_hz, double ppm)
     d->ppm  = ppm;
     d->step = 1.0 + ppm * 1e-6;
     d->active = (ppm != 0.0);
+    if (lag > DRIFT_BUF / 2) lag = DRIFT_BUF / 2;
+    d->wr = lag;
+    d->rd = 0.0;
+    d->prime = lag;
+    for (unsigned long i = 0; i < lag; i++) d->buf[i] = 0.0;
+}
+
+void drift_init_lag(struct drift *d, int rate_hz, double ppm, unsigned long lag)
+{
+    /* Below two taps' worth the interpolator has no lookahead at all and every
+     * pull would starve; that is a caller error, not a tuning choice. */
+    if (lag < DRIFT_TAPS * 2) lag = DRIFT_TAPS * 2;
+    drift_setup(d, rate_hz, ppm, lag);
+}
+
+void drift_set_ppm(struct drift *d, double ppm)
+{
+    d->ppm  = ppm;
+    d->step = 1.0 + ppm * 1e-6;
+    d->active = 1;
+}
+
+double drift_buffered(const struct drift *d)
+{
+    return (double)d->wr - d->rd;
+}
+
+void drift_init(struct drift *d, int rate_hz, double ppm)
+{
     /*
      * The read pointer must LAG the write pointer, by enough for two things.
      *
@@ -114,11 +145,7 @@ void drift_init(struct drift *d, int rate_hz, double ppm)
      */
     unsigned long lag = DRIFT_TAPS * 2
                       + (unsigned long)(DRIFT_MAXPPM * 1e-6 * rate_hz * DRIFT_HORIZON_S);
-    if (lag > DRIFT_BUF / 2) lag = DRIFT_BUF / 2;
-    d->wr = lag;
-    d->rd = 0.0;
-    d->prime = lag;
-    for (unsigned long i = 0; i < lag; i++) d->buf[i] = 0.0;
+    drift_setup(d, rate_hz, ppm, lag);
 }
 
 void drift_push(struct drift *d, const int16_t *in, int n)

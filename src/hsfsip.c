@@ -51,6 +51,7 @@
 
 #include <pjsua-lib/pjsua.h>
 
+#include "asrc.h"
 #include "dmframe.h"
 #include "sipring.h"
 
@@ -78,6 +79,7 @@ struct hsfsip_port {
     int               audio_fd;
     struct dmf_stream st;
     struct sipring    ring;
+    struct asrc       asrc;
     struct flowcount  flow;
     pj_timestamp      ts;
 };
@@ -162,7 +164,17 @@ static pj_status_t hsfsip_get_frame(pjmedia_port *port, pjmedia_frame *frame)
         p->flow.from_modem++;
     }
 
-    sipring_pop(&p->ring, (int16_t *)frame->buf);
+    /*
+     * The ASRC, not a bare pop. It draws from the ring itself and resamples so
+     * that the modem's clock and pjmedia's are reconciled by a fractional ratio
+     * instead of by a dropped or repeated frame -- section 5's whole point.
+     * HSFSIP_ASRC=0 restores the bare pop, which is worth keeping because it is
+     * the control case any measurement of the ASRC has to be read against.
+     */
+    if (p->asrc.on)
+        asrc_pull(&p->asrc, &p->ring, (int16_t *)frame->buf, SIP_FRAME);
+    else
+        sipring_pop(&p->ring, (int16_t *)frame->buf);
     frame->type      = PJMEDIA_FRAME_TYPE_AUDIO;
     frame->size      = SIP_FRAME * sizeof(int16_t);
     frame->timestamp = p->ts;
@@ -264,6 +276,14 @@ static void report_stats(const char *when)
         "underruns %lu, overruns %lu",
         when, f->from_modem, f->to_pjmedia, f->to_modem,
         r->underruns, r->overruns));
+
+    if (g_port.asrc.on) {
+        char d[160];
+        asrc_describe(&g_port.asrc, d, sizeof(d));
+        /* The correction the loop settled on IS the far end's clock offset,
+         * measured. That is a number worth having off a trunk call. */
+        PJ_LOG(3, (THIS_FILE, "[%s] %s", when, d));
+    }
 
     if (g_call == PJSUA_INVALID_ID) return;
     if (pjsua_call_get_stream_stat(g_call, 0, &st) != PJ_SUCCESS) return;
@@ -685,6 +705,10 @@ int main(int argc, char *argv[])
     if (argc < 4) { usage(); return 2; }
 
     g_port.audio_fd = atoi(argv[2]);
+    asrc_init(&g_port.asrc, SIP_RATE);
+    /* Off is the control case, not a fallback: any claim about what the ASRC
+     * bought has to be read against a run without it. */
+    g_port.asrc.on = env_int("HSFSIP_ASRC", 1);
     g_sip_fd        = atoi(argv[3]);
     memset(&ctl_st, 0, sizeof(ctl_st));
 
