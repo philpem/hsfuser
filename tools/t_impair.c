@@ -307,39 +307,75 @@ static void t_delay(void)
     }
 }
 
+/*
+ * Jitter through a jitter buffer. The property that matters is that a buffer
+ * DEEP ENOUGH FOR THE JITTER costs nothing but latency -- no underruns, and
+ * playout that never jumps. The old model repositioned the read pointer every
+ * frame, which is a receiver with no buffer at all, and made 20 ms of jitter
+ * look catastrophic.
+ */
 static void t_jitter(void)
 {
     char b[96];
     int n = 160, frames = 600, f;
     int lo = 1 << 30, hi = -1, nseen = 0;
     double sum = 0.0;
-    int base = 80, span = 160;              /* 10 ms base, 20 ms of jitter */
 
-    printf("\n6. JITTER -- CHAN_JITTER_MS, delay drawn per frame over "
-           "[delay, delay+jitter]\n");
+    printf("\n6. JITTER -- CHAN_JITTER_MS through CHAN_JBUF_MS of buffer\n");
+    printf("     jitter  jbuf   late frames   underruns   expected late\n");
+
+    /* A buffer at least as deep as the jitter absorbs all of it. */
     impair_init(&I, 8000);
     impair_config(&I, "delay_ms", "10");
     impair_config(&I, "jitter_ms", "20");
+    impair_config(&I, "jbuf_ms", "20");
     gen_noise(in, frames * n, 8000);
     run(&I, in, out, frames, n);
+    printf("     %3.0f ms  %3.0f ms  %8lu      %6lu      %s\n",
+           I.jitter_ms, I.jbuf_ms, I.late, I.underruns, "0");
+    snprintf(b, sizeof(b), "(%lu late, %lu underruns)", I.late, I.underruns);
+    check("a buffer as deep as the jitter absorbs all of it",
+          I.late == 0 && I.underruns == 0, b);
+
+    /* And the delay it costs is exactly delay + buffer depth, held constant. */
     for (f = 300; f < frames; f++) {
-        int lag = measure_lag(in, out, f * n, n, base + span + 40);
+        int lag = measure_lag(in, out, f * n, n, 400);
         if (lag < 0) continue;
         if (lag < lo) lo = lag;
         if (lag > hi) hi = lag;
-        sum += lag;
-        nseen++;
+        sum += lag; nseen++;
     }
-    printf("     requested   %d..%d smp (mean %d)\n", base, base + span,
-           base + span / 2);
-    printf("     measured    %d..%d smp (mean %.1f over %d frames)\n",
-           lo, hi, sum / nseen, nseen);
-    snprintf(b, sizeof(b), "(%d..%d measured)", lo, hi);
-    check("per-frame delay stays inside the requested range",
-          lo >= base && hi <= base + span, b);
-    snprintf(b, sizeof(b), "(%.1f vs %d)", sum / nseen, base + span / 2);
-    check("mean delay is the midpoint, +-10 samples",
-          fabs(sum / nseen - (base + span / 2)) < 10.0, b);
+    snprintf(b, sizeof(b), "(%d..%d smp, want %d)", lo, hi, 80 + 160);
+    check("playout is steady at delay + buffer depth, no wander",
+          lo == hi && lo == 80 + 160, b);
+
+    /* Half the jitter uncovered: late on roughly half the frames. */
+    impair_init(&I, 8000);
+    impair_config(&I, "delay_ms", "10");
+    impair_config(&I, "jitter_ms", "20");
+    impair_config(&I, "jbuf_ms", "10");
+    run(&I, in, out, frames, n);
+    double want = frames * 0.5, got = (double)I.late;
+    printf("     %3.0f ms  %3.0f ms  %8lu      %6lu      %.0f\n",
+           I.jitter_ms, I.jbuf_ms, I.late, I.underruns, want);
+    snprintf(b, sizeof(b), "(%lu of %d, want ~%.0f)", I.late, frames, want);
+    check("half-covered jitter is late on about half the frames",
+          fabs(got - want) < 0.15 * frames, b);
+    snprintf(b, sizeof(b), "(%lu late, %lu discarded)", I.late, I.underruns);
+    check("every late frame is discarded, none retimes the stream",
+          I.late == I.underruns, b);
+
+    /* No buffer at all: every frame with any transit delay is late. This is
+     * the case the old model applied unconditionally. */
+    impair_init(&I, 8000);
+    impair_config(&I, "jitter_ms", "20");
+    impair_config(&I, "jbuf_ms", "0");
+    run(&I, in, out, frames, n);
+    printf("     %3.0f ms  %3.0f ms  %8lu      %6lu      %d\n",
+           I.jitter_ms, I.jbuf_ms, I.late, I.underruns, frames);
+    snprintf(b, sizeof(b), "(%lu of %d)", I.late, frames);
+    check("with no buffer, essentially every frame is late",
+          I.late > (unsigned long)(0.95 * frames), b);
 }
 
 /*

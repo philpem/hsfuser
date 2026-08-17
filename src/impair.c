@@ -155,13 +155,16 @@ static void derive(struct impair *s)
 
     s->delay_n   = ms_to_n(s, s->delay_ms);
     s->jitter_n  = ms_to_n(s, s->jitter_ms);
+    s->jbuf_n    = ms_to_n(s, s->jbuf_ms);
     s->slip_n    = ms_to_n(s, s->slip_ms);
     s->elastic_n = ms_to_n(s, s->slip_max_ms);
 
+    /* The jitter buffer occupies delay-line room because it IS delay; the
+     * jitter amplitude does not, since it now only sets a probability. */
     if (s->delay_n > room) s->delay_n = room;
-    if (s->delay_n + s->jitter_n > room) s->jitter_n = room - s->delay_n;
-    if (s->delay_n + s->jitter_n + s->elastic_n > room)
-        s->elastic_n = room - s->delay_n - s->jitter_n;
+    if (s->delay_n + s->jbuf_n > room) s->jbuf_n = room - s->delay_n;
+    if (s->delay_n + s->jbuf_n + s->elastic_n > room)
+        s->elastic_n = room - s->delay_n - s->jbuf_n;
     if (s->slip_n > s->elastic_n) s->slip_n = s->elastic_n;
 
     /*
@@ -195,7 +198,8 @@ void impair_init(struct impair *s, int rate_hz)
  * new knob is added in exactly one place. */
 static const char *const KEYS[] = {
     "SNR", "SNR_TC_MS", "ATTEN_DB", "LOSS", "BURST", "DELAY_MS", "JITTER_MS",
-    "DRIFT_PPM", "SLIP", "SLIP_MS", "SLIP_MAX_MS", "SEED", "STREAM", NULL
+    "JBUF_MS", "DRIFT_PPM", "SLIP", "SLIP_MS", "SLIP_MAX_MS", "SEED",
+    "STREAM", NULL
 };
 
 int impair_config(struct impair *s, const char *key, const char *val)
@@ -214,6 +218,7 @@ int impair_config(struct impair *s, const char *key, const char *val)
     else if (!strcasecmp(key, "BURST"))         s->burst = d;
     else if (!strcasecmp(key, "DELAY_MS"))      s->delay_ms = d;
     else if (!strcasecmp(key, "JITTER_MS"))     s->jitter_ms = d;
+    else if (!strcasecmp(key, "JBUF_MS"))       s->jbuf_ms = d;
     else if (!strcasecmp(key, "DRIFT_PPM"))     s->drift_ppm = d;
     else if (!strcasecmp(key, "SLIP"))          s->slip_rate = d;
     else if (!strcasecmp(key, "SLIP_MS"))       s->slip_ms = d;
@@ -256,7 +261,7 @@ void impair_env(struct impair *s, const char *prefix)
 int impair_active(const struct impair *s)
 {
     return s->snr_on || s->atten_db != 0.0 || s->loss_p > 0.0 ||
-           s->delay_ms > 0.0 || s->jitter_ms > 0.0 ||
+           s->delay_ms > 0.0 || s->jitter_ms > 0.0 || s->jbuf_ms > 0.0 ||
            s->drift_ppm != 0.0 || s->slip_rate > 0.0;
 }
 
@@ -269,9 +274,9 @@ void impair_describe(const struct impair *s, char *out, size_t outsz)
 
     snprintf(out, outsz,
              "snr=%s atten=%.1fdB loss=%.3f/burst=%.1f delay=%.0fms "
-             "jitter=%.0fms drift=%.0fppm slip=%.2f/s seed=%lu",
+             "jitter=%.0fms/jbuf=%.0fms drift=%.0fppm slip=%.2f/s seed=%lu",
              snr, s->atten_db, s->loss_p, s->burst, s->delay_ms,
-             s->jitter_ms, s->drift_ppm, s->slip_rate,
+             s->jitter_ms, s->jbuf_ms, s->drift_ppm, s->slip_rate,
              (unsigned long)s->seed);
 }
 
@@ -383,6 +388,7 @@ int impair_process(struct impair *s, int16_t *buf, int n)
 {
     double meansq, sigma;
     long target, jdraw;
+    int late_drop;
     uint64_t rd;
     int i, drop;
 
@@ -415,15 +421,47 @@ int impair_process(struct impair *s, int16_t *buf, int n)
     }
     s->wr += (uint64_t)n;
 
-    /* Where the read pointer should sit: the whole delay behaviour, in one
-     * number. jitter is drawn fresh per block, so each block leaves at a
-     * different delay and the step between them is concealed by repeating (or
-     * skipping) buffered audio -- a jitter buffer re-timing, not a filter. */
+    /*
+     * NETWORK JITTER THROUGH A RECEIVER'S JITTER BUFFER.
+     *
+     * Each frame's transit delay is drawn from [0, CHAN_JITTER_MS]. A buffer
+     * of CHAN_JBUF_MS absorbs everything up to its depth: playout stays
+     * continuous, the audio is untouched, and the only cost is that depth in
+     * added latency. A frame arriving later than the buffer can cover is an
+     * underrun -- the consumer has nothing to play, conceals, and every frame
+     * after it lands later. That permanent re-timing is what walk_step does,
+     * and it is the same event as CHAN_SLIP.
+     *
+     * THE READ POINTER NO LONGER MOVES PER BLOCK, and that is the whole point
+     * of this rewrite. Redrawing it every frame put a phase discontinuity into
+     * all fifty frames a second, which modelled a receiver with NO buffer.
+     * Nothing real is built that way, and V.34 unsurprisingly died at 20 ms.
+     * The drift work established that abrupt and smooth versions of one
+     * nominal impairment can differ by seventy times in what V.34 tolerates,
+     * so the distinction had to be made here too.
+     *
+     * A LATE FRAME IS A DISCARDED FRAME, which is the other half of getting
+     * this right. A fixed-depth buffer has nothing to gain by holding a packet
+     * that has already missed its playout slot, so it drops it and plays
+     * concealment -- the stream stays IN PHASE and only that frame is missing.
+     * Retiming the stream instead (growing the delay on every underrun) both
+     * misdescribes the receiver and quietly rails out after CHAN_SLIP_MAX_MS,
+     * at which point the impairment stops without saying so.
+     *
+     * So jitter through a buffer degenerates to LOSS, at the rate the buffer
+     * fails to cover: P(transit > depth). That is not a simplification, it is
+     * what the receiver does, and it is why the loss results are the ones that
+     * govern here.
+     */
     apply_drift(s, n);
     apply_slip(s, n);
-    jdraw = s->jitter_n ? (long)(uni(&s->rng_chan) * (double)(s->jitter_n + 1))
-                        : 0;
-    target = (long)s->delay_n + s->pad_n + s->walk + jdraw;
+    late_drop = 0;
+    if (s->jitter_n > 0) {
+        long transit = (long)(uni(&s->rng_chan) * (double)(s->jitter_n + 1));
+        if (transit > s->jbuf_n) { s->late++; late_drop = 1; }
+    }
+    jdraw = 0;
+    target = (long)s->delay_n + s->jbuf_n + s->pad_n + s->walk + jdraw;
     if (target < 0) target = 0;
     if (target + n > IMPAIR_RING) { target = IMPAIR_RING - n; s->rail_hits++; }
 
@@ -448,9 +486,9 @@ int impair_process(struct impair *s, int16_t *buf, int n)
         }
         drop = s->in_burst;
     }
-    if (drop) {
+    if (drop || late_drop) {
         memset(buf, 0, (size_t)n * sizeof(*buf));
-        s->lost++;
+        if (drop) s->lost++; else s->underruns++;
         return 0;
     }
     return 1;

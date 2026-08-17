@@ -107,7 +107,10 @@ This is where V.34 actually breaks, and the results are lopsided.
 | 0.1 % frame loss | V34 | 33600, 33600 | 22.1 s |
 | 1 % frame loss | V34 | 33600, 33600 | 36.2 s |
 | 1 % loss, bursts of 5 | V34 | 33600, 33600 | 22.1 s |
-| 20 ms jitter | — | **no connect** | — |
+| 1.2 % frame loss | V34 | 33600, 33600 | 41.0 s |
+| 2.5 % frame loss | V34 | **19200, 33600** | — |
+| 20 ms jitter, no buffer | — | **no connect** | — |
+| 20 ms jitter, 20 ms buffer | V34 | 33600, 33600 | 36.2 s |
 | drift 5 ppm | V34 | 33600, 33600 | 22.5 s |
 | drift 10 ppm | — | **no connect** | — |
 | drift 20 ppm | — | **no connect** | — |
@@ -115,8 +118,11 @@ This is where V.34 actually breaks, and the results are lopsided.
 | drift 100 ppm | V34 | **4800, 4800** | 52.6 s |
 | drift 1000 ppm | — | **no connect** | — |
 
-**Loss is survivable; timing is not.** Frame loss up to 1 %, bursty or not,
-costs nothing at all — V.34 holds full rate. Jitter and drift destroy it.
+**Loss is survivable to a point; abrupt timing changes are not.** Frame loss
+costs nothing at all up to about 1.2 %, bursty or not, and falls apart between
+there and 2.5 %. Jitter and drift look far worse than that — but both of those
+rows were measuring the model rather than the modem, and §5 and §6 correct
+them. The jitter entry above is kept only to show the size of the error.
 
 ### What "drift" means here, precisely
 
@@ -215,10 +221,70 @@ the entire connection, which is a sharper constraint than its ppm accuracy.
 
 ---
 
+## 6. Jitter, through a jitter buffer
+
+The `20 ms jitter → no connect` result above was an artefact of the model, in
+the same way the drift results were. `impair.c` redrew the read pointer's
+position *every block*, so 20 ms of jitter meant a phase discontinuity of up to
+160 samples, fifty times a second. That describes a receiver with **no jitter
+buffer at all**, which nothing real is built as.
+
+`CHAN_JBUF_MS` adds the receiver that was missing. Each frame's transit delay
+is drawn from `[0, CHAN_JITTER_MS]`; a buffer of the given depth absorbs
+everything up to that depth, and a frame arriving after its playout slot is
+**discarded**, exactly as a real buffer discards it. Playout stays continuous
+and in phase, and the only cost of the buffer itself is its depth in latency.
+
+| jitter / buffer | discard rate | modulation | rx / tx |
+|---|---|---|---|
+| 20 ms / 20 ms | 0 % | V34 | 33600, 33600 |
+| 60 ms / 60 ms | 0 % | V34 | 33600, 33600 |
+| 100 ms / 100 ms | 0 % | V34 | 33600, 33600 |
+| 20 ms / 19.9 ms | 0.6 % | V34 | 33600, 33600 |
+| 20 ms / 19.8 ms | 1.2 % | V34 | 33600, 33600 (2/2) |
+| 20 ms / 19.6 ms | 2.5 % | — | **no connect (2/2)** |
+| 20 ms / 19.4 ms | 3.1 % | V34 | 26400, 19200 |
+| 20 ms / 10 ms | 50 % | — | **no connect** |
+| 20 ms / 0 ms | 100 % | — | **no connect** |
+
+**Covered jitter is free, at any magnitude.** 100 ms of it costs nothing but
+100 ms of latency. What matters is not how much jitter there is but whether the
+buffer covers it — which is the opposite of the conclusion the old model gave.
+
+**Uncovered jitter is loss, and behaves precisely like it.** Run at the same
+rates, the two are indistinguishable:
+
+| rate | as jitter discard | as plain `CHAN_LOSS` |
+|---|---|---|
+| 1.2 % | 33600, 33600 | 33600, 33600 |
+| 2.5 % | no connect | 19200, 33600 |
+
+That equivalence is the model's own validation: nothing in the jitter path is
+special, so it had better reduce to the loss path, and it does.
+
+### Consequence for RTP
+
+Jitter is a **buffer sizing problem, not a modem problem** — and a mild one,
+since the depth needed is bounded by the network's jitter and V.34 tolerates
+well over 100 ms of added latency (256 ms still trains). Size the buffer to
+cover the jitter and it costs nothing; undersize it and it becomes discard,
+where the budget is about 1 %.
+
+Note this pulls against the ASRC conclusion of §5 in a way worth stating: a
+buffer wants to be *deep* to cover jitter, and deep buffers make clock offset
+accumulate faster. The two are handled by different mechanisms — depth for
+jitter, resampling for offset — and an implementation needs both. What it must
+not do is reconcile clock offset by letting the jitter buffer slip, which is
+the single combination these measurements say will not work.
+
 ## What is not modelled
 
 - **Real network transport.** Both modems run on one machine over socketpairs,
   so there is no genuine two-oscillator drift, only the modelled kind.
+- **An adaptive jitter buffer.** `CHAN_JBUF_MS` is a fixed depth, which is the
+  right shape for asking how deep a buffer has to be. A real one grows and
+  shrinks against a running jitter estimate, so a burst of jitter would cost a
+  few discards and then stop costing anything.
 - **Second and subsequent calls** in one process lifetime.
 
 ## Reproducing
@@ -229,7 +295,7 @@ CHAN_LINE=1 CHAN_TILT=-6 CHAN_SNR=36 HSF_COMPAND=alaw \
 ```
 
 Environment: `CHAN_*` follow chanshim.py's vocabulary (`SNR`, `TILT`, `LOSS`,
-`DELAY_MS`, `JITTER_MS`, `DRIFT_PPM`, `SLIP`, `SEED`), plus `CHAN_LINE` to
+`DELAY_MS`, `JITTER_MS`, `JBUF_MS`, `DRIFT_PPM`, `SLIP`, `SEED`), plus `CHAN_LINE` to
 enable the VG204 response and `CHAN_SMOOTH_PPM` for smooth clock offset
 (`CHAN_DRIFT_PPM` remains the whole-sample slip model; they are deliberately
 separate so the two can be compared). `HSF_COMPAND=alaw|ulaw`, `HSF_WIRE=dmframe`,

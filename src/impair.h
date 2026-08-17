@@ -46,7 +46,8 @@
  *
  *   CHAN_ATTEN_DB    flat attenuation                               0
  *   CHAN_BURST       mean loss burst length, in frames              1
- *   CHAN_JITTER_MS   delay varies over [delay, delay+jitter]        0
+ *   CHAN_JITTER_MS   network transit varies over [0, jitter]        0
+ *   CHAN_JBUF_MS     depth of the receiver's jitter buffer          0
  *   CHAN_DRIFT_PPM   far-end clock offset, parts per million        0
  *   CHAN_SLIP_MS     audio a single slip inserts        10 (chanshim's fixed 10)
  *   CHAN_SNR_TC_MS   time constant of the signal-power estimate     200
@@ -97,7 +98,7 @@ struct impair {
     double   snr_db, snr_tc_ms;
     double   atten_db;
     double   loss_p, burst;
-    double   delay_ms, jitter_ms;
+    double   delay_ms, jitter_ms, jbuf_ms;
     double   drift_ppm;
     double   slip_rate, slip_ms, slip_max_ms;
     uint64_t seed, salt, stream;
@@ -108,7 +109,7 @@ struct impair {
     double   alpha;             /* one-pole coefficient for the power est.   */
     double   p_enter, p_leave;  /* Gilbert loss chain                        */
     double   p_slip;            /* slip probability per block                */
-    int      delay_n, jitter_n, slip_n, elastic_n, pad_n;
+    int      delay_n, jitter_n, jbuf_n, slip_n, elastic_n, pad_n;
 
     /* state */
     uint64_t rng_noise, rng_chan;   /* separate streams: see impair.c        */
@@ -128,6 +129,8 @@ struct impair {
     unsigned long ins;          /* samples repeated by the drift model       */
     unsigned long del;          /* samples dropped by the drift model        */
     unsigned long slips;        /* jitter-buffer underrun events             */
+    unsigned long late;         /* transit exceeded the buffer depth         */
+    unsigned long underruns;    /* late frames actually discarded            */
     unsigned long rail_hits;    /* delay walked out of its elastic room      */
 };
 
