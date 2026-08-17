@@ -1,5 +1,10 @@
 # PJSIP as the SIP/RTP backend
 
+> **Superseded in part.** We now have our own endpoint, `hsfsip`, built on a
+> pinned pjproject 2.17 submodule — see [Our own endpoint](#our-own-endpoint) at
+> the end. The analysis of d-modem below is still the reason it exists, and the
+> protocol and contracts still describe the interface both speak.
+
 The SIP front end does not need writing. `/home/philpem/dev/sip-D-modem/d-modem`
 is already a PJSUA client that bridges SIP/RTP to a softmodem over exactly the
 `socket_frame` format `src/dmframe.c` speaks, and it vendors pjproject-2.15.1.
@@ -255,3 +260,85 @@ model and reality diverge:
   is directly testable against a real network rather than a model.
 - **HSF to slmodemd** — the cross-project interop test this whole channel
   effort was building toward.
+
+---
+
+## Our own endpoint
+
+`src/hsfsip.c`, built by `./build-sip.sh` against `third_party/pjproject` (tag
+2.17). It presents the identical interface, so `sipmode.c` drives either:
+
+```sh
+HSF_DMODEM=$PWD/build/hsfsip ./build/hsfuser sip 4242
+```
+
+### Why, given d-modem already worked
+
+Every defect in the audit above is a *media configuration* defect, and none was
+fixable without editing a tree we do not own. That tree has since been rewritten
+with `DMODEM_JB_*` removed entirely, so the recommendations no longer have
+settings to apply. The configuration is the thing that decides whether V.34
+survives a SIP path — it has to be ours.
+
+### Compile time versus run time, split on purpose
+
+`src/config_site.h` removes what should not exist **at all**: every codec except
+G.711, every sound-device backend, the video stack, both echo cancellers. A
+codec that is not compiled in cannot appear in an SDP offer no matter how the
+runtime is misconfigured, which is a stronger guarantee than priority 0.
+
+Runtime carries what should be *sweepable*, from the environment:
+`HSFSIP_JB_INIT`, `HSFSIP_JB_MIN_PRE`, `HSFSIP_JB_MAX_PRE`, `HSFSIP_JB_MAX`,
+`HSFSIP_JB_DISCARD`, `HSFSIP_LOG`, `HSFSIP_PORT`, `HSFSIP_STAT_S`.
+
+### The configuration, read back rather than assumed
+
+`hsfsip --selfcheck` starts pjsua, reads the settings back out of it, and exits
+non-zero if any is not what was asked for. Setting a parameter and believing it
+took is how d-modem's configuration came to be wrong.
+
+```
+clock 8000 Hz, ptime 20 ms, 160 samples/frame
+jitter buffer: init 60, prefetch 20..240, max 500 ms, discard NONE
+vad OFF, echo canceller OFF
+codec PCMU/8000/1 priority 200 plc 0 vad 0
+codec PCMA/8000/1 priority 200 plc 0 vad 0
+```
+
+Only two codecs are listed *at all* — the rest are not compiled in. And the
+check has teeth: it detects both of the real defects found in d-modem.
+
+| forced condition | result |
+|---|---|
+| `HSFSIP_JB_MIN_PRE=40 HSFSIP_JB_MAX_PRE=40` (d-modem's pinning) | `MEDIA CONFIGURATION WRONG`, exit 1 |
+| `HSFSIP_JB_DISCARD=2` (pjmedia's `PROGRESSIVE` default) | `MEDIA CONFIGURATION WRONG`, exit 1 |
+
+### The two clocks, and why it does not block
+
+d-modem's `get_frame` blocks until a frame arrives, which hides the clock
+difference between pjmedia and the modem by stalling the SIP stack. `hsfsip`
+does not: `src/sipring.h` holds a shallow ring and **counts** underruns and
+overruns, because that count is the measurement that decides whether an
+asynchronous sample-rate converter is needed on a real trunk — the open question
+from §5 of [channel-results.md](channel-results.md).
+
+On overflow the ring drops the **oldest** frame. Dropping the newest would
+accumulate delay that is never recovered, leaving the modem listening further
+and further into the past; dropping the front keeps latency bounded, as a
+jitter buffer does. `tools/t_hsfsip.c` asserts this rather than leaving it to a
+comment.
+
+Statistics are reported periodically and at hangup: our own frame counters, plus
+RTCP from `pjsua_call_get_stream_stat` (loss, duplicates, reordering, jitter,
+RTT). Two independent views of the same path, which is worth a great deal when
+the path cannot be re-run cheaply.
+
+### What remains before a live call
+
+1. `./build-sip.sh` on the machine that will place it.
+2. Export `SIP_SERVER` / `SIP_USER` / `SIP_PASSWORD` from the `.secret` files.
+   They are read from the environment and never appear in `argv` or any log.
+3. Nothing else in the code — the spawn path, verb exchange and media bridge are
+   exercised end to end against a stand-in. **Not yet tested against a real
+   registrar**, so registration and SDP negotiation are the parts still unproven.
+4. `HSF_DIAL_ALLOW` / `HSF_DIAL_MAX` still apply; the bench reaches the PSTN.
