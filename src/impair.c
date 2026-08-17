@@ -458,7 +458,7 @@ int impair_process(struct impair *s, int16_t *buf, int n)
     late_drop = 0;
     if (s->jitter_n > 0) {
         long transit = (long)(uni(&s->rng_chan) * (double)(s->jitter_n + 1));
-        if (transit > s->jbuf_n) { s->late++; late_drop = 1; }
+        if (transit > s->jbuf_n) late_drop = 1;
     }
     jdraw = 0;
     target = (long)s->delay_n + s->jbuf_n + s->pad_n + s->walk + jdraw;
@@ -488,7 +488,7 @@ int impair_process(struct impair *s, int16_t *buf, int n)
     }
     if (drop || late_drop) {
         memset(buf, 0, (size_t)n * sizeof(*buf));
-        if (drop) s->lost++; else s->underruns++;
+        if (drop) s->lost++; else s->late++;
         return 0;
     }
     return 1;

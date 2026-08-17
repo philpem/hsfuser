@@ -322,7 +322,7 @@ static void t_jitter(void)
     double sum = 0.0;
 
     printf("\n6. JITTER -- CHAN_JITTER_MS through CHAN_JBUF_MS of buffer\n");
-    printf("     jitter  jbuf   late frames   underruns   expected late\n");
+    printf("     jitter  jbuf   discarded   expected\n");
 
     /* A buffer at least as deep as the jitter absorbs all of it. */
     impair_init(&I, 8000);
@@ -331,11 +331,10 @@ static void t_jitter(void)
     impair_config(&I, "jbuf_ms", "20");
     gen_noise(in, frames * n, 8000);
     run(&I, in, out, frames, n);
-    printf("     %3.0f ms  %3.0f ms  %8lu      %6lu      %s\n",
-           I.jitter_ms, I.jbuf_ms, I.late, I.underruns, "0");
-    snprintf(b, sizeof(b), "(%lu late, %lu underruns)", I.late, I.underruns);
-    check("a buffer as deep as the jitter absorbs all of it",
-          I.late == 0 && I.underruns == 0, b);
+    printf("     %3.0f ms  %3.0f ms  %8lu   %8s\n",
+           I.jitter_ms, I.jbuf_ms, I.late, "0");
+    snprintf(b, sizeof(b), "(%lu discarded)", I.late);
+    check("a buffer as deep as the jitter absorbs all of it", I.late == 0, b);
 
     /* And the delay it costs is exactly delay + buffer depth, held constant. */
     for (f = 300; f < frames; f++) {
@@ -356,14 +355,14 @@ static void t_jitter(void)
     impair_config(&I, "jbuf_ms", "10");
     run(&I, in, out, frames, n);
     double want = frames * 0.5, got = (double)I.late;
-    printf("     %3.0f ms  %3.0f ms  %8lu      %6lu      %.0f\n",
-           I.jitter_ms, I.jbuf_ms, I.late, I.underruns, want);
+    printf("     %3.0f ms  %3.0f ms  %8lu   %8.0f\n",
+           I.jitter_ms, I.jbuf_ms, I.late, want);
     snprintf(b, sizeof(b), "(%lu of %d, want ~%.0f)", I.late, frames, want);
     check("half-covered jitter is late on about half the frames",
           fabs(got - want) < 0.15 * frames, b);
-    snprintf(b, sizeof(b), "(%lu late, %lu discarded)", I.late, I.underruns);
-    check("every late frame is discarded, none retimes the stream",
-          I.late == I.underruns, b);
+    snprintf(b, sizeof(b), "(delay %d..%d smp, unchanged)", lo, hi);
+    check("late frames do not retime the stream, only remove it",
+          I.walk == 0, b);
 
     /* No buffer at all: every frame with any transit delay is late. This is
      * the case the old model applied unconditionally. */
@@ -371,8 +370,8 @@ static void t_jitter(void)
     impair_config(&I, "jitter_ms", "20");
     impair_config(&I, "jbuf_ms", "0");
     run(&I, in, out, frames, n);
-    printf("     %3.0f ms  %3.0f ms  %8lu      %6lu      %d\n",
-           I.jitter_ms, I.jbuf_ms, I.late, I.underruns, frames);
+    printf("     %3.0f ms  %3.0f ms  %8lu   %8d\n",
+           I.jitter_ms, I.jbuf_ms, I.late, frames);
     snprintf(b, sizeof(b), "(%lu of %d)", I.late, frames);
     check("with no buffer, essentially every frame is late",
           I.late > (unsigned long)(0.95 * frames), b);

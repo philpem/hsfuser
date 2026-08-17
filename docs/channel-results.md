@@ -107,8 +107,8 @@ This is where V.34 actually breaks, and the results are lopsided.
 | 0.1 % frame loss | V34 | 33600, 33600 | 22.1 s |
 | 1 % frame loss | V34 | 33600, 33600 | 36.2 s |
 | 1 % loss, bursts of 5 | V34 | 33600, 33600 | 22.1 s |
-| 1.2 % frame loss | V34 | 33600, 33600 | 41.0 s |
-| 2.5 % frame loss | V34 | **19200, 33600** | — |
+| 1.2 % frame loss (n=3) | V34 | 33600 ×2, once 21600/19200 | — |
+| 2.5 % frame loss (n=3) | V34 | 33600 ×2, once 19200/33600 | — |
 | 20 ms jitter, no buffer | — | **no connect** | — |
 | 20 ms jitter, 20 ms buffer | V34 | 33600, 33600 | 36.2 s |
 | drift 5 ppm | V34 | 33600, 33600 | 22.5 s |
@@ -118,11 +118,14 @@ This is where V.34 actually breaks, and the results are lopsided.
 | drift 100 ppm | V34 | **4800, 4800** | 52.6 s |
 | drift 1000 ppm | — | **no connect** | — |
 
-**Loss is survivable to a point; abrupt timing changes are not.** Frame loss
-costs nothing at all up to about 1.2 %, bursty or not, and falls apart between
-there and 2.5 %. Jitter and drift look far worse than that — but both of those
-rows were measuring the model rather than the modem, and §5 and §6 correct
-them. The jitter entry above is kept only to show the size of the error.
+**Loss is survivable to a point; abrupt timing changes are not.** Up to about
+1 %, bursty or not, loss costs nothing. Above that the outcome becomes
+*variable* rather than uniformly bad — repeated runs at both 1.2 % and 2.5 %
+gave full 33600 twice and a degraded connection once. No threshold is located
+here, and the run-to-run spread is wide enough that one would need many more
+runs to find one. Jitter and drift look far worse than any of this — but both
+of those rows were measuring the model rather than the modem, and §5 and §6
+correct them. The jitter entry is kept only to show the size of the error.
 
 ### What "drift" means here, precisely
 
@@ -235,40 +238,60 @@ everything up to that depth, and a frame arriving after its playout slot is
 **discarded**, exactly as a real buffer discards it. Playout stays continuous
 and in phase, and the only cost of the buffer itself is its depth in latency.
 
+Discard rates below are **measured** over 200 000 frames, not computed — the
+mapping from buffer depth to discard rate goes through `ms_to_n`'s rounding and
+the arithmetic version of this table was wrong by enough to matter.
+
 | jitter / buffer | discard rate | modulation | rx / tx |
 |---|---|---|---|
 | 20 ms / 20 ms | 0 % | V34 | 33600, 33600 |
 | 60 ms / 60 ms | 0 % | V34 | 33600, 33600 |
 | 100 ms / 100 ms | 0 % | V34 | 33600, 33600 |
-| 20 ms / 19.9 ms | 0.6 % | V34 | 33600, 33600 |
-| 20 ms / 19.8 ms | 1.2 % | V34 | 33600, 33600 (2/2) |
-| 20 ms / 19.6 ms | 2.5 % | — | **no connect (2/2)** |
-| 20 ms / 19.4 ms | 3.1 % | V34 | 26400, 19200 |
-| 20 ms / 10 ms | 50 % | — | **no connect** |
-| 20 ms / 0 ms | 100 % | — | **no connect** |
+| 20 ms / 19.9 ms | 0.61 % | V34 | 33600, 33600 |
+| 20 ms / 19.8 ms | 1.23 % | V34 | 33600, 33600 (2/2) |
+| 20 ms / 19.6 ms | 1.82 % | — | **4 of 5 no connect**, one 33600/28800 |
+| 20 ms / 19.4 ms | 3.06 % | V34 | 26400, 19200 |
+| 20 ms / 10 ms | 49.4 % | — | **no connect** |
+| 20 ms / 0 ms | 99.4 % | — | **no connect** |
 
 **Covered jitter is free, at any magnitude.** 100 ms of it costs nothing but
 100 ms of latency. What matters is not how much jitter there is but whether the
-buffer covers it — which is the opposite of the conclusion the old model gave.
+buffer covers it — the opposite of the conclusion the old model gave, and the
+one solid result in this section: every zero-discard configuration trained to
+full rate.
 
-**Uncovered jitter is loss, and behaves precisely like it.** Run at the same
-rates, the two are indistinguishable:
+**Uncovered jitter becomes discarded frames.** That much is structural rather
+than statistical — `t_impair.c` verifies the stream stays in phase and the
+delay is unchanged (`walk == 0`) across a run where half the frames are
+discarded. So an undersized buffer is a loss impairment, and §4's loss results
+are the ones that govern.
 
-| rate | as jitter discard | as plain `CHAN_LOSS` |
-|---|---|---|
-| 1.2 % | 33600, 33600 | 33600, 33600 |
-| 2.5 % | no connect | 19200, 33600 |
+### What these numbers do NOT establish
 
-That equivalence is the model's own validation: nothing in the jitter path is
-special, so it had better reduce to the loss path, and it does.
+Outcomes above roughly 1.2 % discard are **variable, and this table does not
+locate a threshold.** The 1.82 % row failing 4 of 5 sits next to a 3.06 % row
+that connected, and plain 2.5 % loss connected at full rate in 2 of 3 runs. A
+first draft of this section claimed jitter-discard and loss were measurably
+equivalent; they are not shown to be. Both show the same *qualitative* pattern
+— reliable at or below ~1.2 %, erratic above it — but the run-to-run spread is
+comparable to the effect, and the one direct comparison ran the wrong way, with
+1.82 % of jitter-discard failing more often than 2.58 % of plain loss.
+
+Pinning that down needs tens of runs per point, not the three to five here. It
+is worth doing before anyone sizes a buffer against a specific loss budget.
 
 ### Consequence for RTP
 
 Jitter is a **buffer sizing problem, not a modem problem** — and a mild one,
 since the depth needed is bounded by the network's jitter and V.34 tolerates
 well over 100 ms of added latency (256 ms still trains). Size the buffer to
-cover the jitter and it costs nothing; undersize it and it becomes discard,
-where the budget is about 1 %.
+cover the jitter and it costs nothing at all. Undersize it and it becomes
+discard, which is survivable around 1 % and unreliable above that, though the
+data here is not strong enough to name the number.
+
+Since the buffer is nearly free, the design advice is simply to make it
+comfortably deeper than the measured jitter rather than to trim it against a
+discard budget.
 
 Note this pulls against the ASRC conclusion of §5 in a way worth stating: a
 buffer wants to be *deep* to cover jitter, and deep buffers make clock offset

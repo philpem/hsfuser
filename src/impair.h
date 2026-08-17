@@ -37,7 +37,7 @@
  *   CHAN_SNR         dB, AWGN against the signal actually present   unset = off
  *   CHAN_LOSS        frame loss probability, 0..1                   0
  *   CHAN_DELAY_MS    bulk one-way delay          0 (chanshim: 70; see below)
- *   CHAN_SLIP        jitter-buffer underruns per second             0
+ *   CHAN_SLIP        clock-driven buffer underruns per second       0
  *   CHAN_SLIP_MAX_MS cap on the queue a slip builds                 500
  *   CHAN_SEED        PRNG seed                                      12345
  *
@@ -48,6 +48,25 @@
  *   CHAN_BURST       mean loss burst length, in frames              1
  *   CHAN_JITTER_MS   network transit varies over [0, jitter]        0
  *   CHAN_JBUF_MS     depth of the receiver's jitter buffer          0
+ *
+ * ON CHAN_SLIP VERSUS CHAN_JITTER_MS -- THEY ARE DIFFERENT IMPAIRMENTS AND THE
+ * DIFFERENCE IS THE WHOLE FINDING OF docs/channel-results.md.
+ *
+ * CHAN_JITTER_MS is network jitter meeting a buffer. A frame that misses its
+ * playout slot is DISCARDED and the stream stays in phase, so this reduces to
+ * loss at the rate the buffer fails to cover -- measured, and identical to
+ * CHAN_LOSS at the same rate. Covered jitter costs nothing at any magnitude.
+ *
+ * CHAN_SLIP is the other thing that empties a buffer: the two ends' CLOCKS
+ * differ, so the consumer eventually has nothing to play, invents a frame, and
+ * everything after it lands later. That RETIMES the stream permanently, and it
+ * is a phase discontinuity rather than a gap. V.34 tolerates roughly 1 % of
+ * discard but a single retiming event during training can break it.
+ *
+ * So CHAN_SLIP is deliberately the pathological knob: it models reconciling a
+ * clock offset by letting the jitter buffer slip, which is the one combination
+ * the measurements say will not carry V.34. Use CHAN_SMOOTH_PPM (drift.c) for
+ * an offset reconciled the way it should be, by resampling.
  *   CHAN_DRIFT_PPM   far-end clock offset, parts per million        0
  *   CHAN_SLIP_MS     audio a single slip inserts        10 (chanshim's fixed 10)
  *   CHAN_SNR_TC_MS   time constant of the signal-power estimate     200
@@ -129,8 +148,7 @@ struct impair {
     unsigned long ins;          /* samples repeated by the drift model       */
     unsigned long del;          /* samples dropped by the drift model        */
     unsigned long slips;        /* jitter-buffer underrun events             */
-    unsigned long late;         /* transit exceeded the buffer depth         */
-    unsigned long underruns;    /* late frames actually discarded            */
+    unsigned long late;         /* frames discarded for missing their slot   */
     unsigned long rail_hits;    /* delay walked out of its elastic room      */
 };
 
