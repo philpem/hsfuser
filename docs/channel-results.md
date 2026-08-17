@@ -430,6 +430,64 @@ yet exist).
    One direction running dry now pairs against silence, which is also the honest
    record — if no frame arrived, silence is what the modem heard.
 
+## 8. Interop against real hardware modems
+
+Every measurement before this had **our own code at both ends**, where a shared
+misreading of V.34 would be invisible to all of it. These are the first peers
+that are not ours. All calls placed from HSF over SIP through the bench PBX to
+the modem's extension.
+
+| peer | modulation | rx / tx | error control | compression | peer's own report |
+|---|---|---|---|---|---|
+| HSF (ours) | V34 | 33600, 33600 | LAPM | V.42bis | — |
+| SupraExpress 56e PRO | V34 | 31200, 31200 | LAPM | V.42bis | `CONNECT 31200` |
+| Oli'Net V92 | V34 | 31200, 31200 | LAPM | V.42bis | `CONNECT 31200` |
+| USR Courier V.34 | V34 | 28800, 28800 | LAPM | none | `CONNECT 28800/ARQ` |
+
+**HSF interoperates with all three**, V.34 with LAPM every time, and in each case
+the peer's own reported rate agrees with our `+MRR`. That is the result this
+whole project needed and could not get from itself: the datapump is right, not
+merely self-consistent.
+
+### Reading the rates
+
+**The Courier's 28800 is its own ceiling, not a fault.** `ATI7` lists its options
+as `HST, V32bis, Terbo, V.FC, V.34` — original V.34, which topped out at 28800.
+33600 arrived with the 1996 extension, and this Courier predates it. It also
+negotiated no compression, which fits a modem of that vintage against V.42bis.
+
+**Two independent chipsets both settling at 31200** is more interesting than
+either alone. The SupraExpress and the Oli'Net share no design, and both land one
+step below the 33600 that HSF reaches against itself over the same PBX — so the
+path to a hardware modem costs about one rate step relative to the path between
+two SIP endpoints.
+
+That is consistent with §3 and is arguably its confirmation. An analogue modem
+must reach the PBX through an FXS port or ATA, which adds a genuine analogue hop
+— codec, hybrid, level and band-edge rolloff — on top of the packet path. §3
+measured a modelled VG204 ATA as costing nothing on its own but a step once
+combined with tilt or noise, and one step is exactly what shows up here.
+
+*Inference, not measurement:* we have not confirmed what gateway the modems sit
+behind, and the step could equally be conservatism in their rate negotiation.
+Distinguishing the two needs the probe run against a modem extension, which
+would characterise that analogue hop directly.
+
+### Identifying the modems
+
+The bench notes require checking which `/dev/ttyUSB*` is which at the start of
+every cycle, and the mapping is **not** in extension order:
+
+| device | modem | extension |
+|---|---|---|
+| `/dev/ttyUSB0` | Oli'Net V92 | 1903 |
+| `/dev/ttyUSB1` | USRobotics Courier HST Dual Standard V.34 | 1902 |
+| `/dev/ttyUSB2` | SupraExpress 56e PRO | 1901 |
+
+`tools/modem-id.sh` asks rather than assumes. Note it has to try several `ATIn`:
+no two makes agree on which one carries the model name, and the Courier answers
+`ATI3` with a call timer that looks like an identification and is not.
+
 ## What is not modelled
 
 - **Real network transport with independent clocks.** §7 is a real network, but
