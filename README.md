@@ -1,84 +1,103 @@
 # hsfuser
 
-Running the Conexant HSF softmodem datapump in userspace, with the goal of two
-instances training against each other over a synthetic audio link — and
-eventually over G.711A SIP/RTP.
+Running the Conexant HSF softmodem datapump in userspace, without its silicon —
+two instances training against each other over a modelled telephone channel, and
+over SIP/RTP.
 
 ## Status
 
-**Two instances train against each other and report `CONNECT 115200`.**
+**Two instances train at V.34 33600 and pass verified data**, one modem per
+process, over an 8 kHz G.711 channel:
 
 ```
-modem 0: CONNECT 115200
-modem 1: RING / CONNECT 115200
++MCR: V34
++MRR: 33600, 33600
++ER: LAPM
++DR: V.42B
+CONNECT 33600
 ```
 
-Full call flow, in userspace, with no Conexant hardware present: ATD ->
-dial tone -> DTMF -> ring -> auto-answer -> handshake -> trained carrier.
-Data has not yet been verified over the link; `CONNECT` proves the handshake
-completed, not that bytes flow.
+The full call flow runs with no Conexant hardware present: `ATD` → dial tone →
+DTMF → ring → auto-answer → V.34 training → data, byte-verified both directions.
 
-See [docs/README.md](docs/README.md) for the reverse-engineering notes.
+A SIP/RTP endpoint (`hsfsip`, on pjproject) is built and self-tested but has
+**not yet placed a live call**.
 
-### How it got there
+See [docs/README.md](docs/README.md) for the reverse-engineering notes and
+[docs/channel-results.md](docs/channel-results.md) for what the modem does when
+the channel is made bad.
 
-All eleven kernel objects from the year-2000 `PCI_56K_V2` driver (an Olitec-OEM
-Conexant HSF build for Linux 2.2.14) link into a 32-bit userspace binary and
-their module-init entry points run to completion:
+## Build
 
+```sh
+git clone --recursive git@github.com:philpem/hsfuser.git
+cd hsfuser
+./build.sh              # 32-bit modem + channel models + self-tests
+python3 tools/exchangetest.py
 ```
-dbgscr_mod  fsks_mod  tones_mod  v34module  v90_mod  fbks_mod
-mod_octopus  mod_basic2  mod_dev_mgr  mod_session_ctrl
+
+Needs a 32-bit toolchain (`gcc-multilib` on Debian/Ubuntu) — the vendor objects
+are x86-32. `build.sh` unpacks the vendor driver from `third_party/olitec/` on
+first use; `DRV=/path/to/PCI_56K_V2` overrides it.
+
+For the SIP endpoint (64-bit, needs the submodule):
+
+```sh
+git submodule update --init      # if you did not clone --recursive
+./build-sip.sh
+./build/hsfsip --selfcheck       # asserts the media config is modem-safe
 ```
-
-All the inter-module interface factories return valid vtables, including
-`ComCtrlGetInterface()` — the DTE (AT command / data) entry point.
-
-`mod_basic2` (the PCI hardware module) is replaced by `src/hwloop.c`, which
-provides the same 24-entry `HW_*` vtable backed by memory and a software tick.
-`myserial` (the 2.2 TTY driver) is replaced by driving ComCtrl directly.
 
 ## How it works
 
 The 2.2 kernel gave each module a private symbol namespace, exporting only what
 its `__ksymtab` listed. `v34module` and `v90_mod` share hundreds of identical
-C++ symbols, so linking them together naively collides. `build.sh` reproduces
-the original privacy with `objcopy --localize-symbols`, keeping global only:
+C++ symbols, so linking them naively collides. `build.sh` reproduces that
+privacy with `objcopy --localize-symbols`, keeping global only each module's
+`__ksymtab_*` exports and its renamed init entry points — with one exception:
+symbols in `.gnu.linkonce.*` stay global, because GCC 2.x emits C++ template
+instantiations and vtables there, and localising them makes the linker discard
+the section while references to it remain.
 
-- each module's `__ksymtab_*` exports
-- `init_module`/`cleanup_module`, renamed per-module
-
-with one important exception: symbols in `.gnu.linkonce.*` sections stay global.
-GCC 2.x emits C++ template instantiations and vtables there for cross-object
-deduplication; localising them makes the linker discard the section while
-references to it remain.
-
-`src/kstubs.c` supplies userspace stand-ins for the ~58 Linux 2.2 symbols the
-objects import.
-
-## Build and run
-
-```sh
-./build.sh
-./build/hsfuser 10      # 10 = number of modules to init (omit myserial)
-```
-
-Requires a 32-bit toolchain (`gcc-multilib` on Debian/Ubuntu).
+`tools/depriv.py` neutralises privileged instructions the objects execute as
+kernel code (`cli`/`sti`, CR0 manipulation, `current`-from-`esp`).
+`src/kstubs.c` supplies userspace stand-ins for the Linux 2.2 symbols they
+import, with time derived from the sample clock rather than the wall clock so
+measurements are reproducible under load. `src/hwloop.c` replaces the PCI
+hardware module with the same 24-entry `HW_*` vtable backed by memory, and the
+2.2 TTY driver is replaced by driving ComCtrl onto a PTY.
 
 ## Layout
 
 ```
-build.sh            module privatisation + link
-src/kstubs.c        Linux 2.2 kernel symbol stubs
-src/main.c          harness: module init + interface probe
-docs/               reverse-engineering notes
+build.sh              module privatisation, patching, link, self-tests
+build-sip.sh          64-bit SIP endpoint (pjproject submodule)
+src/kstubs.c          Linux 2.2 kernel symbol stubs
+src/hwloop.c          synthetic hardware backend
+src/exchange.c        two modem processes + the channel between them
+src/sipmode.c         drives a SIP front end over socket_frame
+src/hsfsip.c          our own SIP/RTP endpoint on pjproject
+src/{impair,linemodel,drift,g711,resample}.c    the channel model
+src/probe.c           characterise a real line from known signals
+tools/                self-tests, sweep harness, helper scripts
+third_party/olitec/   the vendor driver archive, unpacked at build time
+docs/                 reverse-engineering notes and measurements
 ```
 
 ## Provenance and licence
 
-The driver objects themselves are **not** in this repository. They come from
-`HSF_V1.01.02_K2.2.14-5.0.tar` (Conexant/Olitec, 2000). Point `DRV` at your own
-copy.
+The vendor driver is `HSF_V1.01.02_K2.2.14-5.0.tar` — an Olitec-OEM build of the
+Conexant HSF (SoftK56) softmodem for Linux 2.2.14, from around 2000. It **is**
+included, in `third_party/olitec/`, because a fresh clone could not otherwise
+build and a twenty-five-year-old driver for a discontinued chipset is not
+something to assume stays downloadable. That code is proprietary, was
+redistributed by Olitec with their modems, and is retained here for
+interoperability research and reverse-engineering documentation. It is not ours
+to relicense and nothing here claims otherwise. See
+[third_party/olitec/README.md](third_party/olitec/README.md).
+
+Everything outside `third_party/` is our own work.
 
 This is interoperability work on long-obsolete hardware: recreating a hardware
-backend so an orphaned driver can run without its original silicon.
+backend so an orphaned driver can run without its original silicon, and
+measuring what it takes to carry V.34 over a packet network.
