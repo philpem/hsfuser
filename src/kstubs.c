@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <unistd.h>
 #include <errno.h>
 #include <sys/mman.h>
@@ -357,7 +358,162 @@ struct kfile {
     /* 0x24 */ unsigned char pad[0x80 - 0x24];
     /* private to us, past anything the kernel struct defined */
     int fd;
+    struct ktracebuf *tb;
 };
+
+/*
+ * WRITE BUFFERING, BECAUSE THE DRIVER WRITES FROM THE AUDIO PATH.
+ *
+ * The SCR diagnostic trace is emitted by the driver's own execution, which is
+ * the same thread that pumps samples. Unbuffered that is one pwrite() per trace
+ * line -- 1820 syscalls for a `pair` run, measured, against zero untraced. The
+ * cost is not theoretical: a traced call to a hardware modem failed to train
+ * where the untraced call reached 31200 reliably, which made tracing unusable
+ * for exactly the calls most worth understanding, and made any traced
+ * measurement suspect.
+ *
+ * So the audio path only ever memcpy()s into a preallocated ring, and a writer
+ * thread does the syscalls. Single producer, single consumer, no lock: the
+ * producer owns `head`, the consumer owns `tail`, and the pair is exchanged
+ * with acquire/release atomics. A lock would be worse than the syscall it
+ * replaced, because the audio path could then block on the writer.
+ *
+ * THE THREAD TOUCHES THE RING AND NOTHING ELSE. The driver is not thread-safe
+ * and we run it single-threaded deliberately; the writer never calls into it.
+ *
+ * A FULL RING DROPS AND COUNTS. Blocking would reintroduce exactly the stall
+ * this removes, and silently losing lines is worse than admitting it -- the
+ * whole value of the trace is reasoning about what happened, so a gap has to be
+ * visible. The count is reported when the file closes.
+ *
+ * Draining is continuous rather than periodic, so an abrupt end -- `timeout`,
+ * Ctrl-C, a crash -- loses at most one drain interval rather than the whole
+ * trace. That lesson is wavio.c's: a capture is only worth having if it
+ * survives how the run actually ends.
+ */
+#define KTB_DRAIN_US 20000u          /* 20 ms; ~1 audio frame of latency */
+
+struct ktracebuf {
+    unsigned char *buf;
+    size_t         size;
+    volatile size_t head;            /* producer only */
+    volatile size_t tail;            /* consumer only */
+    long long      fpos;             /* file offset that `tail` corresponds to */
+    long long      expect;           /* next sequential write position         */
+    unsigned long  dropped;          /* bytes the ring had no room for         */
+    unsigned long  noted;            /* how much of that the file already admits */
+    int            fd;
+    volatile int   stop;
+    pthread_t      th;
+    int            running;
+};
+
+/* Consumer. Only ever reads `head` and writes `tail`. */
+static void *ktb_writer(void *arg)
+{
+    struct ktracebuf *t = arg;
+
+    for (;;) {
+        size_t head = __atomic_load_n(&t->head, __ATOMIC_ACQUIRE);
+        size_t tail = t->tail;
+        unsigned long lost = __atomic_load_n(&t->dropped, __ATOMIC_ACQUIRE);
+
+        /*
+         * A GAP MUST BE VISIBLE IN THE TRACE ITSELF, not only in a message on
+         * stderr at close -- the file is often never closed (a `pair` run just
+         * exits, and a live call may be killed), and a trace that quietly
+         * omits lines is worse than one that admits the omission. Whoever
+         * reads the file later is the person who needs to know.
+         */
+        if (lost != t->noted) {
+            char mark[96];
+            int n = snprintf(mark, sizeof(mark),
+                             "\n*** TRACE GAP: %lu bytes dropped, buffer too "
+                             "small (HSF_SCR_BUF) ***\n", lost);
+            if (n > 0 && pwrite(t->fd, mark, (size_t)n, (off_t)t->fpos) == n)
+                t->fpos += n;
+            t->noted = lost;
+        }
+
+        if (head == tail) {
+            if (__atomic_load_n(&t->stop, __ATOMIC_ACQUIRE)) break;
+            usleep(KTB_DRAIN_US);
+            continue;
+        }
+        /* One contiguous span at a time; the wrap is just the next iteration. */
+        size_t off = tail % t->size;
+        size_t n   = head - tail;
+        if (off + n > t->size) n = t->size - off;
+
+        ssize_t w = pwrite(t->fd, t->buf + off, n, (off_t)t->fpos);
+        if (w <= 0) { usleep(KTB_DRAIN_US); continue; }
+        t->fpos += w;
+        __atomic_store_n(&t->tail, tail + (size_t)w, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
+
+static struct ktracebuf *ktb_create(int fd)
+{
+    const char *env = getenv("HSF_SCR_BUF");
+    size_t sz = env ? (size_t)strtoul(env, NULL, 0) : (4u * 1024 * 1024);
+    struct ktracebuf *t;
+
+    if (sz < 256) sz = 256;   /* floor low enough that the drop path can be exercised */
+    t = calloc(1, sizeof(*t));
+    if (!t) return NULL;
+    t->buf = malloc(sz);
+    if (!t->buf) { free(t); return NULL; }
+    t->size = sz;
+    t->fd   = fd;
+    t->expect = -1;
+    if (pthread_create(&t->th, NULL, ktb_writer, t) == 0) t->running = 1;
+    else { free(t->buf); free(t); return NULL; }
+    return t;
+}
+
+/* Wait for the consumer to catch up. Callers are init-time paths (a read, a
+ * seek, close) -- never the audio path. */
+static void ktb_sync(struct ktracebuf *t)
+{
+    while (__atomic_load_n(&t->tail, __ATOMIC_ACQUIRE) !=
+           __atomic_load_n(&t->head, __ATOMIC_ACQUIRE))
+        usleep(1000);
+}
+
+static void ktb_destroy(struct ktracebuf *t)
+{
+    if (!t) return;
+    __atomic_store_n(&t->stop, 1, __ATOMIC_RELEASE);
+    if (t->running) pthread_join(t->th, NULL);
+    if (t->dropped)
+        fprintf(stderr, "[kstub] trace buffer overflowed: %lu bytes dropped "
+                        "(raise HSF_SCR_BUF)\n", t->dropped);
+    free(t->buf);
+    free(t);
+}
+
+/* Producer. Must not block, allocate, or make a syscall. */
+static int ktb_put(struct ktracebuf *t, const char *src, unsigned int n)
+{
+    size_t head = t->head;
+    size_t tail = __atomic_load_n(&t->tail, __ATOMIC_ACQUIRE);
+    size_t free_bytes = t->size - (head - tail);
+    size_t off, first;
+
+    if (n >= free_bytes) {          /* keep one byte so head==tail means empty */
+        __atomic_store_n(&t->dropped, t->dropped + n, __ATOMIC_RELEASE);
+        return (int)n;              /* report success: a lost line must not
+                                     * become a driver-visible write error */
+    }
+    off   = head % t->size;
+    first = t->size - off;
+    if (first > n) first = n;
+    memcpy(t->buf + off, src, first);
+    if (n > first) memcpy(t->buf, src + first, n - first);
+    __atomic_store_n(&t->head, head + n, __ATOMIC_RELEASE);
+    return (int)n;
+}
 
 struct kfile_operations {
     long long (*llseek)(struct kfile *, long long, int);
@@ -368,6 +524,9 @@ struct kfile_operations {
 
 static long long kf_llseek(struct kfile *f, long long off, int whence)
 {
+    /* The buffered writes have not reached the file yet, so a seek relative to
+     * its END would be computed against a stale size. Not an audio-path call. */
+    if (f->tb) { ktb_sync(f->tb); f->tb->expect = -1; }
     off_t r = lseek(f->fd, (off_t)off, whence);
     if (r == (off_t)-1) return -1;
     f->f_pos = r;
@@ -376,6 +535,9 @@ static long long kf_llseek(struct kfile *f, long long off, int whence)
 
 static int kf_read(struct kfile *f, char *buf, unsigned int count, long long *ppos)
 {
+    /* A reader must see what was written. The NVM path reads back what it just
+     * wrote, and it does so at init, not from the audio path. */
+    if (f->tb) { ktb_sync(f->tb); f->tb->expect = -1; }
     off_t pos = ppos ? (off_t)*ppos : (off_t)f->f_pos;
     ssize_t n = pread(f->fd, buf, count, pos);
     if (n > 0 && ppos) *ppos = pos + n;
@@ -386,7 +548,27 @@ static int kf_read(struct kfile *f, char *buf, unsigned int count, long long *pp
 static int kf_write(struct kfile *f, const char *buf, unsigned int count, long long *ppos)
 {
     off_t pos = ppos ? (off_t)*ppos : (off_t)f->f_pos;
-    ssize_t n = pwrite(f->fd, buf, count, pos);
+    ssize_t n;
+
+    /*
+     * Buffer only a SEQUENTIAL append, which is what the trace is. A positional
+     * write -- the NVM rewriting a field in place -- goes straight through,
+     * because the ring is a byte stream and cannot express a seek. Detecting
+     * this rather than naming the trace file means neither can be misidentified.
+     */
+    if (f->tb) {
+        if ((long long)pos == f->tb->expect || f->tb->expect < 0) {
+            if (f->tb->expect < 0) { ktb_sync(f->tb); f->tb->fpos = pos; }
+            n = ktb_put(f->tb, buf, count);
+            f->tb->expect = (long long)pos + n;
+            if (ppos) *ppos = pos + n; else f->f_pos = pos + n;
+            return (int)n;
+        }
+        ktb_sync(f->tb);            /* out of order: let the ring land first */
+        f->tb->expect = -1;
+    }
+
+    n = pwrite(f->fd, buf, count, pos);
     if (n > 0 && ppos) *ppos = pos + n;
     if (n > 0 && !ppos) f->f_pos = pos + n;
     return (int)n;
@@ -418,6 +600,7 @@ void *filp_open(const char *name, int flags, int mode)
     f->f_count = 1;
     f->f_flags = flags;
     f->fd     = fd;
+    f->tb     = ktb_create(fd);
 
     TRACE("filp_open(\"%s\" -> \"%s\", %#x) = %p (fd %d)",
           name, path, flags, (void *)f, fd);
@@ -429,6 +612,7 @@ int filp_close(void *fp, void *id)
     struct kfile *f = fp;
     (void)id;
     if (!f || (unsigned long)f >= 0xf0000000UL) return 0;
+    ktb_destroy(f->tb);          /* drains, then reports anything dropped */
     if (f->fd >= 0) close(f->fd);
     free(f);
     return 0;
