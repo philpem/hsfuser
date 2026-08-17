@@ -20,6 +20,7 @@ so an orphaned driver can run without its original silicon.
 | **[ring-detection.md](ring-detection.md)** | How an incoming call is signalled, and the timing window a backend must satisfy. Was the final blocker. |
 | **[session-start.md](session-start.md)** | What gates a modem session, the ATD/ATA path, and why `ATX` cannot disable dial-tone detection. |
 | **[comctrl-interface.md](comctrl-interface.md)** | The DTE (AT command / data) API and its 2010 equivalent. |
+| **[channel-results.md](channel-results.md)** | Measured rates over modelled channels: the 8 kHz path, G.711, noise, and a realistic ATA response. Start here for what the modem actually achieves. |
 | **[nvm-format.md](nvm-format.md)** | The `inf2bin` config container: header, index table, all 18 codes, and authoring hazards. |
 | **[debug-trace.md](debug-trace.md)** | The driver's own SCR trace: how to switch it on, and why there are no categories to enable. |
 | **[pure-virtual.md](pure-virtual.md)** | The V.32 singleton use-after-free that two in-process instances triggered. |
