@@ -27,6 +27,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "chirp.h"
 #include "probe.h"
 #include "probemode.h"
 #include "dmframe.h"
@@ -55,8 +56,124 @@ static void cfg_from_env(struct probe_cfg *c)
     if ((v = getenv("PROBE_LEVEL")))   c->level   = atof(v);
 }
 
+/*
+ * PROBE_CHIRP swaps the standard stimulus for a chirp train.
+ *
+ * The standard stimulus measures everything and is right for a path we can have
+ * to ourselves. Echo against a real hybrid is the case it cannot do, because
+ * the far end answers and starts training immediately and never goes quiet --
+ * so this exists for exactly one job: emit something the far end's V.34 cannot
+ * imitate, and read the echo out from underneath it. See chirp.h.
+ */
+static int chirpmode_run(int audio_fd, const char *wavpath)
+{
+    struct chirp_cfg c;
+    struct chirp_report r;
+    struct dmf_stream st;
+    struct wavwriter w;
+    uint8_t frame[DMF_FRAME_BYTES];
+    long n, i;
+    int rec = (wavpath && *wavpath);
+    const char *v;
+    struct timespec next;
+
+    chirp_cfg_default(&c);
+    if ((v = getenv("CHIRP_SWEEP_S"))) c.sweep_s = atof(v);
+    if ((v = getenv("CHIRP_GAP_S")))   c.gap_s   = atof(v);
+    if ((v = getenv("CHIRP_REPS")))    c.reps    = atoi(v);
+    if ((v = getenv("CHIRP_LEVEL")))   c.level   = atof(v);
+
+    n = chirp_len(&c);
+    if (n > MAXSAMP) { fprintf(stderr, "[chirp] stimulus too long\n"); return 1; }
+    chirp_stimulus(&c, g_ref);
+    memset(&st, 0, sizeof(st));
+    memset(g_rx, 0, sizeof(int16_t) * (size_t)n);
+
+    printf("[chirp] %d x %.0f ms sweep %.0f-%.0f Hz, %.0f ms gap, %.1f s total%s%s\n",
+           c.reps, c.sweep_s * 1000.0, CHIRP_F0, CHIRP_F1, c.gap_s * 1000.0,
+           (double)n / CHIRP_RATE, rec ? ", recording to " : "", rec ? wavpath : "");
+    fflush(stdout);
+
+    if (rec && wav_create(&w, wavpath) != 0) {
+        fprintf(stderr, "[chirp] cannot write %s\n", wavpath);
+        return 1;
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &next);
+    for (i = 0; i + PROBE_FRAME <= n; i += PROBE_FRAME) {
+        int16_t out[PROBE_FRAME];
+        int got = 0;
+
+        dmf_make_audio(frame, g_ref + i, PROBE_FRAME);
+        if (write(audio_fd, frame, DMF_FRAME_BYTES) != DMF_FRAME_BYTES) break;
+        {
+            struct pollfd p = { .fd = audio_fd, .events = POLLIN };
+            uint8_t in[4][DMF_FRAME_BYTES];
+            if (poll(&p, 1, 30) > 0) {
+                int k, nf = dmf_stream_read(audio_fd, &st, in, 4);
+                if (nf < 0) break;
+                for (k = 0; k < nf && !got; k++)
+                    if (dmf_frame_type(in[k]) == DMF_TYPE_AUDIO) {
+                        dmf_get_audio(in[k], out, PROBE_FRAME);
+                        got = 1;
+                    }
+            }
+        }
+        if (!got) memset(out, 0, sizeof(out));
+        memcpy(g_rx + i, out, sizeof(out));
+        if (rec) wav_write(&w, g_ref + i, out, PROBE_FRAME);
+
+        next.tv_nsec += 20L * 1000L * 1000L;
+        while (next.tv_nsec >= 1000000000L) { next.tv_nsec -= 1000000000L; next.tv_sec++; }
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
+    }
+    if (rec && wav_close(&w) == 0) printf("[chirp] wrote %s\n", wavpath);
+
+    if (chirp_fit(&c, g_rx, n, PROBE_ECHO_TAPS, &r) != 0) {
+        fprintf(stderr, "[chirp] fit failed\n");
+        return 1;
+    }
+    chirp_print(&c, &r);
+    return 0;
+}
+
+int chirpmode_offline(const char *wavpath)
+{
+    struct chirp_cfg c;
+    struct chirp_report r;
+    int rate = 0;
+    long got;
+    const char *v;
+
+    chirp_cfg_default(&c);
+    if ((v = getenv("CHIRP_SWEEP_S"))) c.sweep_s = atof(v);
+    if ((v = getenv("CHIRP_GAP_S")))   c.gap_s   = atof(v);
+    if ((v = getenv("CHIRP_REPS")))    c.reps    = atoi(v);
+    if ((v = getenv("CHIRP_LEVEL")))   c.level   = atof(v);
+
+    got = wav_read(wavpath, g_ref, g_rx, MAXSAMP, &rate);
+    if (got <= 0) { fprintf(stderr, "[chirp] cannot read %s\n", wavpath); return 1; }
+    if (rate != CHIRP_RATE)
+        fprintf(stderr, "[chirp] warning: %d Hz, expected %d\n", rate, CHIRP_RATE);
+    printf("[chirp] %ld samples (%.1f s) from %s\n",
+           got, (double)got / CHIRP_RATE, wavpath);
+    /*
+     * The chirp settings must match the run that produced the file -- the
+     * analysis reconstructs the sweep rather than reading it from ch0, so a
+     * mismatch reads as no echo rather than as an error.
+     */
+    if (chirp_fit(&c, g_rx, got, PROBE_ECHO_TAPS, &r) != 0) {
+        fprintf(stderr, "[chirp] fit failed\n");
+        return 1;
+    }
+    chirp_print(&c, &r);
+    return 0;
+}
+
 int probemode_run(int audio_fd, const char *wavpath)
 {
+    if (getenv("PROBE_CHIRP")) return chirpmode_run(audio_fd, wavpath);
+
     struct probe_cfg c;
     struct probe_report r;
     struct dmf_stream st;

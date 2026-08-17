@@ -277,3 +277,40 @@ does the syscalls — measured 1820 → 214 `pwrite64` per run, and traced and
 untraced now agree at 33600. If the ring ever does fill, it drops rather than
 blocks and injects a `*** TRACE GAP: N bytes dropped ***` marker at the point of
 loss, so a truncated trace says so rather than quietly lying.
+
+---
+
+## 9. Measuring echo with a chirp
+
+Echo **cannot** be measured by correlating a V.34 call's transmit against its
+receive: both ends send the same standardised sequences, so the channels are
+structurally correlated whether or not an echo exists. Correlating one call
+against an *unrelated* one scores about as well as a matched pair.
+
+A swept sine defeats that — nothing in V.34 sweeps, so the far end's signal is
+genuinely uncorrelated with ours and the measurement works **while the far end
+is transmitting**:
+
+```sh
+# park a modem in auto-answer, then chirp at it
+tools/modem-answer.sh /dev/ttyUSB2 130 &
+PROBE_CHIRP=1 HSF_SIP_PROBE=/tmp/chirp.wav CHIRP_REPS=24 \
+  HSFSIP_PORT=5094 HSFSIP_RTP_PORT=4700 \
+  tools/livecall.sh ~/dev/sip-D-modem/asterisk-login-4242.secret 1901 70 chirp
+
+# re-analyse a capture later (CHIRP_* must match the run that made it)
+PROBE_CHIRP=1 CHIRP_REPS=24 ./build/hsfuser probe-file /tmp/chirp.wav
+```
+
+`CHIRP_SWEEP_S`, `CHIRP_GAP_S`, `CHIRP_REPS` and `CHIRP_LEVEL` tune it. More
+repetitions buy 10log10(N) dB; the gap must stay longer than the response you
+expect, or one sweep's tail is read as the next sweep's direct path.
+
+**It refuses to report a number it cannot support.** If the strongest tap does
+not clear the residual floor it says so instead of quoting a figure — which is
+what happened on the bench, where the path turned out to have no measurable
+echo at all (§11 of channel-results.md).
+
+To check a null is real rather than a blind spot, plant a known echo into the
+captured receive channel and re-analyse: on real bench audio it recovers 20, 30
+and 40 dB echoes to within 0.3 dB.

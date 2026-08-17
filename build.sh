@@ -137,6 +137,7 @@ gcc $CFLAGS -c "$TOP/src/sipmode.c" -o "$OBJ/sipmode.o"
 gcc $CFLAGS -c "$TOP/src/modemlink.c" -o "$OBJ/modemlink.o"
 gcc $CFLAGS -c "$TOP/src/link.c" -o "$OBJ/link.o"
 gcc $CFLAGS -c "$TOP/src/resample.c" -o "$OBJ/resample.o"
+gcc $CFLAGS -c "$TOP/src/chirp.c"   -o "$OBJ/chirp.o"
 gcc $CFLAGS -c "$TOP/src/probe.c"   -o "$OBJ/probe.o"
 gcc $CFLAGS -c "$TOP/src/probemode.c"   -o "$OBJ/probemode.o"
 gcc $CFLAGS -c "$TOP/src/wavio.c"   -o "$OBJ/wavio.o"
@@ -150,7 +151,7 @@ gcc $CFLAGS -c "$TOP/src/main.c"   -o "$OBJ/main.o"
 
 echo "== linking =="
 gcc -m32 -g -no-pie -o "$TOP/build/hsfuser" \
-    "$OBJ/main.o" "$OBJ/kstubs.o" "$OBJ/hwloop.o" "$OBJ/dbgscr_format.o" "$OBJ/pair.o" "$OBJ/pty.o" "$OBJ/link.o" "$OBJ/modemlink.o" "$OBJ/exchange.o" "$OBJ/sipmode.o" "$OBJ/probe.o" "$OBJ/probemode.o" "$OBJ/wavio.o" "$OBJ/dmframe.o" "$OBJ/resample.o" "$OBJ/g711.o" "$OBJ/impair.o" "$OBJ/linemodel.o" "$OBJ/drift.o" "$OBJ/echo.o" \
+    "$OBJ/main.o" "$OBJ/kstubs.o" "$OBJ/hwloop.o" "$OBJ/dbgscr_format.o" "$OBJ/pair.o" "$OBJ/pty.o" "$OBJ/link.o" "$OBJ/modemlink.o" "$OBJ/exchange.o" "$OBJ/sipmode.o" "$OBJ/probe.o" "$OBJ/chirp.o" "$OBJ/probemode.o" "$OBJ/wavio.o" "$OBJ/dmframe.o" "$OBJ/resample.o" "$OBJ/g711.o" "$OBJ/impair.o" "$OBJ/linemodel.o" "$OBJ/drift.o" "$OBJ/echo.o" \
     $(for m in $MODULES; do echo "$OBJ/$m.o"; done) \
     -Wl,--no-as-needed -lm -lpthread
 
@@ -162,6 +163,7 @@ gcc -m32 -O2 -o "$TOP/build/t_dmframe"  "$TOP/tools/t_dmframe.c" \
 gcc -m32 -O2 -o "$TOP/build/t_g711" "$TOP/tools/t_g711.c" "$TOP/src/g711.c" -lm
 gcc -m32 -O2 -o "$TOP/build/t_impair" "$TOP/tools/t_impair.c" "$TOP/src/impair.c" "$TOP/src/drift.c" -lm
 gcc -m32 -O2 -o "$TOP/build/t_echo" "$TOP/tools/t_echo.c" "$TOP/src/echo.c" -lm
+gcc -m32 -O2 -o "$TOP/build/t_chirp" "$TOP/tools/t_chirp.c" "$TOP/src/chirp.c" "$TOP/src/echo.c" -lm
 gcc -m32 -O2 -o "$TOP/build/t_linemodel" "$TOP/tools/t_linemodel.c" "$TOP/src/linemodel.c" -lm
 gcc -m32 -O2 -o "$TOP/build/t_drift" "$TOP/tools/t_drift.c" "$TOP/src/drift.c" -lm
 # asrc.c is only linked into hsfsip (64-bit), but its self-test belongs here:

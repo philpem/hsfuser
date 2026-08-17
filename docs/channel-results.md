@@ -587,9 +587,10 @@ Everything else is ruled out by measurement:
   tandem-companding penalty does not apply here.
 - **Not gross frequency response.** Flat within a couple of dB from 300 to 3300
   on every path, analogue hop or not.
-- **Not echo.** Echo return loss measures 33–37 dB on all four, including the
-  pure SIP path that reaches 33600 — the spread is about 4 dB and does not order
-  with the rates.
+- **Not echo.** Measured with a chirp (§11), the analogue hop has **no echo
+  above about 46 dB return loss** — none that a method able to find a 40 dB
+  echo could see. (An earlier draft reported 33–37 dB here from correlating a
+  V.34 call against itself; that figure was an artifact and is retracted.)
 
 ### This validates §3's model, and corrects it
 
@@ -727,14 +728,76 @@ The floor swamps the signal, and **the 33–37 dB "ERL" previously reported for
 these paths is that artifact rather than echo.**
 
 Separating them needs a stimulus the far end does not reproduce.
-`HSF_SIP_PROBE` makes `sipmode` host the line probe in place of the modem for
-exactly this, and `tools/echofit.py` does the fitting. The plumbing works and
-records, but a clean hybrid figure needs a far end that answers and then stays
-quiet, which these modems do not do by themselves — they answer and start
-training. Until that is arranged the model ships with echo **off** rather than
-with a plausible-sounding guess.
 
-## What is not modelled
+### §11 The chirp, and what it found
+
+A swept sine is the one signal on the line that nothing else resembles. Its
+autocorrelation is a sharp impulse, so deconvolving the return *is* the impulse
+response; and because nothing in V.34 sweeps, the far end's signal is genuinely
+uncorrelated with ours rather than merely assumed to be. **That is what lets the
+measurement run while the far end is transmitting**, which is what blocked the
+previous attempt — the bench's modems answer and start training immediately and
+never go quiet.
+
+Exponential rather than linear, deliberately: with a log sweep the harmonic
+distortion products land at *negative* time in the deconvolved result, separated
+from the linear response instead of smeared through it. Every path here is
+A-law companded, so a linear sweep would fold quantisation distortion into the
+echo estimate and read a longer, messier hybrid than exists.
+
+Design: 250 ms sweeps over 300–3400 Hz, 150 ms gap, 16–24 repetitions. The
+time-bandwidth product gives ~29 dB of processing gain and the averaging adds
+~12 dB more, which is what allows a 25 dB echo to be read out from under an
+interferer of comparable power. The gap is not padding — it is the window the
+response tail lands in, and without it one sweep's tail is deconvolved as the
+next sweep's direct path.
+
+**Calibration first.** `t_chirp` plants echoes through the same `echo.c` the
+model uses and asks for them back:
+
+| planted | recovered |
+|---|---|
+| 20 dB @ 12 ms | 20.0 dB @ 12.00 ms |
+| 25 dB @ 6 ms | 25.0 dB @ 6.00 ms |
+| 15 dB @ 30 ms | 15.0 dB @ 30.00 ms |
+| 20 dB @ 12 ms, **interferer at the echo's own level** | 20.0 dB @ 12.00 ms |
+
+That last row is the case the correlation method could not do at all.
+
+**Measured on the bench: no echo.** A chirp call to the SupraExpress on 1901,
+with the modem answering and training throughout, reports the strongest tap at
+−46.4 dB against a residual floor of −46.6 dB — no margin, so the probe declines
+to call it a measurement rather than reporting a number.
+
+To show that is a null and not a blind spot, the same real capture was re-run
+with echoes planted into its receive channel, keeping the far end's actual V.34
+training as interference:
+
+| planted into the real capture | recovered |
+|---|---|
+| 20 dB @ 11 ms | 20.0 dB @ 11.00 ms |
+| 30 dB @ 11 ms | 29.9 dB @ 11.00 ms |
+| 40 dB @ 11 ms | 39.7 dB @ 11.00 ms |
+
+So the tool would have found an echo at 40 dB on this exact path and found
+none. **The bench's SIP-to-FXS path has an echo return loss better than about
+46 dB**, which is most plausibly the gateway's own echo canceller doing its job.
+That corroborates §9 independently: echo is not what costs the analogue hop its
+rate step, and now that is measured rather than argued.
+
+**The model still ships with echo off**, and now for a better reason than
+before — not because we could not measure it, but because on this bench there
+is nothing to model. `CHAN_ECHO_MS`/`CHAN_ECHO_DB` are calibrated and ready for
+a path that does have one; §10 shows what happens when it does.
+
+Two numbers are reported, and conflating them is worth avoiding. `erl_db` comes
+from the strongest tap and round-trips exactly: plant `CHAN_ECHO_DB=20` and it
+reads 20.0. The whole-response energy figure reads ~1.2 dB stronger for a single
+clean reflection, because a 300–3400 Hz sweep cannot represent a perfect impulse
+and leaves shoulders about 18 dB down either side — a property of the probe, not
+of the path.
+
+## What is not modelled## What is not modelled
 
 - **Real network transport with independent clocks.** §7 is a real network, but
   both endpoints were on one machine and therefore one oscillator. A trunk call

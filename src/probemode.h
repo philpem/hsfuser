@@ -13,4 +13,11 @@
 int probemode_run(int audio_fd, const char *wavpath);
 int probemode_offline(const char *wavpath);
 
+/*
+ * PROBE_CHIRP=1 makes probemode_run emit a chirp train instead, for echo
+ * against a peer that will not stay quiet. chirpmode_offline analyses such a
+ * capture; CHIRP_* must match the run that made it.
+ */
+int chirpmode_offline(const char *wavpath);
+
 #endif

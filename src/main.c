@@ -161,7 +161,12 @@ int main(int argc, char **argv)
     if (sip_mode) return sipmode_run(argv[0], argv[2]);
     if (probe_mode)
         return probemode_run(atoi(argv[2]), argc > 3 ? argv[3] : NULL);
-    if (probef_mode) return probemode_offline(argv[2]);
+    if (probef_mode) {
+        /* A chirp capture needs the chirp analysis: the standard one would look
+         * for a stimulus that is not there and report nothing found. */
+        if (getenv("PROBE_CHIRP")) return chirpmode_offline(argv[2]);
+        return probemode_offline(argv[2]);
+    }
     int stop_after = NMODS;
 
     printf("hsfuser harness\n");
@@ -304,8 +309,36 @@ int main(int argc, char **argv)
         const long TICK_NS = (1000L * 1000L * 1000L / 16000) * 128;
 
         const char *dial = getenv("HSF_DIAL");
-        int dial_at = getenv("HSF_NODIAL") ? -1 : 250;   /* after init settles */
         unsigned long n = 0;
+
+        /*
+         * INIT PACING, and why it is worth a knob.
+         *
+         * One command every 25 blocks is 200 ms, and the seven-command originate
+         * sequence therefore costs 1.4 s before the modem has even gone
+         * off-hook. Measured from a call recording, that is the whole of the
+         * initial silence -- pure setup, before any of the PSTN ritual starts.
+         *
+         * 200 ms is generous rather than required: the AT parser wants one line
+         * at a time, not one line per 200 ms. On a SIP path, where the dial tone
+         * and dialling that follow are themselves synthetic, this is the first
+         * of several seconds that can simply be given back. The default is
+         * unchanged so the exchange results stay comparable; HSF_INIT_BLOCKS
+         * shortens it where the time matters.
+         */
+        int init_blocks = getenv("HSF_INIT_BLOCKS")
+                        ? atoi(getenv("HSF_INIT_BLOCKS")) : 25;
+        if (init_blocks < 1) init_blocks = 1;
+
+        /*
+         * Dial once the init sequence has actually drained, rather than at a
+         * fixed block that assumed the default pacing. With the old constant a
+         * faster init just sat waiting for block 250 and saved nothing.
+         */
+        int ninit = 0;
+        while (init[ninit]) ninit++;
+        int dial_at = getenv("HSF_NODIAL") ? -1
+                    : ninit * init_blocks + init_blocks;   /* one tick to settle */
 
         /*
          * In DMFRAME mode nothing blocks, so we must generate the 8 ms tick
@@ -330,7 +363,8 @@ int main(int argc, char **argv)
             modemlink_service();
             pty_pump();
             /* One init command every 25 blocks (200 ms) until exhausted. */
-            if (init[init_i] && (n % 25) == 24) {
+            if (init[init_i] && (n % (unsigned long)init_blocks)
+                                    == (unsigned long)(init_blocks - 1)) {
                 ccWrite(h[0], (void *)init[init_i], strlen(init[init_i]));
                 printf("modem[%s] >> %s", role, init[init_i]);
                 printf("\n");
