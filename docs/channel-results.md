@@ -797,6 +797,68 @@ clean reflection, because a 300–3400 Hz sweep cannot represent a perfect impul
 and leaves shoulders about 18 dB down either side — a property of the probe, not
 of the path.
 
+## 12. The gateway's line impedance explains both results
+
+The bench's analogue side is a **Cisco VG204**, and its FXS ports are configured
+for modems rather than for speech: `no echo-cancel enable`, `no non-linear`,
+`no comfort-noise`, `no vad`, `compand-type a-law`, `bearer-cap 3100Hz`,
+`cptone GB`. So nothing in the gateway is cancelling or suppressing anything.
+
+**The impedance setting changed between the two sets of measurements, and that
+is the physical explanation for both of this section's puzzles.**
+
+- The original `CHAN_LINE` curve (`vg204-2000`) was taken with the port at its
+  **default** impedance, which is a mismatch against a UK modem.
+- The gateway is **now set to `complex2`**, the UK/BT complex impedance, and
+  every measurement in §9 and §11 was taken that way.
+
+### It is not that the old model was wrong
+
+§10 recorded the re-fitted curve as the old one being "about twice too steep".
+That framing is wrong, and this is the correction: **both curves are right, for
+different gateway configurations.** A mismatched termination reflects more and
+rolls off harder; matching it flattens the band edge. The two curves differ
+because the hardware differed, not because the earlier fit was inaccurate.
+
+| Hz | 3300 | 3450 | 3600 | 3750 |
+|---|---|---|---|---|
+| default impedance (`vg204-2000`) | −4.1 | −7.4 | −11.6 | −16.4 |
+| `complex2` (current default) | −1.6 | −2.5 | −5.2 | −10.0 |
+
+Keep both. `CHAN_LINE=vg204` selects the mismatched curve, which is the
+realistic model for a gateway nobody has tuned — probably the commoner case in
+the field.
+
+### And it explains the absent echo
+
+A 2-wire hybrid reflects in proportion to how badly its termination is matched.
+`complex2` against a UK modem is a *good* match, so the hybrid balance is good
+and there is little to reflect. Measured with the chirp against all three
+modems, with the gateway's echo canceller **disabled**, so this is the raw
+hybrid:
+
+| modem | strongest tap | residual floor | conclusion |
+|---|---|---|---|
+| SupraExpress 56e PRO | −46.4 dB | −46.6 dB | no echo above ~46 dB |
+| USR Courier | −41.0 dB | −27.2 dB | no echo above ~27 dB |
+| Oli'Net V92 | −70.0 dB | −38.7 dB | no echo above ~39 dB |
+
+None shows a credible echo. The floors differ because the far end is training
+throughout and its signal is the interferer; the Courier's is the noisiest and
+so gives the weakest bound.
+
+**The prediction this makes is testable:** set the ports back to the default
+impedance and the echo should appear, because the same mismatch that steepens
+the band edge also unbalances the hybrid. That would be the way to get a real
+hybrid response to fit `echo.c` against, and it is a gateway setting rather than
+a code change.
+
+### A stale config file
+
+`/srv/tftp/incoming/vg204-runconf` carries no impedance line and is dated five
+days before these measurements, so it reflects the **default** setting and not
+the `complex2` the device is running. Read the device, not the file.
+
 ## What is not modelled## What is not modelled
 
 - **Real network transport with independent clocks.** §7 is a real network, but
