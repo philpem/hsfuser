@@ -4,3 +4,6 @@ build/
 # pjproject build artefacts and the config_site.h we copy in
 third_party/pjproject/.hsfsip-configured
 third_party/pjproject/pjlib/include/pj/config_site.h
+
+# Unpacked by build.sh from the archive beside it; the ARCHIVE is what we track.
+third_party/olitec/PCI_56K_V2/

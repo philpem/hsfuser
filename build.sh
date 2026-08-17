@@ -9,7 +9,34 @@
 set -eu
 
 TOP="$(cd "$(dirname "$0")" && pwd)"
-DRV="${DRV:-/home/philpem/dev/softmodems/conexant/PCI_56K_V2}"
+
+# ---------------------------------------------------------------------------
+# The vendor driver, unpacked from the archive we carry.
+#
+# This used to point at a PCI_56K_V2 sitting beside the repository, which meant
+# a fresh clone could not build at all -- the one dependency the whole project
+# rests on lived outside it. The Olitec-OEM archive is 792 KB, so it is checked
+# in: a twenty-five-year-old driver for a discontinued chipset is not something
+# to assume stays downloadable.
+#
+# Unpacked on first build only. DRV still overrides, so an existing tree with
+# the objects already extracted somewhere else keeps working unchanged.
+# ---------------------------------------------------------------------------
+VENDOR_TAR="$TOP/third_party/olitec/HSF_V1.01.02_K2.2.14-5.0.tar"
+VENDOR_DIR="$TOP/third_party/olitec/PCI_56K_V2"
+
+if [ -z "${DRV:-}" ] && [ ! -d "$VENDOR_DIR" ] && [ -f "$VENDOR_TAR" ]; then
+    echo "== unpacking the Olitec HSF driver (first build) =="
+    tar xf "$VENDOR_TAR" -C "$TOP/third_party/olitec"
+fi
+
+DRV="${DRV:-$VENDOR_DIR}"
+if [ ! -d "$DRV" ]; then
+    echo "no vendor driver objects at $DRV" >&2
+    echo "expected $VENDOR_TAR to unpack them; set DRV to override" >&2
+    exit 1
+fi
+
 OBJ="$TOP/build/obj"
 mkdir -p "$OBJ"
 
