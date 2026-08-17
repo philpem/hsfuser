@@ -33,6 +33,7 @@
 #include "dmframe.h"
 #include "g711.h"
 #include "impair.h"
+#include "linemodel.h"
 #include "exchange.h"
 
 #define NLINES 2
@@ -116,6 +117,14 @@ static int wire_dmframe;
  * Heap, not stack: the struct carries the delay/jitter ring and is ~64 KB.
  */
 static struct impair *imp[NLINES];
+
+/*
+ * The line's own frequency response, one per direction. Enabled with
+ * CHAN_LINE=1; CHAN_TILT adds a slope on top. Applied BEFORE the impairments
+ * and the codec, which is the physical order: the signal crosses the line,
+ * picks up noise on the way, and is then companded by the exchange.
+ */
+static struct linemodel *lmod[NLINES];
 static struct dmframe enc[NLINES], dec[NLINES];
 static unsigned long dm_frames;
 
@@ -257,6 +266,14 @@ static int exchange_run_frames(void)
         if (!imp[i]) { fprintf(stderr, "[exchange] out of memory\n"); return 1; }
         impair_init(imp[i], DMF_RATE_8K);
         impair_env(imp[i], "CHAN_");
+        if (getenv("CHAN_LINE")) {
+            lmod[i] = calloc(1, sizeof(struct linemodel));
+            if (!lmod[i]) { fprintf(stderr, "[exchange] out of memory\n"); return 1; }
+            double tilt = getenv("CHAN_TILT") ? atof(getenv("CHAN_TILT")) : 0.0;
+            linemodel_init(lmod[i], DMF_RATE_8K, tilt);
+            if (i == 0)
+                printf("[exchange] line response: VG204 fit, tilt %.1f dB\n", tilt);
+        }
         if (impair_active(imp[i])) {
             char d[256];
             impair_describe(imp[i], d, sizeof(d));
@@ -335,6 +352,8 @@ static int exchange_run_frames(void)
                     /* Skip entirely when nothing is configured: the model
                      * always runs the delay/jitter ring, so leaving it in the
                      * path costs latency even with every impairment off. */
+                    if (lmod[peer])
+                        linemodel_process(lmod[peer], rxp, DMF_FRAME_8K);
                     if (impair_active(imp[peer]))
                         impair_process(imp[peer], rxp, DMF_FRAME_8K);
                     if (compand)
