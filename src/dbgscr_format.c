@@ -21,6 +21,7 @@
  * output, which is the one thing this must not do.
  */
 #include <stdarg.h>
+#include <sys/mman.h>
 #include <string.h>
 
 /*
@@ -104,15 +105,47 @@ unsigned long fmt_reject_count;
 const char   *fmt_last_reject;
 
 /*
- * Could this be a pointer into our address space at all? The driver's data sits
- * in the mmapped arena and on the stack; a genuine double's low half is mantissa
- * bits and is usually neither aligned nor in range.
+ * Is this address actually readable?
+ *
+ * A range-and-alignment guess was the weak point of this shim, and it is not
+ * needed: the kernel already knows the answer. msync() on the containing page
+ * returns ENOMEM for an unmapped address and succeeds otherwise, so it is a
+ * real validity test rather than a heuristic -- no signal handler, no longjmp,
+ * and no chance of faulting to find out.
+ *
+ * This matters because the safety argument for this shim was wrong twice. A
+ * single float conversion means nothing reads PAST the argument list, but it
+ * does not mean the slot holds a pointer: a caller can pass a genuinely
+ * non-finite value, and dereferencing four bytes that were never an address is
+ * how the earlier version segfaulted.
+ *
+ * Results are cached by page, because this sits on a path that runs thousands
+ * of times per call and a syscall each time would be its own problem. The cache
+ * is only ever a positive one -- a page that was readable stays readable for a
+ * process that never unmaps -- and a miss simply costs one syscall.
  */
-static int fmt_ptr_plausible(const void *p)
+#define FMT_PGSZ   4096UL
+#define FMT_CACHE  64
+
+static unsigned long fmt_ok_page[FMT_CACHE];
+static int fmt_ok_n;
+
+static int fmt_ptr_readable(const void *p)
 {
     unsigned long v = (unsigned long)p;
-    if (v < 0x08000000UL || v > 0xfffff000UL) return 0;
-    if (v & 3UL) return 0;
+    unsigned long pg = v & ~(FMT_PGSZ - 1);
+    int i;
+
+    /* A float's mantissa is rarely aligned; reject that before any syscall. */
+    if (v < FMT_PGSZ || (v & 3UL)) return 0;
+
+    for (i = 0; i < fmt_ok_n; i++)
+        if (fmt_ok_page[i] == pg) return 1;
+
+    if (msync((void *)pg, FMT_PGSZ, MS_ASYNC) != 0) return 0;   /* ENOMEM */
+
+    if (fmt_ok_n < FMT_CACHE) fmt_ok_page[fmt_ok_n++] = pg;
+    else fmt_ok_page[v % FMT_CACHE] = pg;      /* evict something, keep it O(1) */
     return 1;
 }
 
@@ -322,7 +355,7 @@ int Format__7CDbgScrPce(void *self, const char *fmt, ...)
                      * Reject anything that cannot be a pointer into this address
                      * space, count it, and fall back to what the vendor prints.
                      */
-                    if (!fmt_ptr_plausible(p)) {
+                    if (!fmt_ptr_readable(p)) {
                         fmt_reject_count++;
                         fmt_last_reject = fmt;
                         Float2Str__FPcf(tmp, f);   /* vendor behaviour: INT_MIN */

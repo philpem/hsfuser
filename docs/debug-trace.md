@@ -1039,3 +1039,62 @@ against ground truth — but it is not the "safe by construction" fix the plan
 assumed. It rests on a pointer-range heuristic that fires seven times per call,
 and the verification that would settle it is blocked behind per-process trace
 files. Both are tractable; neither is done.
+
+### 9.13 Verified properly: 27 templates recovered, none broken
+
+The earlier attempt could not report the counts honestly, and the reason was
+real: both modem processes wrote to the same trace file interleaved, and two
+runs of identical code differ by ~92 lines in 1013 from varying tone-detector
+counts, pointer-derived node names, and measured values. The signal was an order
+of magnitude below the noise.
+
+Both are now fixed. `HSF_SCR` names one file per process (the role goes in the
+name), and `tools/tracediff.py` compares by **line template** — numbers and
+instance ids collapsed — rather than line by line. That is invariant to what
+varies and isolates the two questions that matter.
+
+The control comes first, because without it the comparison means nothing:
+
+| comparison | recovered | newly broken | template diffs |
+|---|---|---|---|
+| **vendor vs vendor**, identical conditions | 0 | 0 | 0 |
+| **vendor vs shim** | **27** | **0** | 23 / 4 |
+
+A zero floor on the control is what makes the shim column readable. Of the
+residual template differences, the 4 on the shim side are *recoveries* whose
+values render in engineering notation (`2.251136e6`, `127.885009e-6`) and so
+form a different shape; the 23 on the vendor side are mostly tone-detector
+instances, which vary between runs.
+
+Two independent checks that the recovered numbers are real, not plausible
+garbage. They track ground truth dialled into the channel model — `CHAN_ATTEN_DB=12`
+moves `RxLevel` from −12.204742 to −24.206710, a shift of 12.002 dB. And
+`Near/Far End Echo Power` reads −200.0 dBm on a modelled channel with no echo,
+which is correct.
+
+### 9.14 Pointer validity is now a test, not a guess
+
+The safety argument for this shim was wrong twice, and it is worth being plain
+about both.
+
+First, the unrestricted version: trailing `%f` conversions after a cursor
+desync read past the end of the argument list, and dereferencing that is a
+crash. Restricting to single-float format strings removes it — with no later
+conversion, nothing reads past.
+
+Second, and less obvious: **a single conversion does not mean the slot holds a
+pointer.** A caller can pass a genuinely non-finite value; the discriminator
+correctly says "not a float-promoted double", and dereferencing four bytes that
+were never an address crashes just the same. That is what a range-and-alignment
+guess was papering over.
+
+It does not need to be a guess. `msync()` on the containing page returns ENOMEM
+for an unmapped address and succeeds otherwise, so the kernel answers the
+question directly — no signal handler, no `longjmp`, no faulting to find out.
+Results are cached by page, since this runs thousands of times per call.
+
+**Residual risk, stated rather than buried:** a readable page proves the address
+is safe to dereference, not that it was a pointer the caller pushed. Garbage
+that happens to point at mapped memory yields a wrong number rather than a
+crash. For an opt-in diagnostic that is an acceptable trade; for anything
+load-bearing it would not be.
