@@ -140,3 +140,6 @@ repository; point `DRV` at your own copy.
 - [pjsip-backend.md](pjsip-backend.md) — using d-modem's PJSUA client as the
   SIP/RTP front end: the socket_frame bridge, the SIP_INFO control protocol,
   and the live bench's dial allow-list.
+- [bench-matrix.md](bench-matrix.md) — the live Asterisk bench: what is on it,
+  what each call path actually tests, and the safety position now that
+  d-modem's dial allow-list is being removed.
