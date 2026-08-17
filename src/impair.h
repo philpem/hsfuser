@@ -67,7 +67,7 @@
  * clock offset by letting the jitter buffer slip, which is the one combination
  * the measurements say will not carry V.34. Use CHAN_SMOOTH_PPM (drift.c) for
  * an offset reconciled the way it should be, by resampling.
- *   CHAN_DRIFT_PPM   far-end clock offset, parts per million        0
+ *   CHAN_DRIFT_PPM   far-end clock offset, ppm; + = far end FAST   0
  *   CHAN_SLIP_MS     audio a single slip inserts        10 (chanshim's fixed 10)
  *   CHAN_SNR_TC_MS   time constant of the signal-power estimate     200
  *   CHAN_STREAM      PRNG stream selector, to decorrelate           0

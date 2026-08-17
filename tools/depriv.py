@@ -19,6 +19,7 @@ Only true single-byte `cli`/`sti` opcodes are patched: the objdump text is
 parsed so that 0xfa/0xfb bytes occurring inside other instructions or in data
 are left alone.
 """
+import os
 import re
 import subprocess
 import sys
@@ -94,12 +95,13 @@ def patch(path):
 # individually would leave the function reading garbage into a state buffer and
 # restoring it, so the whole pair goes.
 #
-#   'ret0' -> xor %eax,%eax ; ret     (callee-clean not needed: cdecl)
-#   'ret'  -> ret
+# What replaces them is chosen by HSF_FPU_STUB; the variants, and what was
+# measured with each, are in the STUB_CODE block below. Both are cdecl, so a
+# short body plus `ret` is a complete replacement -- no argument popping.
 #
 STUB_FUNCS = {
-    'OSFloatPrefix': 'fpu_prefix',
-    'OSFloatSuffix': 'fpu_suffix',
+    'OSFloatPrefix': 'prefix',
+    'OSFloatSuffix': 'suffix',
 }
 
 #
@@ -180,19 +182,71 @@ def patch_current(path):
 #     OSFloatPrefix:  emms ; xor %eax,%eax ; ret
 #     OSFloatSuffix:  emms ; ret
 #
-# `fninit` was tried here too, on the reasoning that fnsave also reinitialises.
-# But the original RESTORED the saved state at suffix, whereas we cannot -- so
-# fninit would destroy caller state that the original preserved. Measured: the
-# link trains and passes data identically with emms alone, with emms+fninit,
-# and with plain `ret`, so none of this is load-bearing for the datapump. emms
-# alone is kept as the variant that is defensible on its own terms.
+# Note that `emms` leaves the same x87 state the original left: fnsave both
+# saves and reinitialises, so after the ORIGINAL prefix the register stack is
+# empty too. Nothing the driver does can therefore carry a live x87 value into
+# or out of a prefix/suffix region -- which is also why the original could get
+# away with keeping its saved state in one shared .bss slot rather than a
+# per-call buffer (mod_dev_mgr.o:0x3977, a `rep movsl` of 200 bytes to a fixed
+# address). Nested pairs would already have clobbered each other.
 #
+# "The stubs are not the cause of X" is a claim that keeps getting made about
+# this pair, so make it testable rather than remembered. HSF_FPU_STUB selects:
+#
+#   emms    emms ; xor %eax,%eax ; ret          -- the default, see above
+#   ret     xor %eax,%eax ; ret                 -- no FPU handling at all
+#   fninit  emms ; fninit ; xor %eax,%eax ; ret -- reinit as fnsave would
+#   save    fnsave/frstor through a fixed page  -- the ORIGINAL's semantics,
+#                                                  minus the CR0/TS games
+#
+# `save` is the faithful one: fnsave/frstor are not privileged, only the CR0
+# read and `clts` around them were, so in userspace the original is reproducible
+# exactly. It needs somewhere persistent to keep the 108-byte state between the
+# two calls, and a patched instruction cannot carry a relocation, so it uses a
+# fixed address inside the 8 KiB scratch page kstubs.c maps at FAKE_CURRENT.
+# The second page is used, well clear of the task_struct fields the driver
+# writes through `current` at the start of the first.
+#
+# Hazard, recorded because it is not designed out: a suffix reached without a
+# preceding prefix would frstor a zeroed image, i.e. control word 0 -- 24-bit
+# precision with every exception UNMASKED, which turns the next FP operation
+# into SIGFPE. Observed not to happen (the pair is properly nested in every path
+# a full call exercises); not proven impossible.
+#
+# Measured, all four variants, `hsfuser pair` with HSF_SCR on: identical
+# CONNECT 115200 both ends, identical byte-verified data, and SCR traces that
+# are byte-for-byte identical once the per-run ToneDetector node names and the
+# timestamp are normalised -- including `save` against `emms`. The stubs are
+# therefore not load-bearing for anything, and specifically are not the cause of
+# the INT_MIN floats in the trace; see docs/debug-trace.md §9.
+#
+FPU_STUB = os.environ.get('HSF_FPU_STUB', 'emms')
+
+# Must match HSF_FAKE_CURRENT in kstubs.c, which maps 8 KiB there.
+FPU_SAVE_AREA = FAKE_CURRENT + 0x1000
+
 STUB_CODE = {
-    'fpu_prefix': bytes((0x0F, 0x77,     # emms
-                         0x31, 0xC0,     # xor %eax,%eax
-                         0xC3)),         # ret
-    'fpu_suffix': bytes((0x0F, 0x77,     # emms
-                         0xC3)),         # ret
+    'emms_prefix':   bytes((0x0F, 0x77,     # emms
+                            0x31, 0xC0,     # xor %eax,%eax
+                            0xC3)),         # ret
+    'emms_suffix':   bytes((0x0F, 0x77,     # emms
+                            0xC3)),         # ret
+    'ret_prefix':    bytes((0x31, 0xC0, 0xC3)),
+    'ret_suffix':    bytes((0xC3,)),
+    'fninit_prefix': bytes((0x0F, 0x77,     # emms
+                            0xDB, 0xE3,     # fninit
+                            0x31, 0xC0,     # xor %eax,%eax
+                            0xC3)),         # ret
+    'fninit_suffix': bytes((0x0F, 0x77,     # emms
+                            0xC3)),         # ret
+    'save_prefix':   bytes((0x9B, 0xDD, 0x35))      # fsave FPU_SAVE_AREA
+                     + FPU_SAVE_AREA.to_bytes(4, 'little')
+                     + bytes((0x31, 0xC0,   # xor %eax,%eax  (original: old CR0)
+                              0xC3)),       # ret
+    'save_suffix':   bytes((0xDD, 0x25))            # frstor FPU_SAVE_AREA
+                     + FPU_SAVE_AREA.to_bytes(4, 'little')
+                     + bytes((0x9B,         # fwait
+                              0xC3)),       # ret
     'ret0': bytes((0x31, 0xC0, 0xC3)),
     'ret':  bytes((0xC3,)),
 }
@@ -227,7 +281,7 @@ def stub(path):
                 continue
             svma, soff, _ = secs[sec]
             off = soff + (vma - svma)
-            code = STUB_CODE[mode]
+            code = STUB_CODE[FPU_STUB + '_' + mode]
             blob[off:off + len(code)] = code
             done.append(name)
         f.seek(0)
@@ -303,6 +357,14 @@ def patch_singleton(path):
 
 
 if __name__ == '__main__':
+    if FPU_STUB + '_prefix' not in STUB_CODE:
+        sys.exit(f"depriv.py: HSF_FPU_STUB={FPU_STUB!r} is not one of "
+                 + ', '.join(sorted(k[:-7] for k in STUB_CODE
+                                    if k.endswith('_prefix'))))
+    # Printed on every build, like the cli/sti count: an environment variable
+    # that rewrites vendor code must not be able to take effect silently.
+    print(f"   OSFloatPrefix/Suffix stub: {FPU_STUB}"
+          + ("" if FPU_STUB == 'emms' else "   (non-default, HSF_FPU_STUB)"))
     total = 0
     for p in sys.argv[1:]:
         n = patch(p)

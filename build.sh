@@ -96,7 +96,7 @@ gcc -m32 -O2 -o "$TOP/build/t_resample" "$TOP/tools/t_resample.c" \
 gcc -m32 -O2 -o "$TOP/build/t_dmframe"  "$TOP/tools/t_dmframe.c" \
     "$TOP/src/dmframe.c" "$TOP/src/resample.c" -lm
 gcc -m32 -O2 -o "$TOP/build/t_g711" "$TOP/tools/t_g711.c" "$TOP/src/g711.c" -lm
-gcc -m32 -O2 -o "$TOP/build/t_impair" "$TOP/tools/t_impair.c" "$TOP/src/impair.c" -lm
+gcc -m32 -O2 -o "$TOP/build/t_impair" "$TOP/tools/t_impair.c" "$TOP/src/impair.c" "$TOP/src/drift.c" -lm
 gcc -m32 -O2 -o "$TOP/build/t_linemodel" "$TOP/tools/t_linemodel.c" "$TOP/src/linemodel.c" -lm
 gcc -m32 -O2 -o "$TOP/build/t_drift" "$TOP/tools/t_drift.c" "$TOP/src/drift.c" -lm
 gcc -m32 -O2 -o "$TOP/build/t_sipmode" "$TOP/tools/t_sipmode.c" \

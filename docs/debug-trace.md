@@ -109,8 +109,13 @@ Read out of the accessors, not guessed:
 
 Each module carries its own copy of the class *and its own static
 `m_pPrintFunc`*, because Linux 2.2 module privacy is reproduced by
-`build.sh`'s `--localize-symbols`. Nine of the eleven objects have a `CDbgScr`;
-`mod_octopus` and `mod_session_ctrl` do not.
+`build.sh`'s `--localize-symbols`. Seven of the eleven objects define
+`CDbgScr::Register` and with it their own `Format`/`FormatFloat`/`Float2Str`:
+`fbks_mod`, `fsks_mod`, `mod_basic2`, `mod_dev_mgr`, `tones_mod`, `v34module`,
+`v90_mod`. Six of those are linked — `mod_basic2` is replaced by `src/hwloop.c`
+— which is why a breakpoint on any of those names has six locations, not
+eleven. `dbgscr_mod` (it *is* the server), `mod_octopus`, `mod_session_ctrl` and
+`myserial` have no `CDbgScr` at all.
 
 Each module also has a single shared format buffer at its `.bss+0x840`, and
 lines are clamped to 399 characters (`cmp $0x18f,%eax` at `0x353c`). Trace is
@@ -431,7 +436,264 @@ trace path, and use `CDbgScr` for everything real.
 
 ---
 
-## 9. Summary of the recipe
+## 9. `-2147483648.-2147483648`: why the floats are wrong
+
+About 168 of the ~1,800 lines in a `pair` run carry
+`--2147483648.-2147483648` where a number should be. This section closes that
+out. **The short version: `CDbgScr::Format`'s `%f` consumes eight bytes — a
+`double`, the ANSI C promotion — and a minority of the driver's own call sites
+push four, a `float *`. Those `%f`s read two consecutive pointers as one IEEE
+double.** Nothing our harness does is involved, `Float2Str` is sound, and the
+datapump never computed any of these values. The numbers are unrecoverable.
+
+### 9.1 The formatter is innocent, and its output tells you which failure it hit
+
+`Float2Str__FPcf(char *out, float v)` (`mod_basic2.o:0x3590`) is hand-written
+x87. Three parts matter:
+
+| what | code | effect |
+|---|---|---|
+| sign | `fldz` / `fcom %st(1)` / `and $0x45,%ah` / `cmp $0x1,%ah` at `0x359f`–`0x35bb` | `%ah == 1` is C0 alone, i.e. an **ordered** less-than. It then `OsStrCpy`s `"-"` (`.rodata:0x719`) into a 2-byte sign buffer and `fchs`. A NaN compares *unordered* (C0=C2=C3=1 ⇒ `0x45`) and takes no sign. |
+| range clamp | `flds 0x754` (1e36) / `fcom` / `cmp $0x1,%ah` / `jne` at `0x3639`–`0x365c` | the scale-down loop only runs while the value is **below** 1e36. ±∞ and anything ≥ 1e36 skip it entirely and reach the conversion unscaled. |
+| conversion | `fnstcw` / `mov $0xc,%dh` (RC=truncate) / `fistl` and `fistpl` at `0x3679`–`0x36b3` | out-of-range or NaN ⇒ x87 stores the **integer indefinite** `0x80000000` = −2147483648, once for the integer part and once for the ×1e6 fraction. |
+
+So the printed text is a two-bit diagnostic, for free:
+
+```
+--2147483648.-2147483648     leading '-' present  ->  the value was -infinity
+ -2147483648.-2147483648     no leading '-'       ->  the value was a NaN
+```
+
+Confidence: **certain** (disassembled, and confirmed against captured argument
+bit patterns in §9.5).
+
+### 9.2 `Format` has two float specifiers and the call sites mix them up
+
+`CDbgScr::Format(char *fmt, ...)` (`mod_basic2.o:0x3220`) dispatches on
+`add $0xbd,%al` — i.e. index = *c* − `'C'` — through a 54-entry jump table at
+`.rodata:0x61c`. Two entries take floats, and they take them **differently**:
+
+| spec | index | target | argument form | cursor |
+|---|---|---|---|---|
+| `%e` `%f` `%g` | 34, 35, 36 | `0x3301` | `fldl (%eax,%edi,4)` — an 8-byte **`double` by value** | `add $0x2,%edi` |
+| `%C` | 0 | `0x3344` | `mov (%eax,%edi,4),%eax` then `flds (%eax)` and `flds 0x4(%eax)` — a **pointer to two floats** (a complex number; the `"("`, `"+i*"`, `")"` strings live at `.rodata:0x710`–`0x716`) | `inc %edi` |
+
+`%f` is therefore correct ANSI C: a `float` argument to a varargs function
+promotes to `double`, and the compiler emits an 8-byte push. Most call sites do
+exactly that — `v34module.o` `GetPreemphFilter__8CProbingi:0x24729`:
+
+```asm
+flds   0x24d4(%esi)          ; a float member
+sub    $0x8,%esp
+fstpl  (%esp)                ; ... pushed as a DOUBLE
+push   $0x7829               ; "Signal Slope %f dB"
+push   %edi                  ; this
+call   Format__7CDbgScrPce
+add    $0x10,%esp            ; this + fmt + 8-byte double
+```
+
+and that line prints perfectly (`Signal Slope -10.35837`).
+
+A minority push the `%C` argument form under a `%f` specifier. `tones_mod.o`
+`Look_for_tone__13CToneDetectorPsUl:0x321a`:
+
+```asm
+fstps  -0xc(%ebp)            ; 10*log10(power)   -- stored as FLOATs
+fstps  -0x18(%ebp)           ; 10*log10(threshold)
+push   %eax                  ; &threshold        -- POINTERS, 4 bytes each
+lea    -0xc(%ebp),%eax
+push   %eax                  ; &power
+push   $0x700                ; "Received power is %f Dbm0. Threshold is %f Dbm0:"
+push   %ebx                  ; this
+call   Format__7CDbgScrPce
+```
+
+and `v34module.o` `Update__10CV34ConfigUlPvUlT2UlPUl:0x25e0`–`0x2634` does the
+same with four pointers (`add $0x18,%esp` afterwards: `this` + fmt + 4×4).
+
+That is the whole bug. It is in the shipped vendor object:
+`Format__7CDbgScrPce` disassembles **byte-for-byte identically** in
+`PCI_56K_V2/v34module.o` and in our `build/obj/v34module.o`, so `build.sh`'s
+localisation and `depriv.py`'s patches are not involved.
+
+Confidence: **certain**.
+
+### 9.3 What two pointers look like as a `double`
+
+Little-endian, the first pointer is the low dword and the second the high dword.
+The high dword alone decides the outcome, because it holds the sign and the
+11-bit exponent:
+
+| high dword | exponent field | value | `fstps` to float |
+|---|---|---|---|
+| `0xf7a…`, `0xf7b…`, `0xf9…` (the driver's mmap'd MemMgr arena) | `0x77a`, `0x79…` | ≈ −10^265, finite | overflow ⇒ **−∞** |
+| `0xffff…` (the stack, ASLR off under gdb) | `0x7ff` | **NaN** | NaN, payload preserved |
+| `0xff8…`–`0xffe…` (the stack, ASLR on) | `0x7f8`–`0x7fe` | ≈ −10^306, finite | overflow ⇒ **−∞** |
+
+Both routes end at `Float2Str`'s `fistpl` and both print INT_MIN — which is why
+the same field is `--2147483648…` in one run and `-2147483648…` in the next.
+It is stack randomisation, not a race and not a real DSP event.
+
+The NaN case is checkable, and checks out. `double` → `float` keeps the top 23
+mantissa bits, and these are already quiet NaNs (stack highs `0xffff…` have
+mantissa bit 51 set), so nothing is mangled:
+
+```
+float mantissa = ((hi & 0xFFFFF) << 3) | (lo >> 29)
+```
+
+Inverting that over all **44** NaN arguments captured in run A recovers high
+dwords `0xffffb638`–`0xffffb9b0`, every one of them inside the `$esp` range
+`0xffffb874`–`0xffffb97c` measured at `Float2Str` in the same binary. The low
+three bits are `7` for every stack-pointer pair — the top three bits of a
+`0xffff…` low dword.
+
+### 9.4 The practical rule: on an affected line, *every* number is junk
+
+Because `%f` advances the cursor two slots per conversion while the caller
+pushed one slot per value, a line with four pointer arguments over-runs its own
+argument list. `Tx Power: Min %f Max %f Default %f Offset %f`, args at
+`ebp+0x10`…`ebp+0x1c`, `edi` starting at 1:
+
+| conversion | reads | is |
+|---|---|---|
+| `%f` #1 | `ebp+0x10` = (&min, &max) | pointer pair ⇒ INT_MIN |
+| `%f` #2 | `ebp+0x18` = (&def, &off) | pointer pair ⇒ INT_MIN |
+| `%f` #3 | `ebp+0x20` | **past the arguments** — the caller's leftover stack |
+| `%f` #4 | `ebp+0x28` | ditto |
+
+which is why that line reads `Min --2147483648.-2147483648 Max
+--2147483648.-2147483648 Default 0.0dBm Offset 0.0dB`. **The `0.0`s are not
+values.** They are whatever the stack happened to hold, and they happened to
+convert to zero. The same applies to `Threshold is 0.0 Dbm0`,
+`POWER: … High= 0.0` and `Base MSE is between … and 0.0 dB`.
+
+So the rule for reading the trace is: *if a line contains `-2147483648`,
+discard every number on that line*, not just the obvious ones.
+
+The affected messages are enumerable, and were enumerated (§9.5). 37 format
+strings take at least one pointer argument:
+
+```
+%d    %f                                     MSE: Low= %f, High= %f, Bad= %f
+HangTimes: Freeze %f, LowMse %f, HighMse %f  - Freq offset= %f
+- Timimg offset= %f                          Tx Power: Min %f Max %f Default %f Offset %f
+POWER: Low= %f, High= %f                     Symbol Rate  %f
+Tx Power: Min %fdBm Max %fdBm ...            -   RxLevel    =%f
+-   NoiseLevel    =%f                        -   HarmonicLevel =%f
+Base Mse: %f dB                              Base MSE: %f dB
+Received power is %f Dbm0. Threshold is %f   Threshold for SIGNAL is set to %f
+Gain Factor: %f                              - power for detection=%f
+***  noise slop (for 1 Hz) = %f   ***        ***  signal slop (for 1 Hz) = %f   ***
+***  PREMPHASIS ALPHA (for 1 Hz) = %f   ***  - noise change = %f dB
+- non harmonic change = %f dB                - Rx LevelL = %f dB
+***  POWER DROP = %f   ***                   ^^^ SNR of L2 Is  = %f  dB ^^^
+Symbol rate  %f                              Carrier Freq  %f
+Tx Power: %f dBm                             PP - Freq Offset %f
+PP - Avg power of Eq pipe %f                 Eq Largest Tap sqr %f
+Eq gain is corrected by factor %f            Near End Echo Power: %f dBm
+Far End Echo Power: %f dBm                   Base MSE is between %f and %f dB
+m_Scale %f
+```
+
+34 are correct and can be trusted, among them `Signal Slope %f dB`,
+`Preemph chosen %d at signaldiff %f dB`, `m_Threshold %f`, `m_EnergyCount %f`,
+`m_DetectorEnergy %f`, `MinEnergyAlowed %f`, `Timing Drift %f`,
+`Low/High/Bad Mse %f dB`, `Nominal Power %f dB`, `Final Gain = %f`,
+`ConstelationEnergy = %f`, `Phase 4 - Final Mse %f dB`.
+
+### 9.5 What was measured
+
+Two separate runs, both `./build/hsfuser pair` with `HSF_SCR` set, both under
+gdb (which disables ASLR — hence NaNs rather than only −∞):
+
+**Run A — the formatter's input.** Breakpoints on all six `Float2Str__FPcf`
+copies, logging `*(unsigned *)($esp+8)`. 322 calls. 124 arguments were exactly
+`0xff800000` (−∞), 44 were NaNs, 154 were ordinary finite floats. Zipping the
+168 non-finite arguments, in order, against the 168 `-2147483648.-2147483648`
+tokens in that run's SCR file gives **0 sign mismatches** — every −∞ printed
+with the leading `-` and every NaN without.
+
+**Run B — the formatter's caller.** Breakpoints on all six copies of `Format`'s
+`%f` case (`Format+0xE1`), logging the two dwords at `0xc(%ebp)+4*edi`. 298 `%f`
+conversions. Exactly **168** load a pointer pair — 122 × `0xf7…`, 2 × `0xf9…`
+(arena), 44 × `0xffffb…` (stack) — and 130 load a real `double`. Recomputing
+the `double`→`float` conversion offline from those dwords reproduces 124 −∞ and
+44 NaN: the same split, from the other end of the call.
+
+Confidence: **certain**. The two counts are independent measurements and they
+agree with each other and with the file.
+
+### 9.6 It is not our FPU stubs. Tested, properly, this time
+
+`depriv.py` replaces `OSFloatPrefix`/`OSFloatSuffix`, so they are the standing
+suspect for anything float-shaped. They are not the cause, and the test is now
+preserved rather than remembered: `HSF_FPU_STUB` selects the replacement.
+
+Four variants were built and run:
+
+| `HSF_FPU_STUB` | prefix / suffix | result |
+|---|---|---|
+| `emms` (default) | `emms; xor %eax,%eax; ret` / `emms; ret` | CONNECT 115200 both ends, data verified, 1,821 SCR lines, 168 INT_MIN |
+| `ret` | `xor %eax,%eax; ret` / `ret` | identical |
+| `fninit` | `emms; fninit; …` / `emms; ret` | identical |
+| `save` | `fsave 0x30001000` / `frstor 0x30001000` | identical |
+
+"Identical" is literal: the four SCR files differ in **zero** lines once the
+per-run `ToneDetector<pointer>` node names and the `Run start:` timestamp are
+normalised away.
+
+`save` is the one that settles it. `fnsave`/`frstor` are **not** privileged —
+only the CR0 read and `clts` the original wrapped them in were — so the original
+is reproducible exactly in userspace, and reproducing it changes nothing. It
+also explains why: `fnsave` saves *and reinitialises*, so after the original
+prefix the x87 stack is empty, exactly as `emms` leaves it. No live x87 value
+can cross a prefix/suffix boundary in either version. The original could not
+have supported one anyway — it kept its saved state in a single shared `.bss`
+slot (`mod_dev_mgr.o:0x3977`, a `rep movsl` of 200 bytes to a fixed address), so
+nested pairs would already have clobbered each other.
+
+Confidence: **certain** for the measurement.
+
+### 9.7 Why this is not fixed
+
+It is cosmetic — the trace is the only consumer, and with `HSF_SCR` unset
+`Format` returns at its `m_bConnected` test without touching the arguments. The
+values are not recoverable at print time either: the broken sites never
+dereference the pointer, so the number the driver computed is simply never read.
+
+A fix is possible in principle. The two argument forms are distinguishable
+(a `double` that came from `fstpl` of a `float` always has a float-representable
+exponent; a pointer pair never does — the boundary is a high dword of
+`0x47f00000`), so `Format`'s `%f` case could test it and fall back to the `%C`
+argument handling, adjusting the cursor by one slot instead of two.
+
+It is declined on the same grounds this tree already records for the
+`COM_STATUS` flip: it is a **heuristic**, applied by patching six copies of
+shipped vendor code, and it would **change what the trace says**. A
+reverse-engineering record is better served by a diagnostic that is honestly
+broken and completely explained than by one silently repaired on a guess. The
+enumerated list in §9.4 gives a reader everything the patch would have.
+
+### 9.8 What this looked like in 2000 — inferred
+
+On the hardware this shipped for, the same call sites read the same pointer
+pairs, but the pointers were Linux 2.2 kernel addresses. A high dword of
+`0xc1234abc` gives an exponent field of `0x412`, i.e. 2^19 — a *finite* number,
+around −6×10^5. The crossover into ±∞ is at a high dword of about `0xc7e80000`,
+which the 2.2 direct map (`0xc0…`–`0xc7…`, exponents `0x400`–`0x47f`, 2^1 to
+2^128) does not reach.
+
+So the original trace printed the same nonsense, but as plausible-looking finite
+numbers rather than INT_MIN. Running the driver in 3 GB of user address space is
+what made a twenty-five-year-old formatting bug visible.
+
+Confidence: **inferred** from the address arithmetic, not observed — we have no
+2.2 machine to check against.
+
+---
+
+## 10. Summary of the recipe
 
 | goal | action | `build.sh` change |
 |---|---|---|
@@ -439,3 +701,5 @@ trace path, and use `CDbgScr` for everything real.
 | capture start-up and the node inventory | call the exported `LinuxScrWakeup()` after `hsf_init_dbgscr_mod()`, then let `hsf_run_task_queues()` run | none |
 | trace to stderr instead of a file | harness supplies `LinuxScrSetEntryPointCallback` + no-op `LinuxScrWakeup`/`LinuxScrSleep` | drop `dbgscr_mod` from `MODULES`, or localise its `LinuxScrSetEntryPointCallback` |
 | filter by category | not possible in the driver; filter the text afterwards on the `ALL/...` node path | n/a |
+| read a float out of the trace | check the line against §9.4 first — if it contains `-2147483648`, **every** number on it is junk, including the `0.0`s | n/a |
+| re-test the FPU stubs | `HSF_FPU_STUB=save ./build.sh` (also `ret`, `fninit`; default `emms`), then diff the SCR files — see §9.6 | none |

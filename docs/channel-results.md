@@ -151,7 +151,10 @@ damage that matters, it is whether the stream's timing survives it.
 ### What "drift" means here, precisely
 
 `impair.c` implements drift by inserting or deleting **whole samples** when the
-accumulator crosses one sample. That is a phase discontinuity each time, i.e.
+accumulator crosses one sample. (Sign convention, since the two clock models
+once disagreed about it: **positive ppm means the far end's clock is fast**, so
+samples are deleted and the delay shrinks. `t_impair.c` now asserts that
+`impair.c` and `drift.c` agree on this, which nothing previously checked.) That is a phase discontinuity each time, i.e.
 what a jitter buffer does when it runs dry or overflows — **not** a smooth
 frequency offset. The distinction matters: a real clock offset is a continuous
 frequency difference, and V.34's timing recovery is designed to track it,

@@ -170,11 +170,11 @@ static void derive(struct impair *s)
     /*
      * A drift that DELETES samples has to have samples to delete, so it needs
      * the delay line pre-filled with somewhere to shrink into; a drift that
-     * inserts does not, it grows the delay instead. Hence the pad is charged
-     * only to the negative case -- negative drift costs CHAN_SLIP_MAX_MS of
-     * fixed delay and positive drift costs none.
+     * inserts does not, it grows the delay instead. Deleting is now the
+     * POSITIVE case (see apply_drift), so that is where the pad is charged --
+     * positive drift costs CHAN_SLIP_MAX_MS of fixed delay, negative none.
      */
-    s->pad_n = (s->drift_ppm < 0.0) ? s->elastic_n : 0;
+    s->pad_n = (s->drift_ppm > 0.0) ? s->elastic_n : 0;
 }
 
 void impair_init(struct impair *s, int rate_hz)
@@ -354,15 +354,30 @@ static void apply_drift(struct impair *s, int n)
 {
     if (s->drift_ppm == 0.0) return;
 
+    /*
+     * SIGN CONVENTION: POSITIVE PPM MEANS THE FAR END'S CLOCK IS FAST.
+     *
+     * A fast far end produces samples quicker than we consume them, so the
+     * buffer fills and the excess has to be DELETED -- the stream is
+     * time-compressed and the delay shrinks. Negative is the reverse.
+     *
+     * This used to be the other way round, which put it in direct conflict
+     * with drift.c: the same +1000 ppm meant "far end slow" here and "far end
+     * fast" there, so the two models of one physical quantity disagreed about
+     * its direction. Anything comparing them -- the probe does exactly that --
+     * would read one of them backwards. drift.c's sense is the one kept, both
+     * because it matches the usual RTP clock-skew convention and because it is
+     * the one that follows from the arithmetic rather than being chosen.
+     */
     s->drift_acc += (double)n * fabs(s->drift_ppm) * 1e-6;
     while (s->drift_acc >= 1.0) {
         s->drift_acc -= 1.0;
         if (s->drift_ppm > 0.0) {
-            if (!walk_step(s, +1)) { s->drift_acc = 0.0; break; }
-            s->ins++;
-        } else {
             if (!walk_step(s, -1)) { s->drift_acc = 0.0; break; }
             s->del++;
+        } else {
+            if (!walk_step(s, +1)) { s->drift_acc = 0.0; break; }
+            s->ins++;
         }
     }
 }

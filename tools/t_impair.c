@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../src/impair.h"
+#include "../src/drift.h"
 
 #define NMAX 200000
 
@@ -412,8 +413,9 @@ static void t_drift(void)
             if (f == f1) w1 = (long)I.ins - (long)I.del;
             if (f == f2) w2 = (long)I.ins - (long)I.del;
         }
-        counted = (long)(sign ? I.del : I.ins);
-        maxlag = sign ? 900 : 200;
+        /* POSITIVE ppm = far end FAST = samples DELETED = delay shrinks. */
+        counted = (long)(sign ? I.ins : I.del);
+        maxlag = sign ? 200 : 900;
         lag1 = measure_lag(in, out, f1 * n, n, maxlag);
         lag2 = measure_lag(in, out, f2 * n, n, maxlag);
         walk_seen = lag2 - lag1;
@@ -422,18 +424,68 @@ static void t_drift(void)
                sign ? -1000 : 1000, expect, counted, walk_seen, f2 - f1,
                w2 - w1);
         snprintf(b, sizeof(b), "(%ld expected, %ld counted)", expect, counted);
-        check(sign ? "-1000 ppm deletes one sample per 1000, +-1"
-                   : "+1000 ppm repeats one sample per 1000, +-1",
+        check(sign ? "-1000 ppm (far end slow) repeats one per 1000, +-1"
+                   : "+1000 ppm (far end fast) deletes one per 1000, +-1",
               labs(counted - expect) <= 1, b);
         snprintf(b, sizeof(b), "(delay moved %+ld, counter moved %+ld)",
                  walk_seen, w2 - w1);
         check("the audio moves by exactly the samples slipped",
               walk_seen == w2 - w1, b);
         snprintf(b, sizeof(b), "(%+ld samples)", walk_seen);
-        check(sign ? "negative drift shortens the path"
-                   : "positive drift lengthens the path",
-              sign ? walk_seen < 0 : walk_seen > 0, b);
+        check(sign ? "negative drift lengthens the path (far end slow)"
+                   : "positive drift shortens the path (far end fast)",
+              sign ? walk_seen > 0 : walk_seen < 0, b);
     }
+}
+
+/*
+ * THE TWO CLOCK MODELS MUST AGREE ABOUT WHICH WAY IS WHICH.
+ *
+ * impair.c and drift.c model the same physical quantity by different means --
+ * whole-sample slip and smooth resampling -- and for a while they disagreed
+ * about its SIGN: the same +1000 ppm meant "far end slow" in one and "far end
+ * fast" in the other. Nothing caught it, because each was self-consistent and
+ * each was only ever tested alone. Anything comparing them reads one backwards,
+ * which is exactly what the probe does when it decides whether a measured path
+ * is slipping or resampling.
+ *
+ * So this checks them against each other rather than against themselves.
+ */
+static void t_sign_agreement(void)
+{
+    char b[120];
+    static struct drift D;
+    int16_t z[160];
+    long f;
+
+    printf("\n9. THE TWO CLOCK MODELS AGREE ON SIGN\n");
+
+    memset(z, 0, sizeof(z));
+    impair_init(&I, 8000);
+    impair_config(&I, "drift_ppm", "1000");
+    for (f = 0; f < 500; f++) { memset(z, 0, sizeof z); impair_process(&I, z, 160); }
+    long imp_walk = I.walk;                       /* <0 means delay shrank   */
+
+    drift_init(&D, 8000, 1000.0);
+    for (f = 0; f < 500; f++) { drift_push(&D, z, 160); drift_pull(&D, z, 160); }
+    double dr_off = drift_offset_samples(&D);     /* >0 means output ran on  */
+
+    printf("     +1000 ppm: impair walk %+ld samples, drift offset %+.0f\n",
+           imp_walk, dr_off);
+    snprintf(b, sizeof(b), "(impair %+ld, drift %+.0f)", imp_walk, dr_off);
+    check("positive ppm means 'far end fast' in both models",
+          imp_walk < 0 && dr_off > 0, b);
+
+    impair_init(&I, 8000);
+    impair_config(&I, "drift_ppm", "-1000");
+    for (f = 0; f < 500; f++) { memset(z, 0, sizeof z); impair_process(&I, z, 160); }
+    long imp_neg = I.walk;
+    drift_init(&D, 8000, -1000.0);
+    for (f = 0; f < 500; f++) { drift_push(&D, z, 160); drift_pull(&D, z, 160); }
+    double dr_neg = drift_offset_samples(&D);
+    snprintf(b, sizeof(b), "(impair %+ld, drift %+.0f)", imp_neg, dr_neg);
+    check("negative ppm means 'far end slow' in both models",
+          imp_neg > 0 && dr_neg < 0, b);
 }
 
 /* chanshim.py's CHAN_SLIP: a jitter-buffer underrun, which inserts. */
@@ -528,6 +580,7 @@ int main(void)
     t_jitter();
     t_drift();
     t_slip();
+    t_sign_agreement();
     t_deterministic();
 
     printf("\n%s\n", fail ? "FAILED" : "all checks passed");
