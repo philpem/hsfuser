@@ -106,12 +106,14 @@ void drift_init(struct drift *d, int rate_hz, double ppm)
      * Cover DRIFT_HORIZON_S seconds of call so a long run cannot creep into
      * starvation partway through and quietly turn into a dropout test.
      *
-     * The cost is latency, since the buffer starts as silence -- 46 ms at 200
-     * ppm. Pure delay was measured separately and is harmless: 256 ms still
-     * trains to 33600, just more slowly.
+     * The cost is latency, since the buffer starts as silence.
+     * The lag is sized for DRIFT_MAXPPM whatever the actual offset, so that it
+     * is a CONSTANT across a sweep. Scaling it with ppm would vary latency and
+     * offset together, and any threshold found could then be either one.
+     * 212 ms for every run, and pure delay is known harmless to 256 ms.
      */
     unsigned long lag = DRIFT_TAPS * 2
-                      + (unsigned long)(fabs(ppm) * 1e-6 * rate_hz * DRIFT_HORIZON_S);
+                      + (unsigned long)(DRIFT_MAXPPM * 1e-6 * rate_hz * DRIFT_HORIZON_S);
     if (lag > DRIFT_BUF / 2) lag = DRIFT_BUF / 2;
     d->wr = lag;
     d->rd = 0.0;
@@ -121,6 +123,14 @@ void drift_init(struct drift *d, int rate_hz, double ppm)
 
 void drift_push(struct drift *d, const int16_t *in, int n)
 {
+    /*
+     * A negative offset consumes input slower than it arrives, so the gap
+     * grows and can in principle lap the buffer, overwriting samples the
+     * interpolator has not read. Sized not to within DRIFT_HORIZON_S, but
+     * counted so a run that exceeds it says so instead of quietly corrupting.
+     */
+    if ((double)d->wr - d->rd > DRIFT_BUF - DRIFT_TAPS - n) d->overrun++;
+
     for (int i = 0; i < n; i++) {
         d->buf[d->wr % DRIFT_BUF] = (double)in[i];
         d->wr++;
@@ -164,6 +174,10 @@ int drift_pull(struct drift *d, int16_t *out, int n)
 
 double drift_offset_samples(const struct drift *d)
 {
-    /* How far the resampled stream has slid against the input, in samples. */
-    return (double)d->wr - (double)d->prime - d->rd;
+    /*
+     * How far the resampled stream has slid against the input, in samples.
+     * (wr - prime) is the count pushed; rd is where reading has reached in
+     * that same timeline. Positive means the offset has run the output ahead.
+     */
+    return d->rd - (double)(d->wr - d->prime);
 }

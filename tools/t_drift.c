@@ -123,6 +123,20 @@ int main(void)
     }
     snprintf(buf, sizeof(buf), "(%lu starved samples)", d.starved);
     check("never starves over a 120 s call, -200..+200 ppm", d.starved == 0, buf);
+    snprintf(buf, sizeof(buf), "(%lu overruns)", d.overrun);
+    check("never overruns the buffer either", d.overrun == 0, buf);
+
+    /* The reported offset must match the requested rate. */
+    drift_init(&d, RATE, 200.0);
+    long pushed = 0;
+    for (int f = 0; f < RATE * 60 / 160; f++) {      /* 60 s */
+        drift_push(&d, in, 160); pushed += 160;
+        drift_pull(&d, out, 160);
+    }
+    double want_off = pushed * 200e-6, got_off = drift_offset_samples(&d);
+    snprintf(buf, sizeof(buf), "(%.1f samples, want %.1f)", got_off, want_off);
+    check("reported offset accumulates at the requested ppm",
+          fabs(got_off - want_off) < 0.05 * want_off, buf);
 
     /* Inactive at 0 ppm. */
     drift_init(&d, RATE, 0.0);

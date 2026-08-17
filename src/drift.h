@@ -8,6 +8,7 @@
 #define DRIFT_BETA   5.0    /* Kaiser beta; see build_table() */
 #define DRIFT_BUF    8192
 #define DRIFT_HORIZON_S 200  /* call length the headroom must cover */
+#define DRIFT_MAXPPM 1000.0  /* lag is sized for this REGARDLESS of actual ppm */
 
 struct drift {
     double   buf[DRIFT_BUF];
@@ -19,6 +20,7 @@ struct drift {
     int      active;
     unsigned long prime;
     unsigned long starved;
+    unsigned long overrun;
 };
 
 void   drift_init(struct drift *d, int rate_hz, double ppm);

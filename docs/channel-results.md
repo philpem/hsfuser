@@ -150,17 +150,17 @@ signs, since they are offset from each other rather than from a reference.
 
 | smooth offset | modulation | rx / tx | training |
 |---|---|---|---|
-| 10 ppm | V34 | 33600, 33600 | 22.6 s |
-| 50 ppm | V34 | 33600, 33600 | 28.2 s |
-| 100 ppm | V34 | 33600, 33600 | 22.9 s |
-| 200 ppm | V34 | 33600, 33600 | 23.7 s |
-| 500 ppm | V34 | 33600, 33600 | 25.7 s |
-| 700 ppm | V34 | 33600, 33600 | 26.9 s |
-| 800 ppm | — | **no connect** | — |
+| 10 ppm | V34 | 33600, 33600 | 28.9 s |
+| 50 ppm | V34 | 33600, 33600 | 33.0 s |
+| 100 ppm | V34 | 33600, 33600 | 51.3 s |
+| 200 ppm | V34 | 33600, 33600 | 46.2 s |
+| 500 ppm | V34 | 33600, 33600 | 28.5 s |
+| 700 ppm | V34 | 33600, 33600 | 28.5 / 28.9 / 46.8 s (3/3) |
+| 800 ppm | — | **2 of 3 no connect**, third 16800, 4800 | — |
 | 1000 ppm | — | **no connect** | — |
 
-**Full rate to 700 ppm, then a sharp cliff at 800.** Set against 10 ppm for the
-slip model, that is a factor of seventy — and it settles the question:
+**Full rate to 700 ppm, then a cliff at 800.** Set against 10 ppm for the slip
+model, that is a factor of seventy — and it settles the question:
 
 | | breaks at | vs. a ±100 ppm crystal pair |
 |---|---|---|
@@ -170,18 +170,29 @@ slip model, that is a factor of seventy — and it settles the question:
 **The offset was never the problem; the reconciliation method is.** This is
 what the hardware precedent predicts. Real modems ran on cheap crystals and
 V.34 worked, because a V.34 receiver recovers the far end's symbol clock from
-the signal and tracks it continuously — the standard only demands ±100 ppm of
-range, and this implementation delivers seven times that.
+the signal and tracks it continuously. 700 ppm is several times the worst
+offset a pair of consumer crystals produces.
 
-Two measurement bugs had to be removed before this was visible, and both made
-V.34 look like it failed at every offset. The interpolator originally cut off
-at 0.92 of Nyquist, which put −3.2 dB at 3400 Hz across V.34's own band; and
-the read pointer started level with the write pointer, so the last 48 samples
-of every 160-sample frame starved into silence. The first version of
-`t_drift.c` checked only a 1 kHz tone and caught neither, which is why it now
-asserts passband flatness to 3674 Hz and zero starved samples over a 120 s
-call. Pure delay was ruled out separately as a confound: 256 ms still trains to
-33600 (in 35.3 s).
+800 ppm is a genuine transition rather than a wall: one run in three still
+connected, but at 16800/4800 — timing recovery holding on by its fingertips.
+
+### How these were measured
+
+The boundary is only meaningful if offset is the sole variable, and two things
+had to be controlled for.
+
+*Repeats.* An earlier sweep had 100 ppm fail once and pass twice, so the rig
+does produce spurious training failures. Every figure at the boundary is
+therefore n=3: 700 ppm passed 3/3 at full rate, 800 ppm failed 2/3.
+
+*Latency.* `drift.c` primes its buffer with silence, so the lag is real added
+delay. Sizing that lag from the actual ppm — the obvious implementation —
+varies latency and offset **together**, and any threshold found could be
+either. The lag is therefore fixed at the `DRIFT_MAXPPM` worst case for every
+run: a constant 212 ms regardless of offset. Pure delay was separately
+confirmed harmless (0/32/128/256 ms all train to 33600, the last in 35.3 s),
+and the longer training times in the table above versus a clean run are that
+constant latency, not the offset.
 
 ### Consequence for RTP
 
@@ -198,7 +209,9 @@ degree:
 
 So the SIP endgame needs a proper ASRC in the receive path, clocked off the
 RTP timestamps. That is a well-understood component, and the margin measured
-here says it does not need to be a particularly good one.
+here says it does not need to be a particularly good one — though it does need
+to be *flat*. The first attempt at one here rolled off 3 dB at 3400 Hz and cost
+the entire connection, which is a sharper constraint than its ppm accuracy.
 
 ---
 
