@@ -314,3 +314,27 @@ echo at all (§11 of channel-results.md).
 To check a null is real rather than a blind spot, plant a known echo into the
 captured receive channel and re-analyse: on real bench audio it recovers 20, 30
 and 40 dB echoes to within 0.3 dB.
+
+---
+
+## 10. `sip answer` handles ONE call, then exits
+
+Measured: an answerer started with a 400 s budget took the first call, reported
+`CONNECT`, and exited. Three subsequent calls to it all gave `NO CARRIER` —
+because nothing was listening, not because the path failed.
+
+**This is the single most misleading behaviour on the bench**, because it looks
+exactly like an intermittent SIP path: the first call works, later ones fail,
+and the failure is at the far end where nothing obvious is wrong. An earlier
+run was read as "the live SIP path is flaky, 2 of 4 calls connect" and it was
+this instead.
+
+So: **restart the answering side before every call**, and if a batch of SIP
+calls degrades as it goes, check the answerer is still alive before believing
+anything about the channel:
+
+```sh
+pgrep -xc hsfsip        # 0 means your answerer is gone
+```
+
+Until it re-arms, any SIP measurement of more than one call is measuring this.
