@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-sweep.py - run many trials per channel condition and report a connect RATE.
+sweep.py - run many trials per channel condition and report a DISTRIBUTION.
 
 WHY THIS EXISTS. Every table in docs/channel-results.md before this was n=1: one
 call per condition, reported as if it were the condition's behaviour. That was
@@ -10,7 +10,9 @@ concrete failures came out of it -- a 100 ppm drift point that "failed" and then
 passed twice on repeat, and a claimed equivalence between jitter-discard and
 frame loss that reversed when run five times instead of once.
 
-So the unit of measurement here is a CONNECT RATE WITH AN INTERVAL, not a call.
+So the unit of measurement here is a DISTRIBUTION OVER MANY CHANNELS, not a
+call: a connect rate with a Wilson interval, and — usually the informative
+half — the median and quartiles of the negotiated line rate.
 
 Usage:
     tools/sweep.py [-n TRIALS] [-j JOBS] [-t TRAINWAIT] SPEC [SPEC ...]
@@ -83,11 +85,19 @@ def trial(env_extra, trainwait, timeout, seed):
                            timeout=timeout)
         out = p.stdout
     except subprocess.TimeoutExpired:
-        return {"ok": False, "rx": 0, "tx": 0, "mod": None, "secs": time.time() - t0}
+        # The driver did not even return. That is the RIG failing, not the
+        # channel -- worth separating, because a machine too loaded to keep up
+        # with real-time audio produces exactly this and it is indistinguishable
+        # from a bad channel in the pass/fail column.
+        return {"ok": False, "why": "timeout", "rx": 0, "tx": 0,
+                "mod": None, "secs": time.time() - t0}
     m = MRR.search(out)
     c = MCR.search(out)
+    ok = b"CONNECT" in out and m is not None
     return {
-        "ok": b"CONNECT" in out and m is not None,
+        "ok": ok,
+        "why": None if ok else ("no-pty" if b"found 0 PTYs" in out
+                                or b"found 1 PTYs" in out else "no-connect"),
         "rx": int(m.group(1)) if m else 0,
         "tx": int(m.group(2)) if m else 0,
         "mod": c.group(1).decode() if c else None,
@@ -120,8 +130,16 @@ def main():
 
     print(f"{a.trials} trials per condition, {a.jobs} concurrent, "
           f"{a.trainwait}s training timeout\n")
-    hdr = (f"{'condition':<26} {'connect':>9} {'95% CI':>13}  "
-           f"{'full 33600':>10}  rates seen")
+    # MEDIAN RATE, NOT PASS/FAIL, is the endpoint that resolves anything here.
+    #
+    # Above about 1% loss every arm still connects, so connect-rate saturates
+    # and the impairment shows up only in the negotiated rate. A binary throws
+    # away almost everything each trial reports: 7/20 vs 10/20 "at full rate"
+    # is unresolvable at this n, where the median of the actual rates uses the
+    # whole distribution. The worse DIRECTION is the one quoted, since a link
+    # is only as good as its slower half and +MRR shows the two separately.
+    hdr = (f"{'condition':<26} {'connect':>9} {'95% CI':>13} "
+           f"{'median':>8} {'p25-p75':>13}  rates seen")
     print(hdr)
     print("-" * len(hdr))
 
@@ -133,20 +151,29 @@ def main():
                                               a.seed0 + i),
                               range(a.trials)))
         ok = sum(1 for r in res if r["ok"])
-        full = sum(1 for r in res if r["rx"] == 33600 and r["tx"] == 33600)
         lo, hi = wilson(ok, a.trials)
+        # Rate quantiles over CONNECTED trials only: a trial that never
+        # connected has no rate, and scoring it 0 would mix rig failures into
+        # a channel measurement.
+        rates = sorted(min(r["rx"], r["tx"]) for r in res if r["ok"])
+        def q(p):
+            if not rates:
+                return 0
+            return rates[min(len(rates) - 1, int(p * len(rates)))]
+        med, p25, p75 = q(0.50), q(0.25), q(0.75)
         dist = collections.Counter(
-            f"{r['rx']}/{r['tx']}" if r["ok"] else "fail" for r in res)
+            f"{r['rx']}/{r['tx']}" if r["ok"] else r["why"] for r in res)
         seen = " ".join(f"{k}x{v}" for k, v in dist.most_common(4))
         print(f"{label:<26} {ok:>4}/{a.trials:<4} "
-              f"{100*lo:>5.0f}-{100*hi:<5.0f}% {full:>7}/{a.trials:<3}  {seen}")
-        rows.append((label, ok, full, lo, hi, dist))
+              f"{100*lo:>5.0f}-{100*hi:<5.0f}% {med:>8} "
+              f"{p25:>6}-{p75:<6}  {seen}")
+        rows.append((label, ok, med, lo, hi, dist))
 
     if a.out:
         with open(a.out, "w") as f:
-            for label, ok, full, lo, hi, dist in rows:
+            for label, ok, med, lo, hi, dist in rows:
                 f.write(f"{label}\t{ok}/{a.trials}\t{100*lo:.1f}-{100*hi:.1f}\t"
-                        f"full={full}\t{dict(dist)}\n")
+                        f"median={med}\t{dict(dist)}\n")
         print(f"\nwritten to {a.out}")
     return 0
 
