@@ -57,12 +57,25 @@ def wilson(k, n, z=1.96):
     return (max(0.0, c - h), min(1.0, c + h))
 
 
-def trial(env_extra, trainwait, timeout):
+def trial(env_extra, trainwait, timeout, seed):
     env = dict(os.environ)
     env.update(env_extra)
     env["HSF_TRAINWAIT"] = str(trainwait)
     env.setdefault("HSF_WIRE", "dmframe")
     env.pop("HSF_SCR", None)          # would collide between parallel runs
+    # A DIFFERENT CHANNEL REALIZATION PER TRIAL, and this is not a detail.
+    #
+    # CHAN_SEED defaults to 12345, so without this every trial of a condition
+    # replays the IDENTICAL drop sequence -- twenty runs against one particular
+    # realization, not twenty samples of the impairment. That produced a real
+    # false result: jitter-discard and plain loss at the same 1.82% rate came
+    # out 5/20 and 20/20, which looked like a large effect and was mostly the
+    # two mechanisms drawing from opposite tails of one fixed stream, so each
+    # got a different single realization and then repeated it.
+    #
+    # Both directions still share the seed WITHIN a trial, which is
+    # chanshim.py's convention -- the two directions are one channel.
+    env.setdefault("CHAN_SEED", str(seed))
     t0 = time.time()
     try:
         p = subprocess.run([sys.executable, DRIVER], env=env,
@@ -88,6 +101,10 @@ def main():
     ap.add_argument("-j", "--jobs", type=int, default=max(1, os.cpu_count() // 4))
     ap.add_argument("-t", "--trainwait", type=int, default=90)
     ap.add_argument("-o", "--out", default=None)
+    ap.add_argument("--seed0", type=int, default=1000,
+                    help="first CHAN_SEED; trial i uses seed0+i. The same "
+                         "seeds are reused across conditions, so conditions "
+                         "are compared against the same set of channels.")
     ap.add_argument("specs", nargs="+")
     a = ap.parse_args()
 
@@ -111,8 +128,9 @@ def main():
     rows = []
     for label, env in conds:
         with concurrent.futures.ThreadPoolExecutor(max_workers=a.jobs) as ex:
-            res = list(ex.map(lambda _: trial(env, a.trainwait,
-                                              a.trainwait + 80),
+            res = list(ex.map(lambda i: trial(env, a.trainwait,
+                                              a.trainwait + 80,
+                                              a.seed0 + i),
                               range(a.trials)))
         ok = sum(1 for r in res if r["ok"])
         full = sum(1 for r in res if r["rx"] == 33600 and r["tx"] == 33600)
