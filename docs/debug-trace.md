@@ -790,7 +790,7 @@ So the table has **54 entries covering `C` (0x43) to `x` (0x78)** — and only
 | `0x32b8` | `%d` | 1 slot, `int` | 1 | `"%d"` |
 | `0x32c6` | `%x` | 1 slot, `unsigned` | 1 | `"%x"` |
 | `0x3301` | `%e` `%f` `%g` | **8 bytes, `double`** | **2** | narrowed to `float`, then `FormatFloat(char *, float)` |
-| `0x3344` | `%C` | 1 slot, `float *` | 1 | **complex**: `(p)[0]`, `(p)[1]` joined by `" + j "` |
+| `0x3344` | `%C` | 1 slot, `float *` | **2** (see §9.9.0) | **complex**: `(p)[0]`, `(p)[1]`, joined by `" + j "` or `" - j "` by the sign of the imaginary part |
 | `0x3421` | the other 46 | none | **0** | nothing at all — no output, cursor not advanced |
 
 Three things in that table matter more than the rest.
@@ -812,6 +812,59 @@ otherwise every trace line containing an unhandled `%` changes.
 `float` into text, and it is the innocent party of §9.1: it is handed ±∞ or NaN
 and faithfully reports x87's integer-indefinite result.
 
+### 9.9.0 Correction: `%C` advances **two** slots, and has a latent bug of its own
+
+The table above says `%C` consumes one slot. That is what it *reads*, but not
+what it does to the cursor. `Format` modifies `%edi` in exactly four places:
+
+```
+324f: mov  $0x1,%edi     ; init -- slot 0 is the format string
+32f0: inc  %edi          ; %c %d %s %x  -> +1
+3331: add  $0x2,%edi     ; %e %f %g     -> +2
+3360: inc  %edi          ; %C, before the call ...
+33e4: inc  %edi          ; %C, again at the end -> +2 TOTAL
+```
+
+Both `%C` increments are on the same straight-line path — the branch at `0x3376`
+(sign of the imaginary part) rejoins at `0x33a7` and falls through to `0x33e4` —
+so **`%C` reads one slot and advances two**. Verified against a live call site,
+which pushes exactly one:
+
+```
+15001: push %eax          ; ONE slot: the float *
+15002: push $0x483c       ; "h1 = %C"
+15007: push %ebx          ; this
+15008: call Format
+```
+
+So `%C` is itself mis-specified in the shipped code. It is invisible only
+because of how it is used: the three live format strings are `h1 = %C`,
+`h2 = %C` and `h3 = %C`, each with a **single** conversion at the end of the
+string, so there is nothing after it to misread. The one string that would have
+exposed it — `H1= %C, H2= %C, H3= %C` — is in `.rodata` with **zero**
+references. Dead data; presumably it broke and was replaced by the three
+single-value strings.
+
+**This does not overturn §9.4.** A caller that hands a `float *` to `%f` still
+pushes one slot while `Format` consumes two, so everything after it on that line
+is still read from the wrong place. The desync is real. What changes is the
+explanation: the mismatch is not "`%C` advances one, `%f` advances two", it is
+"the *caller* pushed one and `Format` consumed two", which is true of `%C` as
+well and simply never observable there.
+
+**Consequence for the fix, and a decision that must not go unrecorded.** When
+the pointer form is detected at `%e`/`%f`/`%g`, the shim advances **one** slot,
+not two. That is deliberately *not* what `%C` does. Advancing one consumes
+exactly what the caller pushed and therefore repairs the rest of the line, which
+is the entire point; mimicking `%C` would faithfully reproduce a latent bug that
+only escapes notice because no live format string is shaped to reveal it. The
+shim is bug-compatible with the vendor everywhere it is observable, and
+deliberately not bug-compatible here, where the observable consequence is the
+thing being fixed.
+
+Likewise `%C` itself is left advancing two, exactly as shipped. Changing it
+would alter no output today and would be a change made on speculation.
+
 ### 9.9.1 What a shim must therefore reproduce
 
 Six conversions, one swallow, and two cursor rules — a much smaller surface than
@@ -819,7 +872,8 @@ Six conversions, one swallow, and two cursor rules — a much smaller surface th
 
 - `%c` `%d` `%x` `%s` — one slot each, exactly as C would.
 - `%e` `%f` `%g` — **two** slots, value narrowed to `float` before printing.
-- `%C` — **one** slot, dereference two floats, join with `" + j "`.
+- `%C` — reads one slot, dereferences two floats, joins with `" + j "` or
+  `" - j "` by the sign of the imaginary part, and advances **two** (§9.9.0).
 - anything else in `C`–`x`, and anything outside it — emit nothing, consume
   nothing.
 
