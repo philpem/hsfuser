@@ -34,6 +34,7 @@
 #include "g711.h"
 #include "impair.h"
 #include "linemodel.h"
+#include "drift.h"
 #include "exchange.h"
 
 #define NLINES 2
@@ -125,6 +126,15 @@ static struct impair *imp[NLINES];
  * picks up noise on the way, and is then companded by the exchange.
  */
 static struct linemodel *lmod[NLINES];
+
+/*
+ * Smooth clock offset, CHAN_SMOOTH_PPM -- as opposed to impair.c's
+ * CHAN_DRIFT_PPM, which slips whole samples. Two endpoints with their own
+ * crystals differ continuously, and a receiver that resamples properly sees a
+ * frequency offset with no phase jumps. Which of the two an RTP path behaves
+ * like is the question that decides whether V.34 can cross it.
+ */
+static struct drift *dr[NLINES];
 static struct dmframe enc[NLINES], dec[NLINES];
 static unsigned long dm_frames;
 
@@ -266,6 +276,16 @@ static int exchange_run_frames(void)
         if (!imp[i]) { fprintf(stderr, "[exchange] out of memory\n"); return 1; }
         impair_init(imp[i], DMF_RATE_8K);
         impair_env(imp[i], "CHAN_");
+        if (getenv("CHAN_SMOOTH_PPM")) {
+            dr[i] = calloc(1, sizeof(struct drift));
+            if (!dr[i]) { fprintf(stderr, "[exchange] out of memory\n"); return 1; }
+            /* Opposite signs: the two ends are offset from each other, not
+             * both from some absolute reference. */
+            double ppm = atof(getenv("CHAN_SMOOTH_PPM")) * (i ? -1.0 : 1.0);
+            drift_init(dr[i], DMF_RATE_8K, ppm);
+            if (i == 0)
+                printf("[exchange] smooth clock offset: +/-%.1f ppm\n", fabs(ppm));
+        }
         if (getenv("CHAN_LINE")) {
             lmod[i] = calloc(1, sizeof(struct linemodel));
             if (!lmod[i]) { fprintf(stderr, "[exchange] out of memory\n"); return 1; }
@@ -354,6 +374,10 @@ static int exchange_run_frames(void)
                      * path costs latency even with every impairment off. */
                     if (lmod[peer])
                         linemodel_process(lmod[peer], rxp, DMF_FRAME_8K);
+                    if (dr[peer]) {
+                        drift_push(dr[peer], rxp, DMF_FRAME_8K);
+                        drift_pull(dr[peer], rxp, DMF_FRAME_8K);
+                    }
                     if (impair_active(imp[peer]))
                         impair_process(imp[peer], rxp, DMF_FRAME_8K);
                     if (compand)

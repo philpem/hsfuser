@@ -77,11 +77,12 @@ gcc $CFLAGS -c "$TOP/src/dmframe.c"  -o "$OBJ/dmframe.o"
 gcc $CFLAGS -c "$TOP/src/g711.c"    -o "$OBJ/g711.o"
 gcc $CFLAGS -c "$TOP/src/impair.c"  -o "$OBJ/impair.o"
 gcc $CFLAGS -c "$TOP/src/linemodel.c" -o "$OBJ/linemodel.o"
+gcc $CFLAGS -c "$TOP/src/drift.c"   -o "$OBJ/drift.o"
 gcc $CFLAGS -c "$TOP/src/main.c"   -o "$OBJ/main.o"
 
 echo "== linking =="
 gcc -m32 -g -no-pie -o "$TOP/build/hsfuser" \
-    "$OBJ/main.o" "$OBJ/kstubs.o" "$OBJ/hwloop.o" "$OBJ/pair.o" "$OBJ/pty.o" "$OBJ/link.o" "$OBJ/modemlink.o" "$OBJ/exchange.o" "$OBJ/dmframe.o" "$OBJ/resample.o" "$OBJ/g711.o" "$OBJ/impair.o" "$OBJ/linemodel.o" \
+    "$OBJ/main.o" "$OBJ/kstubs.o" "$OBJ/hwloop.o" "$OBJ/pair.o" "$OBJ/pty.o" "$OBJ/link.o" "$OBJ/modemlink.o" "$OBJ/exchange.o" "$OBJ/dmframe.o" "$OBJ/resample.o" "$OBJ/g711.o" "$OBJ/impair.o" "$OBJ/linemodel.o" "$OBJ/drift.o" \
     $(for m in $MODULES; do echo "$OBJ/$m.o"; done) \
     -Wl,--no-as-needed -lm -lpthread
 
@@ -93,5 +94,6 @@ gcc -m32 -O2 -o "$TOP/build/t_dmframe"  "$TOP/tools/t_dmframe.c" \
 gcc -m32 -O2 -o "$TOP/build/t_g711" "$TOP/tools/t_g711.c" "$TOP/src/g711.c" -lm
 gcc -m32 -O2 -o "$TOP/build/t_impair" "$TOP/tools/t_impair.c" "$TOP/src/impair.c" -lm
 gcc -m32 -O2 -o "$TOP/build/t_linemodel" "$TOP/tools/t_linemodel.c" "$TOP/src/linemodel.c" -lm
+gcc -m32 -O2 -o "$TOP/build/t_drift" "$TOP/tools/t_drift.c" "$TOP/src/drift.c" -lm
 
 echo "== done: $TOP/build/hsfuser =="
