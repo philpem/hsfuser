@@ -36,14 +36,28 @@ HEXY = re.compile(r"0x[0-9a-fA-F]+|\b[0-9a-fA-F]{8,}\b")
 # Node names carry an instance id straight after the class name, with no word
 # boundary between them -- ToneDetector1887961827. These vary per run and are
 # the single largest source of apparent difference if left alone.
-NODEID = re.compile(r"(?<=[A-Za-z])\d{4,}")
+# The minus matters: these ids are pointer-derived and can come out signed, so
+# the same node renders as ToneDetector123... in one build and ToneDetector-123...
+# in another. Without the optional sign the two normalise down different paths
+# (one via the hex rule, one via the number rule) and every template involving a
+# node fails to match, which silently reports zero recovered lines.
+NODEID = re.compile(r"(?<=[A-Za-z])-?\d{4,}")
 TIME = re.compile(r"\b\d{2}:\d{2}:\d{2}(\.\d+)?\b")
 NUM = re.compile(r"-?-?\d+\.\d+|-?\b\d+\b")
 
 
+# The broken rendering must collapse to the SAME token a good value does, or a
+# recovered line looks like two unrelated templates -- one "only in before", one
+# "only in after" -- and the recovery count comes out zero while the trace
+# plainly improved. The template says WHERE a number is; the saw_int_min flag
+# says whether it printed. Keeping those separate is the whole design.
+INTMIN_RE = re.compile(r"-?-2147483648\.-2147483648")
+
+
 def template(line):
     """A line with everything run-varying removed."""
-    s = TIME.sub("", line)
+    s = INTMIN_RE.sub("N", line)
+    s = TIME.sub("", s)
     s = NODEID.sub("N", s)
     s = HEXY.sub("HEX", s)
     s = NUM.sub("N", s)
