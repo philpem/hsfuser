@@ -1,2 +1,6 @@
 build/
 *.o
+
+# pjproject build artefacts and the config_site.h we copy in
+third_party/pjproject/.hsfsip-configured
+third_party/pjproject/pjlib/include/pj/config_site.h
