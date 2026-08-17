@@ -141,25 +141,69 @@ point at which a slip becomes *likely to land inside the training window*.
 100 ppm, with ~18 slips during training, it still connects but collapses to
 4800.
 
+## 5. Smooth clock offset — the same drift done properly
+
+`CHAN_SMOOTH_PPM` (`drift.c`) models the offset as it physically is: the stream
+resampled at 1 + ppm/1e6 through a 48-tap Kaiser-windowed sinc, so the sampling
+instants slide continuously and nothing ever jumps. The two ends get opposite
+signs, since they are offset from each other rather than from a reference.
+
+| smooth offset | modulation | rx / tx | training |
+|---|---|---|---|
+| 10 ppm | V34 | 33600, 33600 | 22.6 s |
+| 50 ppm | V34 | 33600, 33600 | 28.2 s |
+| 100 ppm | V34 | 33600, 33600 | 22.9 s |
+| 200 ppm | V34 | 33600, 33600 | 23.7 s |
+| 500 ppm | V34 | 33600, 33600 | 25.7 s |
+| 700 ppm | V34 | 33600, 33600 | 26.9 s |
+| 800 ppm | — | **no connect** | — |
+| 1000 ppm | — | **no connect** | — |
+
+**Full rate to 700 ppm, then a sharp cliff at 800.** Set against 10 ppm for the
+slip model, that is a factor of seventy — and it settles the question:
+
+| | breaks at | vs. a ±100 ppm crystal pair |
+|---|---|---|
+| whole-sample slip | 10 ppm | fails by 20× |
+| smooth resampling | 800 ppm | passes with 3.5× margin |
+
+**The offset was never the problem; the reconciliation method is.** This is
+what the hardware precedent predicts. Real modems ran on cheap crystals and
+V.34 worked, because a V.34 receiver recovers the far end's symbol clock from
+the signal and tracks it continuously — the standard only demands ±100 ppm of
+range, and this implementation delivers seven times that.
+
+Two measurement bugs had to be removed before this was visible, and both made
+V.34 look like it failed at every offset. The interpolator originally cut off
+at 0.92 of Nyquist, which put −3.2 dB at 3400 Hz across V.34's own band; and
+the read pointer started level with the write pointer, so the last 48 samples
+of every 160-sample frame starved into silence. The first version of
+`t_drift.c` checked only a 1 kHz tone and caught neither, which is why it now
+asserts passband flatness to 3674 Hz and zero starved samples over a 120 s
+call. Pure delay was ruled out separately as a confound: 256 ms still trains to
+33600 (in 35.3 s).
+
 ### Consequence for RTP
 
-An RTP path that reconciles endpoint clock offset by **dropping or duplicating
-samples will not carry V.34**, at any plausible offset: consumer crystals are
-±20–100 ppm, and two independent endpoints can differ by more than 200 ppm,
-which is a slip every few hundred milliseconds.
+**V.34 over RTP is viable, but only with an asynchronous sample-rate
+converter.** The two reconciliation strategies are not merely different in
+degree:
 
-A path that reconciles it by **resampling smoothly** may well be fine — V.34
-tracks a frequency offset by design. That case is **not tested here**, and
-testing it needs a drift model that interpolates rather than slips. It is the
-single most valuable thing left to measure, because it decides whether the SIP
-endgame needs an asynchronous sample-rate converter or is simply not viable.
+- A path that drops or duplicates samples **will not carry V.34** at any
+  plausible offset. Consumer crystals are ±20–100 ppm and two endpoints can
+  differ by over 200 ppm — a slip every few hundred milliseconds, where a
+  *single* slip during negotiation is enough to break training.
+- A path that **resamples smoothly** carries it at full rate with room to
+  spare, tolerating several times the worst offset real hardware produces.
+
+So the SIP endgame needs a proper ASRC in the receive path, clocked off the
+RTP timestamps. That is a well-understood component, and the margin measured
+here says it does not need to be a particularly good one.
 
 ---
 
 ## What is not modelled
 
-- **Smooth clock offset**, as opposed to the whole-sample slip measured above.
-  This is the important gap; see §4.
 - **Real network transport.** Both modems run on one machine over socketpairs,
   so there is no genuine two-oscillator drift, only the modelled kind.
 - **Second and subsequent calls** in one process lifetime.
@@ -173,7 +217,9 @@ CHAN_LINE=1 CHAN_TILT=-6 CHAN_SNR=36 HSF_COMPAND=alaw \
 
 Environment: `CHAN_*` follow chanshim.py's vocabulary (`SNR`, `TILT`, `LOSS`,
 `DELAY_MS`, `JITTER_MS`, `DRIFT_PPM`, `SLIP`, `SEED`), plus `CHAN_LINE` to
-enable the VG204 response. `HSF_COMPAND=alaw|ulaw`, `HSF_WIRE=dmframe`,
+enable the VG204 response and `CHAN_SMOOTH_PPM` for smooth clock offset
+(`CHAN_DRIFT_PPM` remains the whole-sample slip model; they are deliberately
+separate so the two can be compared). `HSF_COMPAND=alaw|ulaw`, `HSF_WIRE=dmframe`,
 `HSF_TRAINWAIT=<s>`, `HSF_THROUGHPUT=1`.
 
 **Always drive through `tools/exchangetest.py`.** Running `hsfuser exchange`
