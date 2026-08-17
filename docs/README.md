@@ -137,3 +137,6 @@ Useful environment variables: `HSF_TRACE=1` (backend tracing),
 
 Requires a 32-bit toolchain. The driver objects themselves are not in this
 repository; point `DRV` at your own copy.
+- [pjsip-backend.md](pjsip-backend.md) — using d-modem's PJSUA client as the
+  SIP/RTP front end: the socket_frame bridge, the SIP_INFO control protocol,
+  and the live bench's dial allow-list.
