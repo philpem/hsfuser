@@ -143,6 +143,12 @@ Useful environment variables: `HSF_TRACE=1` (backend tracing),
 `HSF_SCR=<path>` (driver SCR trace), `HSF_ROUNDS=<n>` (training rounds),
 `HSF_RINGQ=<n>` (ring quantum override), `HSFUSER_ROOT=<dir>` (file sandbox).
 
+One build-time variable: `HSF_FPU_STUB=emms|ret|fninit|save` picks what
+`depriv.py` puts in place of `OSFloatPrefix`/`OSFloatSuffix` (default `emms`;
+`save` is a faithful `fnsave`/`frstor` pair). It exists so that "the FPU stubs
+are not the cause of *X*" stays a test rather than a memory — `debug-trace.md`
+§9.6. The choice is printed on every build.
+
 Requires a 32-bit toolchain. The driver objects themselves are not in this
 repository; point `DRV` at your own copy.
 - [pjsip-backend.md](pjsip-backend.md) — using d-modem's PJSUA client as the
