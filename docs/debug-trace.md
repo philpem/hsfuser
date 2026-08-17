@@ -763,7 +763,72 @@ are stack leftovers rather than values. Any fix must correct the cursor, not
 just the one conversion — fixing only the printed number would leave the rest of
 the line quietly wrong, which is worse than leaving it obviously wrong.
 
-### 9.9 What this looked like in 2000 — inferred
+### 9.9 The complete format language
+
+Derived before writing any shim, because a shim that gets one specifier wrong
+silently rewrites unrelated trace lines. Worth having on its own even if no
+shim is ever built.
+
+**Dispatch** (`Format__7CDbgScrPce`, `.text+0x3220`, 562 bytes):
+
+```
+3279: mov  (%esi,%edx,1),%al   ; the character after '%'
+327c: add  $0xbd,%al           ; -= 0x43
+327e: movsbl %al,%edx
+3281: cmp  $0x35,%edx          ; 53
+3284: ja   3421                ; UNSIGNED, so anything below 'C' lands here too
+328a: jmp  *0x61c(,%edx,4)     ; table in .rodata, not .text
+```
+
+So the table has **54 entries covering `C` (0x43) to `x` (0x78)** — and only
+**seven distinct targets**. The language is far smaller than 54 suggests:
+
+| target | specifiers | argument | slots | emits |
+|---|---|---|---|---|
+| `0x3291` | `%c` | 1 slot, read as **signed byte** (`movsbl`) | 1 | `"%c"` |
+| `0x32a0` | `%s` | 1 slot, `char *` | 1 | bounded copy, limit **400** bytes |
+| `0x32b8` | `%d` | 1 slot, `int` | 1 | `"%d"` |
+| `0x32c6` | `%x` | 1 slot, `unsigned` | 1 | `"%x"` |
+| `0x3301` | `%e` `%f` `%g` | **8 bytes, `double`** | **2** | narrowed to `float`, then `FormatFloat(char *, float)` |
+| `0x3344` | `%C` | 1 slot, `float *` | 1 | **complex**: `(p)[0]`, `(p)[1]` joined by `" + j "` |
+| `0x3421` | the other 46 | none | **0** | nothing at all — no output, cursor not advanced |
+
+Three things in that table matter more than the rest.
+
+**`%e`, `%f` and `%g` are the same handler.** There is no exponent-vs-general
+distinction; all three take a `double` and consume two slots.
+
+**`%C` is a complex number**, printed as `a + j b`. That is what makes the bug in
+§9.2 so easy to commit: a complex value *is* a `float *`, so in code full of
+constellation points and equaliser taps, handing one to `%f` instead of `%C` is
+a one-character slip. The two specifiers differ in argument size *and* in cursor
+advance, which is why the damage runs past the conversion itself.
+
+**An unknown specifier is silently dropped** and does *not* advance the cursor.
+So a shim must reproduce the swallow, not fall back on printing the character —
+otherwise every trace line containing an unhandled `%` changes.
+
+`FormatFloat__FPcf` (`.text+0x3204`, LOCAL, 25 bytes) is the leaf that turns a
+`float` into text, and it is the innocent party of §9.1: it is handed ±∞ or NaN
+and faithfully reports x87's integer-indefinite result.
+
+### 9.9.1 What a shim must therefore reproduce
+
+Six conversions, one swallow, and two cursor rules — a much smaller surface than
+"54 entries" implied, and the reason the shim now looks tractable:
+
+- `%c` `%d` `%x` `%s` — one slot each, exactly as C would.
+- `%e` `%f` `%g` — **two** slots, value narrowed to `float` before printing.
+- `%C` — **one** slot, dereference two floats, join with `" + j "`.
+- anything else in `C`–`x`, and anything outside it — emit nothing, consume
+  nothing.
+
+The fix itself is then a single added rule: at `%e`/`%f`/`%g`, if the 8 bytes do
+not look like a float-promoted `double` (§9.8's exponent test), treat the slot as
+the `%C` argument form — dereference it, print the value, and advance **one**
+slot rather than two.
+
+### 9.10 What this looked like in 2000 — inferred
 
 On the hardware this shipped for, the same call sites read the same pointer
 pairs, but the pointers were Linux 2.2 kernel addresses. A high dword of
