@@ -37,17 +37,20 @@ attributes one device's results to another.
 The setup notes flag that the cross-operator path **may apply G.711 A-law/μ-law
 transforms**, and asks for that to be modelled.
 
-This matters more than plain companding does. §1 measured a *single* A-law pass
-as free — its ~38 dB SNR is comfortably more than 33600 needs. But a transform
-between codecs is a **tandem** operation: decode from A-law, re-encode to μ-law,
-and the two companding laws have different segment boundaries, so the second
-quantisation does not land on the first's levels. The error compounds rather
-than repeating, and a path that crosses operators twice (out and back) may do it
-more than once.
+**Now measured — see §1 of [channel-results.md](channel-results.md).** A single
+A-law pass is free, and a second pass through the *same* law is bit-identical.
+A transform *between* laws costs about **4 dB** (37.5 → 33.5 at −13 dBFS),
+because the two curves do not share decision levels.
 
-`src/g711.c` already has both codecs, so this is cheap to model and is worth
-doing *before* the live call rather than after: it turns "the cross-operator
-line was bad" into a prediction that can be confirmed or refuted.
+The result that matters is the one that contradicted the guess: **it does not
+compound.** Four transforms measure the same as one, so a multi-hop route that
+transcodes repeatedly is no worse than one that does it once.
+
+**So the prediction is: about one rate step, not a failure.** 33.5 dB sits right
+on the boundary §2 measured (full 33600 at 36 dB, 33600/31200 at 33 dB). If the
+cross-operator trunk does markedly worse than one step, transcoding is not the
+explanation and something else is wrong — which is the whole point of having a
+prediction before dialling.
 
 ## Order of work
 

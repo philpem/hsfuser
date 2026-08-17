@@ -7,6 +7,7 @@
  * companding is used on a telephone trunk.
  */
 #include <math.h>
+#include <string.h>
 #include <stdio.h>
 #include "../src/g711.h"
 
@@ -86,6 +87,71 @@ int main(void)
              nbad, nbad == 1 ? "" : "es", bad_code);
     check("mu-law stable except the negative-zero alias",
           nbad == 1 && bad_code == 0x7F, buf);
+    /* ------------------------------------------------------------------
+     * TANDEM TRANSCODING -- what a call crossing operators actually meets.
+     *
+     * The bench's cross-operator trunk is suspected of applying a G.711
+     * transform (see docs/bench-matrix.md). A transform between LAWS is not
+     * the same as a second pass through the same law, because A-law and mu-law
+     * do not share decision levels.
+     * ------------------------------------------------------------------ */
+    {
+        enum { TN = 40000 };
+        static int16_t ref[TN], t1[TN], t2[TN];
+        unsigned long long seed = 12345;
+        char tb[96];
+
+        /* Many tones across the band rather than one sine: companding error
+         * depends on the amplitude distribution, and a single sine sits near
+         * its extremes far more than a modulated carrier does. */
+        for (int i = 0; i < TN; i++) {
+            double v = 0;
+            for (int k = 1; k <= 12; k++) {
+                seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+                double ph = (double)((seed >> 33) & 0xFFFF) / 65536.0 * 2 * M_PI;
+                v += sin(2 * M_PI * (300.0 + k * 280.0) * i / 8000.0 + ph);
+            }
+            ref[i] = (int16_t)(v * 2200.0);
+        }
+
+        /* A second pass through the SAME law is exactly idempotent: the
+         * samples already sit on that law's grid. */
+        memcpy(t1, ref, sizeof ref); g711_transcode(t1, TN, "a");
+        memcpy(t2, ref, sizeof ref); g711_transcode(t2, TN, "aa");
+        check("a second A-law pass changes nothing at all",
+              memcmp(t1, t2, sizeof t1) == 0, "");
+        memcpy(t1, ref, sizeof ref); g711_transcode(t1, TN, "u");
+        memcpy(t2, ref, sizeof ref); g711_transcode(t2, TN, "uu");
+        check("a second mu-law pass changes nothing at all",
+              memcmp(t1, t2, sizeof t1) == 0, "");
+
+        /* A cross-law transform costs real SNR, unlike the above. */
+        memcpy(t1, ref, sizeof ref); g711_transcode(t1, TN, "a");
+        double one = g711_snr_db(ref, t1, TN);
+        memcpy(t2, ref, sizeof ref); g711_transcode(t2, TN, "au");
+        double xf = g711_snr_db(ref, t2, TN);
+        snprintf(tb, sizeof(tb), "(%.1f dB -> %.1f dB, cost %.1f)",
+                 one, xf, one - xf);
+        check("an A->mu transform costs measurable SNR", one - xf > 1.0, tb);
+
+        /*
+         * BUT IT DOES NOT ACCUMULATE, which was the opposite of what we
+         * assumed. After the first transform the samples sit where the two
+         * grids nearly agree, so further transforms move them very little.
+         * A path crossing operators repeatedly is therefore no worse than one
+         * doing it once -- worth knowing before blaming a multi-hop route.
+         */
+        memcpy(t2, ref, sizeof ref); g711_transcode(t2, TN, "auau");
+        double xf4 = g711_snr_db(ref, t2, TN);
+        snprintf(tb, sizeof(tb), "(one %.1f dB, four %.1f dB)", xf, xf4);
+        check("further transforms cost essentially nothing more",
+              fabs(xf - xf4) < 0.5, tb);
+
+        /* Still comfortably above the noise floor V.34 needs for 33600. */
+        snprintf(tb, sizeof(tb), "(worst case %.1f dB)", xf);
+        check("even the transformed path stays above 30 dB", xf > 30.0, tb);
+    }
+
 
     printf("\n%s\n", fail ? "FAILED" : "all checks passed");
     return fail;

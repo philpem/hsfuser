@@ -19,6 +19,8 @@
  * cleverer: this is a reference codec and any deviation would be a bug that
  * looks like line noise.
  */
+#include <math.h>
+
 #include "g711.h"
 
 #define SIGN_BIT   0x80
@@ -116,4 +118,33 @@ void g711_roundtrip(int16_t *buf, int n, int law)
         for (int i = 0; i < n; i++)
             buf[i] = g711_ulaw_decode(g711_ulaw_encode(buf[i]));
     }
+}
+
+void g711_transcode(int16_t *buf, int n, const char *chain)
+{
+    const char *p;
+
+    if (!chain) return;
+    for (p = chain; *p; p++) {
+        switch (*p) {
+        case 'a': case 'A': g711_roundtrip(buf, n, G711_ALAW); break;
+        case 'u': case 'U': g711_roundtrip(buf, n, G711_ULAW); break;
+        default: break;               /* ignore separators, e.g. "a-u-a" */
+        }
+    }
+}
+
+double g711_snr_db(const int16_t *ref, const int16_t *test, int n)
+{
+    double sig = 0.0, err = 0.0;
+    int i;
+
+    for (i = 0; i < n; i++) {
+        double r = (double)ref[i], e = (double)test[i] - r;
+        sig += r * r;
+        err += e * e;
+    }
+    if (err <= 0.0) return 999.0;      /* bit-identical */
+    if (sig <= 0.0) return -999.0;
+    return 10.0 * log10(sig / err);
 }

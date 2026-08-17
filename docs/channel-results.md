@@ -33,6 +33,44 @@ CONNECT 33600
 A-law's ~38 dB SNR is comfortably more than 33600 needs, so companding on its
 own is free. **The codec is not the obstacle for SIP.**
 
+### Tandem transcoding — when the path crosses operators
+
+A single pass is free; a **transform between laws** is not, because A-law's
+13-segment curve and μ-law's 15-segment curve do not share decision levels.
+Measured on a 12-tone excitation across the band (a single sine sits near its
+extremes far more than a modulated carrier does, and companding error depends
+on the amplitude distribution):
+
+| chain | −13 dBFS | −25 dBFS | −37 dBFS |
+|---|---|---|---|
+| A-law, one pass | 37.5 dB | 37.5 dB | 35.8 dB |
+| **A-law twice** (same law) | 37.5 dB | 37.5 dB | 35.8 dB |
+| **A → μ**, one transform | **33.5 dB** | 36.3 dB | 33.6 dB |
+| A → μ → A, out and back | 36.1 dB | 36.4 dB | 33.7 dB |
+| A → μ → A → μ | **33.5 dB** | 36.3 dB | 33.6 dB |
+
+Three results, one of which contradicts what we assumed going in:
+
+1. **A second pass through the same law changes nothing at all** — not
+   approximately, but bit-identically, because the samples already sit on that
+   law's grid. `t_g711.c` asserts this with `memcmp`.
+2. **One cross-law transform costs about 4 dB** at −13 dBFS, 37.5 → 33.5.
+3. **Further transforms cost essentially nothing more.** Four transforms
+   measure the same as one. We had assumed the error would *compound* with each
+   hop; it does not. After the first transform the samples sit where the two
+   grids nearly agree, and subsequent transforms barely move them.
+
+That third point is the useful one: **a multi-hop route that transcodes
+repeatedly is no worse than one that does it once**, so a poor result on such a
+path should not be blamed on hop count.
+
+**Prediction for the cross-operator trunk.** 33.5 dB is not fatal but it is not
+free either. §2 measured full 33600 at 36 dB SNR and 33600/31200 at 33 dB, so a
+transcoding path lands right on that boundary and should be expected to cost
+**about one rate step**, not the connection. If the measured trunk does much
+worse than that, transcoding is not the explanation and something else is
+wrong — which is exactly the sort of thing having a prediction is for.
+
 ## 2. Noise alone
 
 | SNR | modulation | rx / tx |
