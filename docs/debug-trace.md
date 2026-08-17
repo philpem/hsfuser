@@ -684,9 +684,32 @@ bothering.
 
 **Where the code is.** Seven vendor objects carry their own copy of the `%f`
 handler (`fbks_mod`, `fsks_mod`, `mod_basic2`, `mod_dev_mgr`, `tones_mod`,
-`v34module`, `v90_mod`) — `.gnu.linkonce` template dedup means six survive the
-link. Any byte-patching approach has to handle all of them, which `depriv.py`
-already does for other patterns.
+`v34module`, `v90_mod`). `mod_basic2` is **not linked at all** — `hwloop.c`
+replaces it — so six are in play.
+
+**How the six coexist, corrected.** An earlier version of this section said
+`.gnu.linkonce` dedup handled it. That is wrong, and it matters, because the
+whole shim approach depends on it. `Format__7CDbgScrPce` is a plain **`GLOBAL`
+`FUNC` in `.text`** — the objects do carry 187 linkonce sections each, but this
+is not one of them. What stops the six colliding is `build.sh`, which makes the
+symbol **`LOCAL`** in every object with `objcopy --localize-symbols`.
+
+That kills the naive shim: a local definition resolves within its own module, so
+a global replacement never gets a look in. What rescues the approach is that
+call sites relocate against the **named symbol** rather than a section offset —
+`v34module.o` alone has 792 relocations naming `Format`, and they all survive
+localisation. So the mechanism is to **weaken** the vendor definitions instead
+(`--weaken-symbol`, with `--keep-global-symbol`) and supply one strong
+definition. Ordinary ELF resolution then binds every reference in every module
+to ours, with no byte-patching anywhere. Multiple weak definitions are legal,
+which is what stops the six colliding once localisation is dropped.
+
+**The six copies are the same function**, so unifying them is safe — 169
+instructions each, byte-identical once relocation operands are discounted
+(identical mnemonic sequences, verified across all six). Had they differed,
+collapsing six implementations into one would have changed behaviour in five
+modules, which is the risk that makes this check worth doing rather than
+assuming.
 
 **How to tell the two forms apart.** Every legitimate `%f` argument reached
 `Format` by C's promotion of a `float`, so its exponent is always
@@ -697,6 +720,31 @@ misgiving in §9.7 is about principle rather than about a real risk of
 misclassification here. Note that it would *not* have been exact in 2000: kernel
 addresses `0xc0…`–`0xc7…` sit inside float range (§9.9), which is precisely why
 the bug printed plausible finite numbers there.
+
+**The link-displacement mechanism: checked, and it needs one change.**
+Measured before writing any code, because the shim option depends entirely on
+it:
+
+- `Format__7CDbgScrPce` is a plain `GLOBAL` symbol in `.text` in the pristine
+  vendor objects — *not* `.gnu.linkonce` as assumed above.
+- `build.sh` turns it **`LOCAL`** in every linked object (that is what
+  `--localize-symbols` is for, and it is why six copies can coexist at all).
+  A local definition is resolved inside its own module, so **a global shim
+  cannot displace it as things stand.** This kills the naive version.
+- But the call sites relocate against the **named symbol**, not against a
+  section and offset: `v34module.o` alone has **792** relocations naming
+  `Format__7CDbgScrPce`, and all 792 survive localisation unchanged.
+
+Symbolic references are what makes the shim rescuable. Weaken the vendor
+definitions instead of localising them (`objcopy --weaken-symbol` plus
+`--keep-global-symbol`) and supply one *strong* definition of our own: ELF
+resolution then binds all 792 references — and the equivalents in the other
+modules — to ours, with no byte-patching anywhere. Multiple weak definitions are
+legal, so the six copies stop colliding for the same reason localisation
+currently stops them.
+
+(Incidentally `mod_basic2.o` is not linked at all — `hwloop.c` replaces it — so
+only six of the seven copies are ever in play.)
 
 **Four ways to do it, roughly in order of preference:**
 
@@ -715,7 +763,196 @@ are stack leftovers rather than values. Any fix must correct the cursor, not
 just the one conversion — fixing only the printed number would leave the rest of
 the line quietly wrong, which is worse than leaving it obviously wrong.
 
-### 9.9 What this looked like in 2000 — inferred
+### 9.9 The complete format language
+
+Derived before writing any shim, because a shim that gets one specifier wrong
+silently rewrites unrelated trace lines. Worth having on its own even if no
+shim is ever built.
+
+**Dispatch** (`Format__7CDbgScrPce`, `.text+0x3220`, 562 bytes):
+
+```
+3279: mov  (%esi,%edx,1),%al   ; the character after '%'
+327c: add  $0xbd,%al           ; -= 0x43
+327e: movsbl %al,%edx
+3281: cmp  $0x35,%edx          ; 53
+3284: ja   3421                ; UNSIGNED, so anything below 'C' lands here too
+328a: jmp  *0x61c(,%edx,4)     ; table in .rodata, not .text
+```
+
+So the table has **54 entries covering `C` (0x43) to `x` (0x78)** — and only
+**seven distinct targets**. The language is far smaller than 54 suggests:
+
+| target | specifiers | argument | slots | emits |
+|---|---|---|---|---|
+| `0x3291` | `%c` | 1 slot, read as **signed byte** (`movsbl`) | 1 | `"%c"` |
+| `0x32a0` | `%s` | 1 slot, `char *` | 1 | bounded copy, limit **400** bytes |
+| `0x32b8` | `%d` | 1 slot, `int` | 1 | `"%d"` |
+| `0x32c6` | `%x` | 1 slot, `unsigned` | 1 | `"%x"` |
+| `0x3301` | `%e` `%f` `%g` | **8 bytes, `double`** | **2** | narrowed to `float`, then `FormatFloat(char *, float)` |
+| `0x3344` | `%C` | 1 slot, `float *` | **2** (see §9.9.0) | **complex**: `(p)[0]`, `(p)[1]`, joined by `" + j "` or `" - j "` by the sign of the imaginary part |
+| `0x3421` | the other 46 | none | **0** | nothing at all — no output, cursor not advanced |
+
+Three things in that table matter more than the rest.
+
+**`%e`, `%f` and `%g` are the same handler.** There is no exponent-vs-general
+distinction; all three take a `double` and consume two slots.
+
+**`%C` is a complex number**, printed as `a + j b`. That is what makes the bug in
+§9.2 so easy to commit: a complex value *is* a `float *`, so in code full of
+constellation points and equaliser taps, handing one to `%f` instead of `%C` is
+a one-character slip. The two specifiers differ in argument size *and* in cursor
+advance, which is why the damage runs past the conversion itself.
+
+**An unknown specifier is silently dropped** and does *not* advance the cursor.
+So a shim must reproduce the swallow, not fall back on printing the character —
+otherwise every trace line containing an unhandled `%` changes.
+
+`FormatFloat__FPcf` (`.text+0x3204`, LOCAL, 25 bytes) is the leaf that turns a
+`float` into text, and it is the innocent party of §9.1: it is handed ±∞ or NaN
+and faithfully reports x87's integer-indefinite result.
+
+### 9.9.0 Correction: `%C` advances **two** slots, and has a latent bug of its own
+
+The table above says `%C` consumes one slot. That is what it *reads*, but not
+what it does to the cursor. `Format` modifies `%edi` in exactly four places:
+
+```
+324f: mov  $0x1,%edi     ; init -- slot 0 is the format string
+32f0: inc  %edi          ; %c %d %s %x  -> +1
+3331: add  $0x2,%edi     ; %e %f %g     -> +2
+3360: inc  %edi          ; %C, before the call ...
+33e4: inc  %edi          ; %C, again at the end -> +2 TOTAL
+```
+
+Both `%C` increments are on the same straight-line path — the branch at `0x3376`
+(sign of the imaginary part) rejoins at `0x33a7` and falls through to `0x33e4` —
+so **`%C` reads one slot and advances two**. Verified against a live call site,
+which pushes exactly one:
+
+```
+15001: push %eax          ; ONE slot: the float *
+15002: push $0x483c       ; "h1 = %C"
+15007: push %ebx          ; this
+15008: call Format
+```
+
+So `%C` is itself mis-specified in the shipped code. It is invisible only
+because of how it is used: the three live format strings are `h1 = %C`,
+`h2 = %C` and `h3 = %C`, each with a **single** conversion at the end of the
+string, so there is nothing after it to misread. The one string that would have
+exposed it — `H1= %C, H2= %C, H3= %C` — is in `.rodata` with **zero**
+references. Dead data; presumably it broke and was replaced by the three
+single-value strings.
+
+**This does not overturn §9.4.** A caller that hands a `float *` to `%f` still
+pushes one slot while `Format` consumes two, so everything after it on that line
+is still read from the wrong place. The desync is real. What changes is the
+explanation: the mismatch is not "`%C` advances one, `%f` advances two", it is
+"the *caller* pushed one and `Format` consumed two", which is true of `%C` as
+well and simply never observable there.
+
+**Consequence for the fix, and a decision that must not go unrecorded.** When
+the pointer form is detected at `%e`/`%f`/`%g`, the shim advances **one** slot,
+not two. That is deliberately *not* what `%C` does. Advancing one consumes
+exactly what the caller pushed and therefore repairs the rest of the line, which
+is the entire point; mimicking `%C` would faithfully reproduce a latent bug that
+only escapes notice because no live format string is shaped to reveal it. The
+shim is bug-compatible with the vendor everywhere it is observable, and
+deliberately not bug-compatible here, where the observable consequence is the
+thing being fixed.
+
+Likewise `%C` itself is left advancing two, exactly as shipped. Changing it
+would alter no output today and would be a change made on speculation.
+
+### 9.9.1 What a shim must therefore reproduce
+
+Six conversions, one swallow, and two cursor rules — a much smaller surface than
+"54 entries" implied, and the reason the shim now looks tractable:
+
+- `%c` `%d` `%x` `%s` — one slot each, exactly as C would.
+- `%e` `%f` `%g` — **two** slots, value narrowed to `float` before printing.
+- `%C` — reads one slot, dereferences two floats, joins with `" + j "` or
+  `" - j "` by the sign of the imaginary part, and advances **two** (§9.9.0).
+- anything else in `C`–`x`, and anything outside it — emit nothing, consume
+  nothing.
+
+The fix itself is then a single added rule: at `%e`/`%f`/`%g`, if the 8 bytes do
+not look like a float-promoted `double` (§9.8's exponent test), treat the slot as
+the `%C` argument form — dereference it, print the value, and advance **one**
+slot rather than two.
+
+### 9.11 The shim was built, and it does not work. Here is why that is the answer
+
+Implemented on branch `fix/format-floats` as `src/dbgscr_format.c`, opt-in via
+`HSF_FORMAT_SHIM=1`. **Default builds do not use it.**
+
+**What worked.** The displacement mechanism is sound and is worth keeping
+whatever happens to the rest. `build.sh` weakens `Format` in the six vendor
+objects and keeps it global; our strong definition then wins by ordinary ELF
+resolution, verified in the linked binary:
+
+```
+ours        00000000 T Format__7CDbgScrPce
+fbks_mod    00017940 W Format__7CDbgScrPce      (and five more, all W)
+```
+
+No byte-patching anywhere. Calling the vendor's own `Float2Str__FPcf` keeps
+unaffected numbers byte-identical rather than merely close.
+
+**And the fix genuinely recovers values.** Against the real trace, the repaired
+lines carry sensible numbers, including the trailing arguments §9.4 warned were
+junk:
+
+```
+before: Tx Power: Min --2147483648.-2147483648dBm Max --2147483648.-2147483648dBm Default 0.0dB
+after:  Tx Power: Min -15.0dBm Max -10.0dBm Default -10.0dBm Offset 0.0dB
+before: MSE: Low= --2147483648.-2147483648, High= ...
+after:  MSE: Low= -200.0, High= 0.0, Bad= 0.0
+```
+
+`Default 0.0dB` becoming `Default -10.0dBm Offset 0.0dB` is the cursor desync
+being repaired — exactly what the fix was for.
+
+**Why it is still wrong: it segfaults.** A traced run dies (`exit 139`, core
+dumped) where the same run with the vendor `Format` completes. Confirmed by
+removing one line — a build identical except that it does not dereference exits
+0 — so the cause is not in doubt.
+
+The reason is §9.4 turned back on itself. On an affected line the cursor
+desyncs, so **trailing `%f`s read past the end of the argument list** and get
+arbitrary stack contents. Those contents are, correctly, not float-representable
+doubles — so the fix classifies them as the pointer form and dereferences them.
+The vendor survives precisely *because* it never dereferences: it prints
+`INT_MIN` and moves on.
+
+So the discriminator does its job perfectly and is still not enough. It
+separates "a float-promoted double" from "not that", when what the fix actually
+needs is "a pointer the caller pushed" versus "stack garbage past the end of the
+arguments" — and **nothing in a varargs frame can tell those apart**. There is
+no argument count to consult. Validating the pointer before dereferencing only
+converts a crash into a guess, on the same missing information.
+
+**This corrects §9.8.** That section says the values are recoverable, on the
+grounds that the pointer is still pushed and can be dereferenced. True for a
+well-formed affected site, and false for the general case, which is the one that
+has to be handled: the sites where the argument list has run out are exactly the
+sites the fix must touch. Recoverable *in principle*, not *safely in practice*.
+
+**The deferral in §9.7 was right for a better reason than it gave.** The
+objection recorded there was taste — a heuristic patched into vendor code,
+changing what a diagnostic says. The real objection is stronger: the repair
+cannot be made safe with the information available at the call, and the honestly
+broken diagnostic we have is better than a dangerous one. A trace that prints
+`INT_MIN` costs nothing; a trace that crashes the modem costs a measurement.
+
+**What to keep.** The specifier table (§9.9), the two-slot correction (§9.9.0),
+and the weaken-and-replace mechanism are all independently useful and all
+verified. Anyone returning to this should start from the conclusion that the
+*formatter* is not where this can be fixed — the argument count is missing at
+the call site, so only the call sites themselves can supply it.
+
+### 9.10 What this looked like in 2000 — inferred
 
 On the hardware this shipped for, the same call sites read the same pointer
 pairs, but the pointers were Linux 2.2 kernel addresses. A high dword of
@@ -743,3 +980,121 @@ Confidence: **inferred** from the address arithmetic, not observed — we have n
 | filter by category | not possible in the driver; filter the text afterwards on the `ALL/...` node path | n/a |
 | read a float out of the trace | check the line against §9.4 first — if it contains `-2147483648`, **every** number on it is junk, including the `0.0`s | n/a |
 | re-test the FPU stubs | `HSF_FPU_STUB=save ./build.sh` (also `ret`, `fninit`; default `emms`), then diff the SCR files — see §9.6 | none |
+
+### 9.12 The narrowed shim: what it recovers, and what it rests on
+
+`HSF_FORMAT_SHIM=1`, still opt-in; default builds use the vendor `Format`.
+
+**The single-conversion restriction alone is NOT sufficient.** The premise was
+that restricting the fix to format strings with exactly one `%e`/`%f`/`%g` (and
+no `%C`) made the dereference safe *by construction*, because the cursor
+over-advance would then land at the end of the argument list with nothing after
+it to misread. That reasoning is sound as far as it goes, and it is not enough:
+**a traced run still segfaulted inside `Format`.**
+
+The gap is that a single-conversion string does not guarantee the slot holds a
+pointer. A caller can legitimately pass a value that is genuinely non-finite, or
+push something that is neither a `double` nor a `float *`; the discriminator
+correctly says "not a float-promoted double" and the code then dereferences four
+bytes that were never an address.
+
+So the shim also carries a **pointer plausibility check** — in range, aligned —
+and falls back to the vendor's `INT_MIN` when it fails. That is a heuristic, and
+it is the honest weak point of this version. Measured on one traced call, it
+fires on **7 lines**, i.e. seven places where the restriction alone would have
+dereferenced a non-pointer.
+
+**What it recovers.** INT_MIN lines fall from **75 to 14** on the same
+conditions. Of the 14 remaining, 7 are multi-float strings deliberately left
+alone (3 with two conversions, 4 with three) and 7 are plausibility rejects.
+
+**The values are real, and this is the strong evidence.** They track ground
+truth dialled into the channel model:
+
+| condition | RxLevel reported | SNR reported |
+|---|---|---|
+| clean | −12.20 dBm | 58.2 dB |
+| `CHAN_ATTEN_DB=12` | **−24.21 dBm** (−12.00 exactly) | 58.4 dB |
+| `CHAN_SNR=24` | −12.19 dBm | **22.19 dB** |
+
+Attenuation moves the reported receive level by precisely the dB dialled in, and
+dialled-in noise moves the reported SNR. Plausible garbage does not do that. The
+echo-canceller figures corroborate it from the other side: `Near End Echo Power`
+and `Far End Echo Power` both read −200.0 dBm, which is correct — the modelled
+channel has no echo at all (§9 of channel-results.md, and task #39).
+
+**The before/after diff cannot give a clean answer, and the reason is
+structural.** Both modem processes write to the *same* trace file, interleaved,
+so content varies run to run independent of anything we change. A control of
+vendor against vendor on identical conditions differs by **13-14 distinct line
+shapes**; vendor against shim differs by 34 in one direction and 1 in the other.
+The gap is suggestive but it is not a clean "changed and should not have" count,
+and it would be dishonest to present it as one. Getting that number properly
+needs one trace file per modem process, which is a change to the trace plumbing
+rather than to this shim.
+
+**Honest recommendation: do not merge yet.** It is materially better than the
+unrestricted version — no crash, 61 of 75 lines recovered, values validated
+against ground truth — but it is not the "safe by construction" fix the plan
+assumed. It rests on a pointer-range heuristic that fires seven times per call,
+and the verification that would settle it is blocked behind per-process trace
+files. Both are tractable; neither is done.
+
+### 9.13 Verified properly: 27 templates recovered, none broken
+
+The earlier attempt could not report the counts honestly, and the reason was
+real: both modem processes wrote to the same trace file interleaved, and two
+runs of identical code differ by ~92 lines in 1013 from varying tone-detector
+counts, pointer-derived node names, and measured values. The signal was an order
+of magnitude below the noise.
+
+Both are now fixed. `HSF_SCR` names one file per process (the role goes in the
+name), and `tools/tracediff.py` compares by **line template** — numbers and
+instance ids collapsed — rather than line by line. That is invariant to what
+varies and isolates the two questions that matter.
+
+The control comes first, because without it the comparison means nothing:
+
+| comparison | recovered | newly broken | template diffs |
+|---|---|---|---|
+| **vendor vs vendor**, identical conditions | 0 | 0 | 0 |
+| **vendor vs shim** | **27** | **0** | 23 / 4 |
+
+A zero floor on the control is what makes the shim column readable. Of the
+residual template differences, the 4 on the shim side are *recoveries* whose
+values render in engineering notation (`2.251136e6`, `127.885009e-6`) and so
+form a different shape; the 23 on the vendor side are mostly tone-detector
+instances, which vary between runs.
+
+Two independent checks that the recovered numbers are real, not plausible
+garbage. They track ground truth dialled into the channel model — `CHAN_ATTEN_DB=12`
+moves `RxLevel` from −12.204742 to −24.206710, a shift of 12.002 dB. And
+`Near/Far End Echo Power` reads −200.0 dBm on a modelled channel with no echo,
+which is correct.
+
+### 9.14 Pointer validity is now a test, not a guess
+
+The safety argument for this shim was wrong twice, and it is worth being plain
+about both.
+
+First, the unrestricted version: trailing `%f` conversions after a cursor
+desync read past the end of the argument list, and dereferencing that is a
+crash. Restricting to single-float format strings removes it — with no later
+conversion, nothing reads past.
+
+Second, and less obvious: **a single conversion does not mean the slot holds a
+pointer.** A caller can pass a genuinely non-finite value; the discriminator
+correctly says "not a float-promoted double", and dereferencing four bytes that
+were never an address crashes just the same. That is what a range-and-alignment
+guess was papering over.
+
+It does not need to be a guess. `msync()` on the containing page returns ENOMEM
+for an unmapped address and succeeds otherwise, so the kernel answers the
+question directly — no signal handler, no `longjmp`, no faulting to find out.
+Results are cached by page, since this runs thousands of times per call.
+
+**Residual risk, stated rather than buried:** a readable page proves the address
+is safe to dereference, not that it was a pointer the caller pushed. Garbage
+that happens to point at mapped memory yields a wrong number rather than a
+crash. For an opt-in diagnostic that is an acceptable trade; for anything
+load-bearing it would not be.
