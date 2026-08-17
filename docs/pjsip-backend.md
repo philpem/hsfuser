@@ -73,6 +73,28 @@ The control fd is currently unwired (`HSF_NOCTL`) precisely because slmodemd
 sends 324-byte frames here where our channel speaks newline-delimited text.
 That is the gap to close, and it is the only real protocol work.
 
+## Contracts hsfuser has to honour
+
+Two things in `d-modem.c` constrain the parent, and both are easy to get wrong.
+
+**One audio frame per 20 ms, without fail.** `dmodem_get_frame` is a *blocking*
+`read()` inside a `while (1)` that spins until an `AUDIO` frame arrives — it
+consumes and discards `VOLUME` and `SIP_INFO` frames on the way. So pjmedia's
+media thread is parked on our socket, and if hsfuser ever stops producing, the
+whole SIP stack stalls rather than glitching. The reverse direction is more
+forgiving: `dmodem_put_frame` writes zero-filled silence when the frame size is
+not what it expects, deliberately, to keep the modem's DSP clock running.
+
+**Two sockets, different traffic.** `d-modem <dialstr> <audio_fd> <sip_fd>`:
+audio and volume on the first, `SIP_INFO` call control on the second. The fd
+*numbers* are passed in `argv`, so the child must inherit them — the same
+mechanism `exchange.c:spawn_line` already uses for modem children.
+
+**Credentials.** `SIP_SERVER`, `SIP_USER` and `SIP_PASSWORD` are read from the
+environment (`d-modem.c:692-694`), with `--sip-*` flags winning where given.
+Environment is inherited across `fork`/`exec` at no cost, so the right thing to
+do is simply *not* pass them in `argv` and never log them.
+
 ## Audit: is PJSIP configured safely for modem signals?
 
 PJMEDIA has several DSP features that exist to make *speech* sound better and
