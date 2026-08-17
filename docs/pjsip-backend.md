@@ -73,6 +73,58 @@ The control fd is currently unwired (`HSF_NOCTL`) precisely because slmodemd
 sends 324-byte frames here where our channel speaks newline-delimited text.
 That is the gap to close, and it is the only real protocol work.
 
+## The mode
+
+```sh
+hsfuser sip <number>      # place a call
+hsfuser sip answer        # wait for one
+```
+
+It spawns two children and translates between them:
+
+```
+DTE (PTY) <- hsfuser modem -> [sipmode] <- d-modem -> SIP/RTP
+```
+
+`src/sipmode.c`. The state machine is `sip_step()`, driven by a caller-supplied
+clock so it can be stepped deterministically by `tools/t_sipmode.c` against
+stand-in peers on socketpairs — no driver, no network, no PBX. That split is
+deliberate: the bench these verbs reach is wired to the PSTN, so "does `MD`
+carry the right digits" is settled against sockets, not live.
+
+`HSF_DMODEM` overrides the path to the d-modem binary;
+`tools/fake-dmodem.py` is a stand-in that speaks the wire format and prints the
+verbs it receives, which covers the part `t_sipmode.c` cannot — fork/exec, argv
+carrying fd numbers, and the child inheriting those descriptors. That is exactly
+where a first live call would fail, and it would look like a SIP fault rather
+than a plumbing one.
+
+The mode clears `HSF_NOCTL` rather than inheriting it. That variable exists
+*because* this translation did not; leaving it set would silence the hook
+reports every verb keys off, and hand the answering side a bare `ATA` instead of
+letting our ring reach its ring detector.
+
+### The verb mapping, as built
+
+| modem side | what we send |
+|---|---|
+| `OFFHOOK`, no call ringing | `MD<number>` then `MH1` |
+| `OFFHOOK`, `SR` outstanding | `MA` |
+| `ONHOOK` (a real transition) | `MH0` |
+| `SR` received | ring the modem on its ordinary `RING` path |
+| `SH` received | silence the receive path; the modem drops carrier itself |
+
+Two of those are less obvious than they look. **`SR` does not answer the call** —
+it rings the modem and lets its own ring detector and `ATS0` decide, so inbound
+SIP takes the same path the exchange already exercises. And **`SH` sends nothing
+to the DTE**: cutting the audio makes the modem lose carrier and emit `NO
+CARRIER` through its own logic, where synthesising the result code ourselves
+would mean inventing one the modem never produced.
+
+The modem's *own* dialled digits are discarded. `ATD` goes into a loopback, not
+a network; the number that reaches SIP is the one `hsfuser sip` was started
+with. A dial allow-list, if one is wanted, therefore belongs here.
+
 ## Contracts hsfuser has to honour
 
 Two things in `d-modem.c` constrain the parent, and both are easy to get wrong.

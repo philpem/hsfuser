@@ -1,0 +1,382 @@
+/*
+ * t_sipmode.c - the SIP relay, driven against stand-in peers.
+ *
+ * WHY THIS EXISTS IN THIS FORM. The bench the real verbs reach is wired to the
+ * PSTN, and the dial allow-list that used to sit in front of it is being
+ * removed. So every question of the form "does MD carry the right digits", "do
+ * we answer a call nobody made", "does hanging up hang up" gets settled here,
+ * against sockets, before anything is allowed near a live SIP registrar.
+ *
+ * Neither peer is real: the test holds the far ends of the four socketpairs and
+ * plays both the `hsfuser modem` child (newline control, 324-byte audio frames)
+ * and the `d-modem` child (SIP_INFO control, audio loopback). sip_step() takes
+ * its clock from the caller, so the whole thing steps deterministically with no
+ * sleeping, no threads and no driver.
+ */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "../src/dmframe.h"
+#include "../src/link.h"
+#include "../src/sipmode.h"
+
+static int fail;
+
+static void check(const char *what, int ok, const char *detail)
+{
+    printf("  %-52s %s%s%s\n", what, ok ? "OK" : "FAIL",
+           detail && *detail ? "  " : "", detail ? detail : "");
+    if (!ok) fail = 1;
+}
+
+/* ---- the stand-in peers ------------------------------------------------- */
+
+struct peer {
+    int fd;                     /* our end of the pair */
+    struct dmf_stream st;
+};
+
+static void make_pair(int *mine, int *theirs)
+{
+    int s[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, s) != 0) { perror("socketpair"); exit(1); }
+    *mine = s[0];
+    *theirs = s[1];
+}
+
+/* One audio frame with a recognisable payload, so loopback can be proved to
+ * carry the samples rather than merely a frame of the right size. */
+static void make_audio(uint8_t *fr, int16_t seed)
+{
+    uint32_t type = DMF_TYPE_AUDIO;
+    memset(fr, 0, DMF_FRAME_BYTES);
+    memcpy(fr, &type, 4);
+    int16_t *s = (int16_t *)(fr + 4);
+    for (int i = 0; i < DMF_FRAME_8K; i++) s[i] = (int16_t)(seed + i);
+}
+
+/* Collect every control verb the relay has sent to "d-modem". */
+static int drain_verbs(struct peer *p, char out[][DMF_SIP_INFO_MAX], int maxn)
+{
+    uint8_t fr[16][DMF_FRAME_BYTES];
+    int n = dmf_stream_read(p->fd, &p->st, fr, 16);
+    int got = 0;
+    for (int i = 0; i < n && got < maxn; i++)
+        if (dmf_frame_type(fr[i]) == (int)DMF_TYPE_SIP_INFO)
+            dmf_get_sipinfo(fr[i], out[got++], DMF_SIP_INFO_MAX);
+    return got;
+}
+
+static int drain_frames(struct peer *p, uint8_t out[][DMF_FRAME_BYTES], int maxn)
+{
+    int n = dmf_stream_read(p->fd, &p->st, out, maxn);
+    return n < 0 ? 0 : n;
+}
+
+/* Count RING lines the relay sent to the "modem" over a span of virtual time. */
+static int count_rings(int fd)
+{
+    char msg[64];
+    int n = 0;
+    while (link_poll_ctl(fd, msg, sizeof(msg)))
+        if (strcmp(msg, "RING") == 0) n++;
+    return n;
+}
+
+/* ---- fixtures ----------------------------------------------------------- */
+
+struct rig {
+    struct sipcall c;
+    int mod_audio, mod_ctl;         /* the "modem" side we drive */
+    struct peer dm_audio, dm_ctl;   /* the "d-modem" side we drive */
+};
+
+static void rig_init(struct rig *r, const char *dial, int answer)
+{
+    int ma_us, ma_them, mc_us, mc_them, da_us, da_them, dc_us, dc_them;
+
+    make_pair(&ma_them, &ma_us);   /* relay end, our end */
+    make_pair(&mc_them, &mc_us);
+    make_pair(&da_them, &da_us);
+    make_pair(&dc_them, &dc_us);
+
+    memset(r, 0, sizeof(*r));
+    r->mod_audio = ma_us;
+    r->mod_ctl   = mc_us;
+    r->dm_audio.fd = da_us;
+    r->dm_ctl.fd   = dc_us;
+    sip_init(&r->c, ma_them, mc_them, da_them, dc_them, dial, answer);
+}
+
+/* Run the relay for `ms` of virtual time, one millisecond per step. */
+static void rig_run(struct rig *r, unsigned long *clock, unsigned long ms)
+{
+    for (unsigned long i = 0; i < ms; i++)
+        sip_step(&r->c, (*clock)++);
+}
+
+int main(void)
+{
+    char buf[128];
+    char verbs[16][DMF_SIP_INFO_MAX];
+    uint8_t fr[8][DMF_FRAME_BYTES];
+    unsigned long clk;
+
+    printf("t_sipmode - SIP relay against stand-in peers\n\n");
+
+    /* ------------------------------------------------------------------
+     * 1. OUTBOUND. Modem goes off-hook -> the relay must dial the number it
+     *    was started with, not whatever the modem's own ATD said.
+     * ------------------------------------------------------------------ */
+    printf("1. OUTBOUND CALL\n");
+    {
+        struct rig r;
+        rig_init(&r, "4242", 0);
+        clk = 0;
+
+        rig_run(&r, &clk, 5);
+        int n = drain_verbs(&r.dm_ctl, verbs, 16);
+        check("nothing is dialled before the modem goes off-hook", n == 0, "");
+
+        /*
+         * The modem announces its starting state as soon as it comes up. That
+         * is not a hangup, and must not be relayed as one -- see the note in
+         * service_modem_ctl(); an SR arriving in that window would otherwise be
+         * discarded and the call never answered.
+         */
+        link_send_ctl(r.mod_ctl, "ONHOOK");
+        rig_run(&r, &clk, 5);
+        n = drain_verbs(&r.dm_ctl, verbs, 16);
+        snprintf(buf, sizeof(buf), "(%d verbs)", n);
+        check("the modem's initial on-hook report is not a hangup", n == 0, buf);
+
+        link_send_ctl(r.mod_ctl, "OFFHOOK");
+        rig_run(&r, &clk, 5);
+        n = drain_verbs(&r.dm_ctl, verbs, 16);
+        snprintf(buf, sizeof(buf), "(%d verbs: %.24s%s%.24s)", n,
+                 n > 0 ? verbs[0] : "-", n > 1 ? ", " : "", n > 1 ? verbs[1] : "");
+        check("off-hook sends MD<number> then MH1",
+              n == 2 && strcmp(verbs[0], "MD4242") == 0
+                     && strcmp(verbs[1], "MH1") == 0, buf);
+
+        /* The number must be the one we were given. A typo here dials a wrong
+         * PSTN number, so it is asserted explicitly rather than by shape. */
+        check("the dialled digits are exactly the ones supplied",
+              n >= 1 && strcmp(verbs[0] + 2, "4242") == 0, "");
+
+        /* Repeat OFFHOOK reports must not re-dial. */
+        link_send_ctl(r.mod_ctl, "OFFHOOK");
+        rig_run(&r, &clk, 5);
+        n = drain_verbs(&r.dm_ctl, verbs, 16);
+        snprintf(buf, sizeof(buf), "(%d extra verbs)", n);
+        check("a repeated off-hook report does not dial again", n == 0, buf);
+
+        /* On-hook hangs up, and MH0 is a hook STATE not a bare command. */
+        link_send_ctl(r.mod_ctl, "ONHOOK");
+        rig_run(&r, &clk, 5);
+        n = drain_verbs(&r.dm_ctl, verbs, 16);
+        snprintf(buf, sizeof(buf), "(%d verbs: %.24s)", n, n > 0 ? verbs[0] : "-");
+        check("on-hook sends MH0", n == 1 && strcmp(verbs[0], "MH0") == 0, buf);
+    }
+
+    /* ------------------------------------------------------------------
+     * 2. INBOUND. SR must ring the modem on its ordinary ring path, and only
+     *    an off-hook from the modem may answer -- the relay must never answer
+     *    a call on its own.
+     * ------------------------------------------------------------------ */
+    printf("\n2. INBOUND CALL\n");
+    {
+        struct rig r;
+        rig_init(&r, "answer", 1);
+        clk = 0;
+
+        rig_run(&r, &clk, 200);
+        check("no ringing before SR arrives", count_rings(r.mod_ctl) == 0, "");
+
+        uint8_t sr[DMF_FRAME_BYTES];
+        dmf_make_sipinfo(sr, "SR");
+        link_write_all(r.dm_ctl.fd, sr, DMF_FRAME_BYTES);
+
+        /*
+         * One full ring burst: 2 s on out of a 6 s period, one event every
+         * 24 ms, which is the ~42 Hz CRingDetector will accept.
+         *
+         * Start the burst on a period boundary. The cadence is keyed off
+         * absolute time rather than off when SR arrived -- as it is in the
+         * exchange -- so counting from an arbitrary instant lands partway
+         * through a window and the arithmetic has to account for that. Aligning
+         * is clearer than correcting for it.
+         */
+        clk = 6000;
+        rig_run(&r, &clk, 2000);
+        int rings = count_rings(r.mod_ctl);
+        int want = 2000 / RING_TICK_MS + 1;      /* inclusive of the boundary */
+        snprintf(buf, sizeof(buf), "(%d in 2 s, expect %d, ~%.1f ms apart)",
+                 rings, want, rings ? 2000.0 / rings : 0.0);
+        check("SR rings the modem at the cadence the detector needs",
+              rings >= want - 2 && rings <= want + 2, buf);
+
+        /*
+         * The rate is the point, not the count: CRingDetector accepts only if
+         * elapsed/cycles falls between 14 and 66 ms, and getting this wrong is
+         * how the ring was silently rejected three times before.
+         */
+        double per = rings ? 2000.0 / rings : 0.0;
+        snprintf(buf, sizeof(buf), "(%.1f ms/cycle, must be 14..66)", per);
+        check("the ring rate is inside CRingDetector's accepted band",
+              per > 14.0 && per < 66.0, buf);
+
+        int n = drain_verbs(&r.dm_ctl, verbs, 16);
+        snprintf(buf, sizeof(buf), "(%d verbs)", n);
+        check("the relay never answers a call by itself", n == 0, buf);
+
+        /* Silent phase of the cadence. */
+        unsigned long before = clk;
+        rig_run(&r, &clk, 2000);
+        (void)before;
+        rings = count_rings(r.mod_ctl);
+        snprintf(buf, sizeof(buf), "(%d during the gap)", rings);
+        check("ringing stops during the silent part of the cadence",
+              rings == 0, buf);
+
+        /* Now the modem answers. */
+        link_send_ctl(r.mod_ctl, "OFFHOOK");
+        rig_run(&r, &clk, 5);
+        n = drain_verbs(&r.dm_ctl, verbs, 16);
+        snprintf(buf, sizeof(buf), "(%d verbs: %.24s)", n, n > 0 ? verbs[0] : "-");
+        check("the modem answering sends MA, not MD",
+              n == 1 && strcmp(verbs[0], "MA") == 0, buf);
+
+        /* And ringing must stop once answered. */
+        rig_run(&r, &clk, 500);
+        rings = count_rings(r.mod_ctl);
+        snprintf(buf, sizeof(buf), "(%d after answer)", rings);
+        check("ringing stops once the modem is off-hook", rings == 0, buf);
+    }
+
+    /* ------------------------------------------------------------------
+     * 3. AUDIO RELAY. One frame in must be one frame out, in both directions,
+     *    with the payload intact.
+     * ------------------------------------------------------------------ */
+    printf("\n3. AUDIO RELAY\n");
+    {
+        struct rig r;
+        rig_init(&r, "4242", 0);
+        clk = 0;
+        link_send_ctl(r.mod_ctl, "OFFHOOK");
+        rig_run(&r, &clk, 5);
+        drain_verbs(&r.dm_ctl, verbs, 16);
+
+        uint8_t a[DMF_FRAME_BYTES];
+        make_audio(a, 1000);
+        link_write_all(r.mod_audio, a, DMF_FRAME_BYTES);
+        rig_run(&r, &clk, 5);
+
+        int n = drain_frames(&r.dm_audio, fr, 8);
+        int same = (n == 1) && memcmp(fr[0], a, DMF_FRAME_BYTES) == 0;
+        snprintf(buf, sizeof(buf), "(%d frame%s, payload %s)", n,
+                 n == 1 ? "" : "s", same ? "intact" : "CHANGED");
+        check("modem audio reaches d-modem byte for byte", same, buf);
+
+        make_audio(a, -2000);
+        link_write_all(r.dm_audio.fd, a, DMF_FRAME_BYTES);
+        rig_run(&r, &clk, 5);
+        uint8_t got[DMF_FRAME_BYTES];
+        struct dmf_stream st = { {0}, 0 };
+        int m = dmf_stream_read(r.mod_audio, &st, (uint8_t (*)[DMF_FRAME_BYTES])got, 1);
+        same = (m == 1) && memcmp(got, a, DMF_FRAME_BYTES) == 0;
+        snprintf(buf, sizeof(buf), "(%d frame%s, payload %s)", m,
+                 m == 1 ? "" : "s", same ? "intact" : "CHANGED");
+        check("d-modem audio reaches the modem byte for byte", same, buf);
+
+        /*
+         * A frame split across two writes must still arrive whole. d-modem's
+         * own reader gets this wrong; ours must not, because a desynchronised
+         * 324-byte stream turns into noise rather than an error.
+         */
+        make_audio(a, 555);
+        link_write_all(r.mod_audio, a, 100);
+        rig_run(&r, &clk, 3);
+        int partial = drain_frames(&r.dm_audio, fr, 8);
+        link_write_all(r.mod_audio, a + 100, DMF_FRAME_BYTES - 100);
+        rig_run(&r, &clk, 3);
+        n = drain_frames(&r.dm_audio, fr, 8);
+        same = (partial == 0) && (n == 1) && memcmp(fr[0], a, DMF_FRAME_BYTES) == 0;
+        snprintf(buf, sizeof(buf), "(%d early, %d after the rest)", partial, n);
+        check("a frame split across two writes is reassembled", same, buf);
+
+        /* Counters should agree with what actually crossed. */
+        snprintf(buf, sizeof(buf), "(to d-modem %lu, to modem %lu)",
+                 r.c.frames_to_dm, r.c.frames_to_modem);
+        check("frame counters match the traffic",
+              r.c.frames_to_dm == 2 && r.c.frames_to_modem == 1, buf);
+    }
+
+    /* ------------------------------------------------------------------
+     * 4. REMOTE HANGUP. SH must silence the receive path so the modem loses
+     *    carrier and produces NO CARRIER through its own logic.
+     * ------------------------------------------------------------------ */
+    printf("\n4. REMOTE HANGUP\n");
+    {
+        struct rig r;
+        rig_init(&r, "4242", 0);
+        clk = 0;
+        link_send_ctl(r.mod_ctl, "OFFHOOK");
+        rig_run(&r, &clk, 5);
+        drain_verbs(&r.dm_ctl, verbs, 16);
+
+        uint8_t sh[DMF_FRAME_BYTES];
+        dmf_make_sipinfo(sh, "SH");
+        link_write_all(r.dm_ctl.fd, sh, DMF_FRAME_BYTES);
+        rig_run(&r, &clk, 5);
+        check("SH is recorded as a remote hangup", r.c.remote_hung == 1, "");
+
+        uint8_t a[DMF_FRAME_BYTES];
+        make_audio(a, 3000);
+        link_write_all(r.dm_audio.fd, a, DMF_FRAME_BYTES);
+        rig_run(&r, &clk, 5);
+
+        uint8_t got[DMF_FRAME_BYTES];
+        struct dmf_stream st = { {0}, 0 };
+        int m = dmf_stream_read(r.mod_audio, &st, (uint8_t (*)[DMF_FRAME_BYTES])got, 1);
+        int silent = 1;
+        const int16_t *s = (const int16_t *)(got + 4);
+        for (int i = 0; i < DMF_FRAME_8K; i++) if (s[i]) { silent = 0; break; }
+        snprintf(buf, sizeof(buf), "(%d frame, %s)", m, silent ? "silent" : "AUDIBLE");
+        check("audio after SH reaches the modem as silence", m == 1 && silent, buf);
+
+        /* And the DTE-visible hangup is the modem's own doing: we must not have
+         * invented a result code, only removed the carrier. */
+        int n = drain_verbs(&r.dm_ctl, verbs, 16);
+        snprintf(buf, sizeof(buf), "(%d verbs)", n);
+        check("SH alone sends no verb back to d-modem", n == 0, buf);
+
+        /* The modem eventually drops the line; that must produce MH0. */
+        link_send_ctl(r.mod_ctl, "ONHOOK");
+        rig_run(&r, &clk, 5);
+        n = drain_verbs(&r.dm_ctl, verbs, 16);
+        check("the modem dropping the line still sends MH0",
+              n == 1 && strcmp(verbs[0], "MH0") == 0, "");
+    }
+
+    /* ------------------------------------------------------------------
+     * 5. A CLOSED PEER must be reported, not spun on.
+     * ------------------------------------------------------------------ */
+    printf("\n5. PEER LOSS\n");
+    {
+        struct rig r;
+        rig_init(&r, "4242", 0);
+        clk = 0;
+        close(r.dm_audio.fd);
+        int rc = 0;
+        for (int i = 0; i < 10 && rc == 0; i++) rc = sip_step(&r.c, clk++);
+        check("a closed d-modem is reported as an error", rc < 0, "");
+    }
+
+    printf("\n%s\n", fail ? "FAILED" : "all checks passed");
+    return fail;
+}

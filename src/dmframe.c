@@ -26,7 +26,10 @@
  * ports -- it is NOT channel gain, and using it as such would be wrong.
  */
 #define _GNU_SOURCE
+#include <errno.h>
+#include <poll.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <stdlib.h>
 
@@ -193,4 +196,31 @@ int dmf_frame_type(const uint8_t *frame324)
     uint32_t type;
     memcpy(&type, frame324, 4);
     return (int)type;
+}
+
+int dmf_stream_read(int fd, struct dmf_stream *st,
+                    uint8_t out[][DMF_FRAME_BYTES], int maxout)
+{
+    int got = 0;
+
+    while (got < maxout) {
+        struct pollfd p = { .fd = fd, .events = POLLIN };
+        if (poll(&p, 1, 0) <= 0 || !(p.revents & POLLIN)) break;
+
+        ssize_t r = read(fd, st->part + st->n, (size_t)(DMF_FRAME_BYTES - st->n));
+        if (r == 0) return -1;                    /* peer closed */
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            return -1;
+        }
+        /* Accumulate: only hand back whole frames, keeping any remainder for
+         * the next call. This is the part d-modem gets wrong. */
+        st->n += (int)r;
+        if (st->n == DMF_FRAME_BYTES) {
+            memcpy(out[got++], st->part, DMF_FRAME_BYTES);
+            st->n = 0;
+        }
+    }
+    return got;
 }

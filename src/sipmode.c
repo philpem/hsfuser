@@ -1,0 +1,357 @@
+/*
+ * sipmode.c - hsfuser driving d-modem as its SIP/RTP front end.
+ *
+ * This is the exchange with the far end replaced by a real network:
+ *
+ *   DTE (PTY) <- hsfuser modem child -> [sipmode] <- d-modem child -> SIP/RTP
+ *
+ * exchange.c spawns two modem children and puts a channel model between them.
+ * Here we spawn ONE modem child and one d-modem, and the "channel" is whatever
+ * the internet does. Everything the channel work measured -- G.711, jitter,
+ * loss, clock offset -- stops being modelled and starts being real.
+ *
+ * ROLE REVERSAL, WHICH IS THE THING TO GET RIGHT. In the D-modem project
+ * slmodemd is the parent and launches `d-modem <dialstr> <audio_fd> <sip_fd>`,
+ * so d-modem is the CHILD and inherits the fds whose NUMBERS it is given in
+ * argv. hsfuser therefore takes slmodemd's place. Nothing about d-modem
+ * changes; it cannot tell which softmodem is driving it.
+ *
+ * ONE AUDIO FRAME EVERY 20 ms IS A HARD REQUIREMENT, NOT A TARGET.
+ * d-modem's dmodem_get_frame is a blocking read() inside a while(1) that spins
+ * until an AUDIO frame arrives, discarding VOLUME and SIP_INFO on the way. So
+ * pjmedia's media thread is parked on our socket: if we stop producing frames,
+ * the entire SIP stack stalls rather than glitching. Anything that looks like
+ * it could skip a frame here -- coalescing, rate limiting, "optimising away"
+ * silence -- will hang the call, and the symptom will not look like a pacing
+ * bug. The modem child is self-paced in DMFRAME mode and produces exactly one
+ * frame per 20 ms, so forwarding one-for-one is what keeps the contract.
+ *
+ * The state machine lives in sip_step() and is driven by a caller-supplied
+ * clock so it can be tested against a stand-in peer on socketpairs. That is
+ * deliberate: the bench these verbs eventually reach is wired to the PSTN, and
+ * "does MD carry the right digits" is not something to discover live.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "dmframe.h"
+#include "link.h"
+#include "sipmode.h"
+
+/* Where to find the SIP client. Overridable so the self-test, and anyone whose
+ * checkout lives elsewhere, need not patch the source. */
+#define DMODEM_DEFAULT "/home/philpem/dev/sip-D-modem/d-modem/d-modem"
+
+static volatile sig_atomic_t stop;
+static void on_sig(int s) { (void)s; stop = 1; }
+
+int sip_send_verb(struct sipcall *c, const char *verb)
+{
+    uint8_t fr[DMF_FRAME_BYTES];
+
+    dmf_make_sipinfo(fr, verb);
+    if (link_write_all(c->dm_ctl, fr, DMF_FRAME_BYTES) < 0) return -1;
+    c->verbs_sent++;
+    printf("[sip] -> d-modem \"%s\"\n", verb);
+    fflush(stdout);
+    return 0;
+}
+
+void sip_init(struct sipcall *c, int modem_audio, int modem_ctl,
+              int dm_audio, int dm_ctl, const char *dialstr, int answer_mode)
+{
+    memset(c, 0, sizeof(*c));
+    c->modem_audio = modem_audio;
+    c->modem_ctl   = modem_ctl;
+    c->dm_audio    = dm_audio;
+    c->dm_ctl      = dm_ctl;
+    c->dialstr     = dialstr ? dialstr : "";
+    c->answer_mode = answer_mode;
+    c->offhook     = -1;            /* unknown until the modem reports */
+}
+
+/* The modem went off-hook. Which verb that means depends entirely on whether a
+ * call is already ringing at us. */
+static int on_modem_offhook(struct sipcall *c)
+{
+    if (c->ring_pending) {
+        /*
+         * Inbound: d-modem has an INVITE parked waiting for MA. The modem
+         * answered because our RING reached its ring detector and ATS0=1 fired,
+         * so the two sides agree that this call is being taken.
+         */
+        c->ring_pending = 0;
+        c->call_up = 1;
+        return sip_send_verb(c, "MA");
+    }
+
+    /*
+     * Outbound. The digits the modem dialled are irrelevant -- they went into a
+     * loopback, not a network -- so the number that matters is the one we were
+     * started with. MD places the call, MH1 then tells d-modem the line is off
+     * hook, matching what slmodemd sends.
+     */
+    char md[DMF_SIP_INFO_MAX];
+    snprintf(md, sizeof(md), "MD%s", c->dialstr);
+    if (sip_send_verb(c, md) < 0) return -1;
+    c->call_up = 1;
+    return sip_send_verb(c, "MH1");
+}
+
+static int service_modem_ctl(struct sipcall *c)
+{
+    char msg[64];
+
+    while (link_poll_ctl(c->modem_ctl, msg, sizeof(msg))) {
+        if (strcmp(msg, LINK_MSG_OFFHOOK) == 0) {
+            if (c->offhook == 1) continue;      /* not a transition */
+            c->offhook = 1;
+            printf("[sip] modem off-hook\n");
+            fflush(stdout);
+            if (on_modem_offhook(c) < 0) return -1;
+        } else if (strcmp(msg, LINK_MSG_ONHOOK) == 0) {
+            if (c->offhook == 0) continue;
+            /*
+             * The FIRST report is the modem announcing where it starts, not a
+             * hangup -- offhook == -1 means we have never heard from it.
+             * Treating it as a hangup sends a stray MH0 before any call exists,
+             * and worse, clears ring_pending: an SR that arrived in the gap
+             * between spawning d-modem and the modem's first hook report would
+             * be thrown away and the call would never be answered.
+             */
+            int was_known = (c->offhook == 1);
+            c->offhook = 0;
+            if (!was_known) continue;
+
+            printf("[sip] modem on-hook\n");
+            fflush(stdout);
+            /* MH carries a hook STATE, not a bare command, and d-modem acts
+             * only on a transition -- packet++ then atoi(). MH0 is the hangup. */
+            if (sip_send_verb(c, "MH0") < 0) return -1;
+            c->call_up = 0;
+            c->remote_hung = 0;
+            c->ring_pending = 0;
+        }
+    }
+    return 0;
+}
+
+static int service_dm_ctl(struct sipcall *c)
+{
+    uint8_t fr[8][DMF_FRAME_BYTES];
+    int n = dmf_stream_read(c->dm_ctl, &c->st_dm_ctl, fr, 8);
+
+    if (n < 0) return -1;
+    for (int i = 0; i < n; i++) {
+        char msg[DMF_SIP_INFO_MAX];
+
+        if (dmf_frame_type(fr[i]) != (int)DMF_TYPE_SIP_INFO) continue;
+        if (!dmf_get_sipinfo(fr[i], msg, (int)sizeof(msg))) continue;
+
+        printf("[sip] <- d-modem \"%s\"\n", msg);
+        fflush(stdout);
+
+        if (strcmp(msg, "SR") == 0) {
+            /*
+             * Incoming call. We do NOT answer it here: we ring the modem and
+             * let its own ring detector and ATS0 decide, so the inbound path
+             * is the same one the exchange exercises rather than a special
+             * case that only SIP takes.
+             */
+            c->ring_pending = 1;
+        } else if (strcmp(msg, "SH") == 0) {
+            /*
+             * Remote hung up. Cutting the audio is what makes the modem notice:
+             * carrier disappears, it drops the link and reports NO CARRIER to
+             * the DTE through its ordinary path. Telling the DTE ourselves
+             * would mean inventing a result code the modem did not produce.
+             */
+            c->remote_hung = 1;
+            c->ring_pending = 0;
+        }
+    }
+    return 0;
+}
+
+static int relay_audio(struct sipcall *c)
+{
+    uint8_t fr[8][DMF_FRAME_BYTES];
+    int n;
+
+    /* modem -> d-modem. One for one: see the note at the top on why this must
+     * never be throttled or coalesced. */
+    n = dmf_stream_read(c->modem_audio, &c->st_modem, fr, 8);
+    if (n < 0) return -1;
+    for (int i = 0; i < n; i++) {
+        if (dmf_frame_type(fr[i]) != (int)DMF_TYPE_AUDIO) continue;
+        if (link_write_all(c->dm_audio, fr[i], DMF_FRAME_BYTES) < 0) return -1;
+        c->frames_to_dm++;
+    }
+
+    /* d-modem -> modem. Nothing is synthesised when the far end is quiet: the
+     * modem's receive FIFO underruns into silence on its own, which is exactly
+     * what an idle line sounds like, and inventing frames here would let the
+     * FIFO grow once real ones started arriving. */
+    n = dmf_stream_read(c->dm_audio, &c->st_dm_audio, fr, 8);
+    if (n < 0) return -1;
+    for (int i = 0; i < n; i++) {
+        if (dmf_frame_type(fr[i]) != (int)DMF_TYPE_AUDIO) continue;
+        if (c->remote_hung) memset(fr[i] + 4, 0, DMF_FRAME_8K * 2);
+        if (link_write_all(c->modem_audio, fr[i], DMF_FRAME_BYTES) < 0) return -1;
+        c->frames_to_modem++;
+    }
+    return 0;
+}
+
+static void service_ring(struct sipcall *c, unsigned long now_ms)
+{
+    if (!c->ring_pending || c->offhook == 1) return;
+    if (now_ms == c->ring_ms_last || (now_ms % RING_TICK_MS) != 0) return;
+    if ((now_ms % RING_PERIOD_MS) >= RING_ON_MS) return;
+
+    c->ring_ms_last = now_ms;
+    c->rings_sent++;
+    link_send_ctl(c->modem_ctl, LINK_MSG_RING);
+}
+
+int sip_step(struct sipcall *c, unsigned long now_ms)
+{
+    if (service_modem_ctl(c) < 0) return -1;
+    if (service_dm_ctl(c) < 0)    return -1;
+    if (relay_audio(c) < 0)       return -1;
+    service_ring(c, now_ms);
+    return 0;
+}
+
+/* ------------------------------------------------------------------------
+ * Spawning
+ * ------------------------------------------------------------------------ */
+
+static int spawn_modem(const char *self, const char *role, int *audio, int *ctl)
+{
+    int a[2], c[2];
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, a) != 0) return -1;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, c) != 0) return -1;
+
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        char afd[16], cfd[16];
+        close(a[1]); close(c[1]);
+        snprintf(afd, sizeof(afd), "%d", a[0]);
+        snprintf(cfd, sizeof(cfd), "%d", c[0]);
+        /* Always dmframe: d-modem speaks socket_frame and nothing else. */
+        execl(self, self, "modem", afd, cfd, role, "dmframe", (char *)NULL);
+        _exit(127);
+    }
+    close(a[0]); close(c[0]);
+    *audio = a[1];
+    *ctl   = c[1];
+    return (int)pid;
+}
+
+static int spawn_dmodem(const char *dialstr, int *audio, int *ctl)
+{
+    int a[2], c[2];
+    const char *bin = getenv("HSF_DMODEM");
+
+    if (!bin) bin = DMODEM_DEFAULT;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, a) != 0) return -1;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, c) != 0) return -1;
+
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        char afd[16], cfd[16];
+        close(a[1]); close(c[1]);
+        snprintf(afd, sizeof(afd), "%d", a[0]);
+        snprintf(cfd, sizeof(cfd), "%d", c[0]);
+        /*
+         * Credentials are NOT passed here. d-modem reads SIP_SERVER, SIP_USER
+         * and SIP_PASSWORD from the environment, which fork/exec inherits for
+         * free -- so keeping them out of argv costs nothing and keeps the
+         * password off every `ps` on the machine.
+         */
+        execl(bin, bin, dialstr, afd, cfd, (char *)NULL);
+        _exit(127);
+    }
+    close(a[0]); close(c[0]);
+    *audio = a[1];
+    *ctl   = c[1];
+    return (int)pid;
+}
+
+int sipmode_run(const char *self, const char *dialstr)
+{
+    struct sipcall c;
+    int answer = (dialstr && strcmp(dialstr, "answer") == 0);
+    int m_audio, m_ctl, d_audio, d_ctl;
+    pid_t m_pid, d_pid;
+
+    signal(SIGINT, on_sig);
+    signal(SIGPIPE, SIG_IGN);
+
+    /*
+     * The control channel MUST be live in this mode. HSF_NOCTL exists because
+     * the modem-to-slmodemd channel spoke a format we did not; that is now
+     * exactly what this file translates. Leaving it set would silence the hook
+     * reports we key every verb off, and the answering side would additionally
+     * be given a bare ATA instead of waiting for our ring -- so clear it rather
+     * than inherit whatever the caller's shell happens to have.
+     */
+    unsetenv("HSF_NOCTL");
+
+    m_pid = spawn_modem(self, answer ? "answer" : "originate", &m_audio, &m_ctl);
+    if (m_pid < 0) {
+        fprintf(stderr, "sip: cannot spawn modem process\n");
+        return 1;
+    }
+    d_pid = spawn_dmodem(answer ? "" : dialstr, &d_audio, &d_ctl);
+    if (d_pid < 0) {
+        fprintf(stderr, "sip: cannot spawn d-modem\n");
+        kill(m_pid, SIGTERM);
+        return 1;
+    }
+
+    printf("[sip] modem pid %d, d-modem pid %d, mode %s%s%s\n",
+           (int)m_pid, (int)d_pid, answer ? "answer" : "originate",
+           answer ? "" : ", dialling ", answer ? "" : dialstr);
+    fflush(stdout);
+
+    sip_init(&c, m_audio, m_ctl, d_audio, d_ctl, dialstr, answer);
+
+    struct timespec t0, now;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+
+    while (!stop) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        unsigned long ms = (unsigned long)((now.tv_sec - t0.tv_sec) * 1000L
+                         + (now.tv_nsec - t0.tv_nsec) / 1000000L);
+        if (sip_step(&c, ms) < 0) {
+            fprintf(stderr, "[sip] a peer closed\n");
+            break;
+        }
+        struct timespec nap = { 0, 1000000 };   /* 1 ms */
+        nanosleep(&nap, NULL);
+    }
+
+    printf("[sip] frames modem->sip %lu, sip->modem %lu; "
+           "verbs %lu; rings %lu\n",
+           c.frames_to_dm, c.frames_to_modem, c.verbs_sent, c.rings_sent);
+
+    close(m_audio); close(m_ctl); close(d_audio); close(d_ctl);
+    kill(m_pid, SIGTERM);
+    kill(d_pid, SIGTERM);
+    { int s; waitpid(m_pid, &s, 0); waitpid(d_pid, &s, 0); }
+    return 0;
+}

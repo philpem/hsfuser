@@ -65,6 +65,24 @@ void dmf_make_volume(uint8_t *frame324, int value);
 int  dmf_frame_type(const uint8_t *frame324);
 
 /*
+ * Reassembling frames off a stream socket.
+ *
+ * A 324-byte frame is not guaranteed to arrive in one read, so a partial has to
+ * be carried between calls. d-modem's own get_frame treats a short read as an
+ * error and carries on with a half-filled buffer, which is a bug worth not
+ * copying. Keep one of these per direction, per fd.
+ */
+struct dmf_stream {
+    uint8_t part[DMF_FRAME_BYTES];
+    int     n;
+};
+
+/* Non-blocking: reads whatever COMPLETE frames are available into out[],
+ * returns how many, or -1 if the peer closed or the fd errored. */
+int dmf_stream_read(int fd, struct dmf_stream *st,
+                    uint8_t out[][DMF_FRAME_BYTES], int maxout);
+
+/*
  * Call control, which rides the same wire as the audio.
  *
  * d-modem carries call setup in SIP_INFO frames rather than a separate
