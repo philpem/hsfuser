@@ -533,6 +533,102 @@ every cycle, and the mapping is **not** in extension order:
 no two makes agree on which one carries the model name, and the Courier answers
 `ATI3` with a call timer that looks like an identification and is not.
 
+## 9. Why the analogue hop costs a rate step — measured
+
+§8 established that both hardware modems land on 31200 where HSF-to-HSF reaches
+33600 over the same PBX, and that our own receiver measured the channel as good
+for 31200. This is what that step actually is.
+
+### The measurement comes free with every call
+
+V.34 phase 2 sends **~21 equal-amplitude tones on a 150 Hz grid** — a calibrated
+sweep, transmitted by the peer to a standard, specifically so the far end can
+measure the channel. Every recorded call therefore contains a frequency response
+measurement of its own path, needing no cooperation from the peer and no extra
+call. `tools/v34probe.py` recovers it from any `captures/*/audio.wav`.
+
+Averaged over every probe repetition in each call, normalised to the 800–2400 Hz
+mean so that peers transmitting at their own levels stay comparable:
+
+| Hz | HSF↔HSF (33600) | SupraExpress (31200) | Oli'Net (31200) | Courier (28800) |
+|---|---|---|---|---|
+| 300–3300 | flat, ±1.5 dB | flat, ±2.6 | flat, ±1.5 | flat, ±2.7 |
+| 3450 | −0.1 | −1.1 | −2.9 | −3.8 |
+| 3600 | **+1.4** | **−2.1** | **−4.6** | **−4.6** |
+| 3750 | **−0.0** | **−8.8** | **−11.2** | **−9.9** |
+
+**The pure SIP path is flat to 3750 Hz. All three analogue paths roll off at the
+top of the band** — 2 to 4.6 dB down at 3600, and 9 to 11 dB at 3750.
+
+### Why that costs exactly one step
+
+V.34 at 3429 baud on a 1959 Hz carrier occupies **244–3674 Hz**, so 3600 Hz is
+*inside* the working band, close to its upper edge. Losing 2–5 dB there removes
+margin from the band edge and so reduces the achievable bits per symbol.
+
+Everything else is ruled out by measurement:
+
+- **Not the symbol rate.** All four paths negotiated 3429 baud, the highest
+  available — measured from the occupied bandwidth of the trained signal. The
+  rate difference is bits per symbol at the same baud, which is an SNR-margin
+  question by definition.
+- **Not the codec.** Every path is A-law end to end: 100 % of received samples
+  land exactly on the A-law grid, 3 % on μ-law's. No transcoding stage, so §1's
+  tandem-companding penalty does not apply here.
+- **Not gross frequency response.** Flat within a couple of dB from 300 to 3300
+  on every path, analogue hop or not.
+- **Not echo.** Echo return loss measures 33–37 dB on all four, including the
+  pure SIP path that reaches 33600 — the spread is about 4 dB and does not order
+  with the rates.
+
+### This validates §3's model, and corrects it
+
+§3 modelled a VG204 ATA as flat to 3300, then −6.2 dB at 3400, −15.5 at 3700.
+The real analogue hop measured here is **flat to 3300 then rolling off** — the
+same shape, which is the part that matters, and a genuine confirmation that the
+modelled curve describes the right phenomenon.
+
+But it is roughly **twice as aggressive in dB** as the real thing:
+
+| | model (§3) | measured |
+|---|---|---|
+| ~3400–3450 | −6.2 dB | −1.1 to −3.8 dB |
+| ~3700–3750 | −15.5 dB | −8.8 to −11.2 dB |
+
+That explains a discrepancy left open in §3: the modelled VG204 combined with
+tilt and noise dropped to 28800 and then 24000, while a real ATA costs a single
+step. The model's band edge is too steep. Anyone using `CHAN_LINE` to represent
+a typical ATA should expect it to be pessimistic by about a rate step.
+
+### The driver already measures all of this, and we cannot read it
+
+The SCR trace shows the datapump doing exactly this measurement — and every
+number destroyed by the `INT_MIN` formatter bug of
+[debug-trace.md](debug-trace.md) §9:
+
+```
+ALL/V34Call/phase2/probing/results -   RxLevel       =--2147483648.-2147483648
+ALL/V34Call/phase2/probing/results -   NoiseLevel    =--2147483648.-2147483648
+ALL/V34Call/phase2/probing/results -   HarmonicLevel =--2147483648.-2147483648
+ALL/V34Call/phase2/probing/results  3450    --2147483648.-2147483648
+ALL/V34Call/phase2/probing/results ^^^ SNR of L2 Is  = --2147483648.-2147483648 dB
+```
+
+Received level, noise level, harmonic distortion, the per-tone response table
+from 150 to 3750 Hz, the noise slope and the L1/L2 SNRs — the complete channel
+characterisation, computed by the modem, unreadable.
+
+**So the bug is not cosmetic.** It was closed on the grounds that only the trace
+consumes it; this investigation is what the trace was for, and it had to be done
+the long way round instead.
+
+Worth noting for whoever returns to it: these particular lines carry **one float
+each**. The shim in `fix/format-floats` failed because trailing conversions on
+multi-value lines read past the end of the argument list and got garbage that
+looked like pointers — a hazard that does not exist on a line with a single
+conversion. A fix restricted to the last conversion in a format string would
+recover precisely this table while never dereferencing past the arguments.
+
 ## What is not modelled
 
 - **Real network transport with independent clocks.** §7 is a real network, but

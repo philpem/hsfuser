@@ -199,7 +199,13 @@ say so — but echo, delay and frequency response can still be recovered from
 arbitrary traffic by correlating ch0 against ch1, which is why TX is recorded
 alongside RX on one timebase and deliberately **not** delay-aligned.
 
-To characterise a path properly, send known signals instead:
+`tools/v34probe.py captures/*/audio.wav` needs no stimulus at all. V.34 phase 2
+sends 21 equal-amplitude tones on a 150 Hz grid so the far end can measure the
+channel, so **every recorded call already contains a calibrated frequency sweep**
+— including calls to peers we do not control. This is how §9 measured the
+analogue hop.
+
+To characterise a path properly with our own signals:
 
 ```sh
 ./build/hsfuser probe <audio_fd> [out.wav]      # live
