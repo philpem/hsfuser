@@ -853,11 +853,24 @@ the band edge also unbalances the hybrid. That would be the way to get a real
 hybrid response to fit `echo.c` against, and it is a gateway setting rather than
 a code change.
 
-### A stale config file
+### Which config is which, and when it changed
 
-`/srv/tftp/incoming/vg204-runconf` carries no impedance line and is dated five
-days before these measurements, so it reflects the **default** setting and not
-the `complex2` the device is running. Read the device, not the file.
+Two saved configs exist and the difference between them is **exactly** the four
+`impedance complex2` lines — nothing else differs:
+
+| file | device's own "last configuration change" | impedance |
+|---|---|---|
+| `vg204-runconf` | Wed 12 Aug 2026 07:38 UTC | *(absent — default)* |
+| `vg204-runconf-new` | **Sun 16 Aug 2026 10:46 UTC** | `complex2` on all four ports |
+
+That timestamp is the one that matters, and it is the device's, not the file's.
+`complex2` was applied **the day before** every measurement in §9 and §11, so
+all of them — the line re-fit and all three chirp runs — were taken with it in
+place. The earlier `CHAN_LINE` fit predates it and was on the default.
+
+Take the change date from the config header rather than the file's mtime: the
+older file was *saved* five days after the change it records, which would put a
+measurement on the wrong side of the boundary if trusted.
 
 ## What is not modelled## What is not modelled
 
