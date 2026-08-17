@@ -170,7 +170,31 @@ int main(int argc, char **argv)
     hwloop_trace = getenv("HSF_TRACE") ? 1 : 0;
     if (getenv("HSF_SCR")) {
         char real[1024];
-        scr_file_name = getenv("HSF_SCR");
+        static char scr_named[512];
+        const char *want = getenv("HSF_SCR");
+
+        /*
+         * ONE TRACE FILE PER PROCESS, not per call.
+         *
+         * Both modem processes inherit the same HSF_SCR and were writing to the
+         * same file, interleaved. That makes the trace unusable for any
+         * comparison: two runs of identical code differ by a dozen line shapes
+         * purely from how the two processes interleaved, so a before/after diff
+         * cannot distinguish a real change from scheduling. It also means the
+         * two modems' views of the same call cannot be told apart, which is
+         * half the value of tracing a call at all.
+         *
+         * The role is known here, so put it in the name.
+         */
+        if (modem_mode && role && *role) {
+            const char *dot = strrchr(want, '.');
+            int stem = dot ? (int)(dot - want) : (int)strlen(want);
+            snprintf(scr_named, sizeof(scr_named), "%.*s-%s%s",
+                     stem, want, role, dot ? dot : "");
+            scr_file_name = scr_named;
+        } else {
+            scr_file_name = (char *)want;
+        }
         /*
          * filp_open sandboxes every path under $HSFUSER_ROOT, so the file does
          * NOT appear where HSF_SCR says. Print where it actually lands -- not
