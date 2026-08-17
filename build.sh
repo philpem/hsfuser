@@ -56,6 +56,16 @@ for m in $MODULES; do
     # rename per-module so they don't collide.
     nm --defined-only "$src" | sed -n 's/.*__ksymtab_//p' | sort -u > "$OBJ/$m.keep"
     printf 'init_module\ncleanup_module\n' >> "$OBJ/$m.keep"
+
+    # src/dbgscr_format.c replaces CDbgScr::Format and has to call the same
+    # helpers the vendor's copy did -- especially Float2Str, which renders the
+    # digits. Reimplementing it would make every unaffected number differ in
+    # the last place; calling it keeps them byte-identical. fbks_mod defines
+    # them all, so they stay exported there.
+    if [ "$m" = "fbks_mod" ]; then
+        printf 'OsStrLen\nOsStrCat\nOsStrnCpy\nOsSprintf\nFloat2Str__FPcf\n__ls__7CDbgScrPc\n' \
+            >> "$OBJ/$m.keep"
+    fi
     sort -u -o "$OBJ/$m.keep" "$OBJ/$m.keep"
 
     # Everything else global becomes local -- EXCEPT symbols living in
@@ -71,6 +81,26 @@ for m in $MODULES; do
 
     comm -23 "$OBJ/$m.allglob" "$OBJ/$m.keep" > "$OBJ/$m.local"
 
+    # CDbgScr::Format stays GLOBAL and is WEAKENED instead of localised, so our
+    # own strong definition in src/dbgscr_format.c wins for every one of the
+    # ~800 named relocations each module has against it. Six modules carry a
+    # copy; they were verified byte-identical in behaviour (169 instructions
+    # each) before collapsing them, and multiple weak definitions are legal, so
+    # they stop colliding for the same reason localising them used to prevent.
+    # See docs/debug-trace.md section 9.
+    # OPT-IN ONLY: HSF_FORMAT_SHIM=1. The shim works and recovers real values,
+    # but it SEGFAULTS on the very lines it repairs -- see docs section 9.11.
+    # Default builds keep the vendor Format, which is honestly broken rather
+    # than dangerous.
+    FMT_SYM=Format__7CDbgScrPce
+    if [ -n "$HSF_FORMAT_SHIM" ] && grep -qx "$FMT_SYM" "$OBJ/$m.local"; then
+        grep -vx "$FMT_SYM" "$OBJ/$m.local" > "$OBJ/$m.local.tmp"
+        mv "$OBJ/$m.local.tmp" "$OBJ/$m.local"
+        weaken=(--weaken-symbol="$FMT_SYM")
+    else
+        weaken=()
+    fi
+
     # dbgscr_mod's SCR trace is switched on by a module parameter, which
     # insmod used to patch by name. We link statically, so expose the symbol
     # and let the harness set it before calling init.
@@ -78,7 +108,7 @@ for m in $MODULES; do
     if [ "$m" = "dbgscr_mod" ]; then
         extra=(--globalize-symbol=scr_file_name --globalize-symbol=scr_active)
     fi
-    objcopy "${extra[@]}" --localize-symbols="$OBJ/$m.local" \
+    objcopy "${extra[@]}" "${weaken[@]}" --localize-symbols="$OBJ/$m.local" \
             --redefine-sym "init_module=hsf_init_$m" \
             --redefine-sym "cleanup_module=hsf_cleanup_$m" \
             "$src" "$dst"
@@ -94,6 +124,12 @@ echo "== compiling support code =="
 CFLAGS="-m32 -g -O1 -fno-strict-aliasing -Wall -Wno-unused-parameter -Wno-builtin-declaration-mismatch"
 gcc $CFLAGS -c "$TOP/src/kstubs.c" -o "$OBJ/kstubs.o"
 gcc $CFLAGS -c "$TOP/src/hwloop.c" -o "$OBJ/hwloop.o"
+if [ -n "$HSF_FORMAT_SHIM" ]; then
+    gcc $CFLAGS -c "$TOP/src/dbgscr_format.c" -o "$OBJ/dbgscr_format.o"
+    echo "   CDbgScr::Format shim ENABLED (HSF_FORMAT_SHIM) -- see docs 9.11"
+else
+    : > "$OBJ/dbgscr_format.c.empty"; gcc $CFLAGS -x c -c /dev/null -o "$OBJ/dbgscr_format.o"
+fi
 gcc $CFLAGS -c "$TOP/src/pair.c"   -o "$OBJ/pair.o"
 gcc $CFLAGS -c "$TOP/src/pty.c"    -o "$OBJ/pty.o"
 gcc $CFLAGS -c "$TOP/src/exchange.c" -o "$OBJ/exchange.o"
@@ -113,7 +149,7 @@ gcc $CFLAGS -c "$TOP/src/main.c"   -o "$OBJ/main.o"
 
 echo "== linking =="
 gcc -m32 -g -no-pie -o "$TOP/build/hsfuser" \
-    "$OBJ/main.o" "$OBJ/kstubs.o" "$OBJ/hwloop.o" "$OBJ/pair.o" "$OBJ/pty.o" "$OBJ/link.o" "$OBJ/modemlink.o" "$OBJ/exchange.o" "$OBJ/sipmode.o" "$OBJ/probe.o" "$OBJ/probemode.o" "$OBJ/wavio.o" "$OBJ/dmframe.o" "$OBJ/resample.o" "$OBJ/g711.o" "$OBJ/impair.o" "$OBJ/linemodel.o" "$OBJ/drift.o" \
+    "$OBJ/main.o" "$OBJ/kstubs.o" "$OBJ/hwloop.o" "$OBJ/dbgscr_format.o" "$OBJ/pair.o" "$OBJ/pty.o" "$OBJ/link.o" "$OBJ/modemlink.o" "$OBJ/exchange.o" "$OBJ/sipmode.o" "$OBJ/probe.o" "$OBJ/probemode.o" "$OBJ/wavio.o" "$OBJ/dmframe.o" "$OBJ/resample.o" "$OBJ/g711.o" "$OBJ/impair.o" "$OBJ/linemodel.o" "$OBJ/drift.o" \
     $(for m in $MODULES; do echo "$OBJ/$m.o"; done) \
     -Wl,--no-as-needed -lm -lpthread
 

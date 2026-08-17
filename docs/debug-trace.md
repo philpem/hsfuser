@@ -882,6 +882,76 @@ not look like a float-promoted `double` (§9.8's exponent test), treat the slot 
 the `%C` argument form — dereference it, print the value, and advance **one**
 slot rather than two.
 
+### 9.11 The shim was built, and it does not work. Here is why that is the answer
+
+Implemented on branch `fix/format-floats` as `src/dbgscr_format.c`, opt-in via
+`HSF_FORMAT_SHIM=1`. **Default builds do not use it.**
+
+**What worked.** The displacement mechanism is sound and is worth keeping
+whatever happens to the rest. `build.sh` weakens `Format` in the six vendor
+objects and keeps it global; our strong definition then wins by ordinary ELF
+resolution, verified in the linked binary:
+
+```
+ours        00000000 T Format__7CDbgScrPce
+fbks_mod    00017940 W Format__7CDbgScrPce      (and five more, all W)
+```
+
+No byte-patching anywhere. Calling the vendor's own `Float2Str__FPcf` keeps
+unaffected numbers byte-identical rather than merely close.
+
+**And the fix genuinely recovers values.** Against the real trace, the repaired
+lines carry sensible numbers, including the trailing arguments §9.4 warned were
+junk:
+
+```
+before: Tx Power: Min --2147483648.-2147483648dBm Max --2147483648.-2147483648dBm Default 0.0dB
+after:  Tx Power: Min -15.0dBm Max -10.0dBm Default -10.0dBm Offset 0.0dB
+before: MSE: Low= --2147483648.-2147483648, High= ...
+after:  MSE: Low= -200.0, High= 0.0, Bad= 0.0
+```
+
+`Default 0.0dB` becoming `Default -10.0dBm Offset 0.0dB` is the cursor desync
+being repaired — exactly what the fix was for.
+
+**Why it is still wrong: it segfaults.** A traced run dies (`exit 139`, core
+dumped) where the same run with the vendor `Format` completes. Confirmed by
+removing one line — a build identical except that it does not dereference exits
+0 — so the cause is not in doubt.
+
+The reason is §9.4 turned back on itself. On an affected line the cursor
+desyncs, so **trailing `%f`s read past the end of the argument list** and get
+arbitrary stack contents. Those contents are, correctly, not float-representable
+doubles — so the fix classifies them as the pointer form and dereferences them.
+The vendor survives precisely *because* it never dereferences: it prints
+`INT_MIN` and moves on.
+
+So the discriminator does its job perfectly and is still not enough. It
+separates "a float-promoted double" from "not that", when what the fix actually
+needs is "a pointer the caller pushed" versus "stack garbage past the end of the
+arguments" — and **nothing in a varargs frame can tell those apart**. There is
+no argument count to consult. Validating the pointer before dereferencing only
+converts a crash into a guess, on the same missing information.
+
+**This corrects §9.8.** That section says the values are recoverable, on the
+grounds that the pointer is still pushed and can be dereferenced. True for a
+well-formed affected site, and false for the general case, which is the one that
+has to be handled: the sites where the argument list has run out are exactly the
+sites the fix must touch. Recoverable *in principle*, not *safely in practice*.
+
+**The deferral in §9.7 was right for a better reason than it gave.** The
+objection recorded there was taste — a heuristic patched into vendor code,
+changing what a diagnostic says. The real objection is stronger: the repair
+cannot be made safe with the information available at the call, and the honestly
+broken diagnostic we have is better than a dangerous one. A trace that prints
+`INT_MIN` costs nothing; a trace that crashes the modem costs a measurement.
+
+**What to keep.** The specifier table (§9.9), the two-slot correction (§9.9.0),
+and the weaken-and-replace mechanism are all independently useful and all
+verified. Anyone returning to this should start from the conclusion that the
+*formatter* is not where this can be fixed — the argument count is missing at
+the call site, so only the call sites themselves can supply it.
+
 ### 9.10 What this looked like in 2000 — inferred
 
 On the hardware this shipped for, the same call sites read the same pointer
