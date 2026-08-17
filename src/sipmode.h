@@ -75,6 +75,22 @@ struct sipcall {
     int  rec_tx_head, rec_tx_tail;
     int  rec_rx_head, rec_rx_tail;
     unsigned long rec_pairs, rec_tx_dropped, rec_rx_dropped;
+    unsigned long rec_tx_solo, rec_rx_solo;   /* slots one side never filled */
+
+    /*
+     * DIAL TONE. A real line answers an off-hook with dial tone, and the modem
+     * waits for it before dialling -- without it the AT layer gives up with
+     * NO DIALTONE and never places the call at all. exchange.c has always
+     * presented it; a SIP line is silent until the far end answers, so this
+     * side has to supply it too or the modem never gets as far as training.
+     *
+     * It stops at the first real audio from the far end, which is the answer
+     * tone: after that the line has something on it and we must not talk over
+     * it. The cap is a backstop for a call that is never answered.
+     */
+    int    dt_active;
+    double dt_phase1, dt_phase2;
+    unsigned long dt_frames;
     int  dial_max;            /* cap on those; HSF_DIAL_MAX                     */
 };
 

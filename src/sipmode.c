@@ -34,6 +34,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <poll.h>
+#include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,6 +47,11 @@
 #include "dmframe.h"
 #include "link.h"
 #include "sipmode.h"
+
+#define DT_F1     350.0        /* the two tones a British/US line presents */
+#define DT_F2     440.0
+#define DT_AMPL   5000.0
+#define DT_MAX_FR (30 * 50)    /* 30 s: a call unanswered by then is not coming */
 
 /* Where to find the SIP client. Overridable so the self-test, and anyone whose
  * checkout lives elsewhere, need not patch the source. */
@@ -155,7 +161,9 @@ static int service_modem_ctl(struct sipcall *c)
         if (strcmp(msg, LINK_MSG_OFFHOOK) == 0) {
             if (c->offhook == 1) continue;      /* not a transition */
             c->offhook = 1;
-            printf("[sip] modem off-hook\n");
+            c->dt_active = 1;
+            c->dt_frames = 0;
+            printf("[sip] modem off-hook, presenting dial tone\n");
             fflush(stdout);
             if (on_modem_offhook(c) < 0) return -1;
         } else if (strcmp(msg, LINK_MSG_ONHOOK) == 0) {
@@ -170,6 +178,7 @@ static int service_modem_ctl(struct sipcall *c)
              */
             int was_known = (c->offhook == 1);
             c->offhook = 0;
+            c->dt_active = 0;        /* an on-hook line presents nothing */
             if (!was_known) continue;
 
             printf("[sip] modem on-hook\n");
@@ -216,6 +225,7 @@ static int service_dm_ctl(struct sipcall *c)
              * would mean inventing a result code the modem did not produce.
              */
             c->remote_hung = 1;
+        c->dt_active = 0;            /* the call is over; do not hold the line open */
             c->ring_pending = 0;
         }
     }
@@ -243,14 +253,82 @@ static void rec_push(int16_t (*q)[DMF_FRAME_8K], int *head, int tail,
     *head = next;
 }
 
+/* Overwrite a frame with dial tone. Same two tones and level as exchange.c, so
+ * the modem cannot tell the two harnesses apart. */
+static void gen_dialtone(struct sipcall *c, int16_t *buf, int n)
+{
+    double s1 = 2.0 * M_PI * DT_F1 / DMF_RATE_8K;
+    double s2 = 2.0 * M_PI * DT_F2 / DMF_RATE_8K;
+    int i;
+
+    for (i = 0; i < n; i++) {
+        double v = DT_AMPL * (sin(c->dt_phase1) + sin(c->dt_phase2)) * 0.5;
+        c->dt_phase1 += s1;
+        c->dt_phase2 += s2;
+        if (c->dt_phase1 > 2.0 * M_PI) c->dt_phase1 -= 2.0 * M_PI;
+        if (c->dt_phase2 > 2.0 * M_PI) c->dt_phase2 -= 2.0 * M_PI;
+        buf[i] = (int16_t)(v > 32767.0 ? 32767.0 : v < -32768.0 ? -32768.0 : v);
+    }
+}
+
+/* Is there anything on this frame, or is the far end still silent? */
+static int frame_has_audio(const uint8_t *frame)
+{
+    int16_t pcm[DMF_FRAME_8K];
+    int i;
+
+    if (dmf_frame_type(frame) != DMF_TYPE_AUDIO) return 0;
+    dmf_get_audio(frame, pcm, DMF_FRAME_8K);
+    for (i = 0; i < DMF_FRAME_8K; i++)
+        if (pcm[i] > 64 || pcm[i] < -64) return 1;   /* above idle noise */
+    return 0;
+}
+
 static void rec_drain(struct sipcall *c)
 {
-    while (c->rec_tx_head != c->rec_tx_tail && c->rec_rx_head != c->rec_rx_tail) {
-        wav_write(&c->wav, c->rec_tx[c->rec_tx_tail], c->rec_rx[c->rec_rx_tail],
-                  DMF_FRAME_8K);
-        c->rec_tx_tail = (c->rec_tx_tail + 1) % SIP_REC_Q;
-        c->rec_rx_tail = (c->rec_rx_tail + 1) % SIP_REC_Q;
-        c->rec_pairs++;
+    static const int16_t silence[DMF_FRAME_8K] = { 0 };
+
+    for (;;) {
+        int txd = (c->rec_tx_head - c->rec_tx_tail + SIP_REC_Q) % SIP_REC_Q;
+        int rxd = (c->rec_rx_head - c->rec_rx_tail + SIP_REC_Q) % SIP_REC_Q;
+
+        if (txd && rxd) {                      /* the ordinary case */
+            wav_write(&c->wav, c->rec_tx[c->rec_tx_tail],
+                      c->rec_rx[c->rec_rx_tail], DMF_FRAME_8K);
+            c->rec_tx_tail = (c->rec_tx_tail + 1) % SIP_REC_Q;
+            c->rec_rx_tail = (c->rec_rx_tail + 1) % SIP_REC_Q;
+            c->rec_pairs++;
+            continue;
+        }
+
+        /*
+         * ONE DIRECTION RUNNING DRY MUST NOT COST US THE OTHER.
+         *
+         * A call where the far end sends nothing back -- which is what a failed
+         * SIP negotiation looks like -- otherwise fills the TX queue and starts
+         * dropping, and the first live call lost 93% of its transmit capture
+         * that way. That is the wrong trade: what we transmitted is exactly the
+         * record we need to work out why nothing came back.
+         *
+         * Pairing TX against silence is also the HONEST record. If no frame
+         * arrived for that slot, silence is what the modem heard. The same
+         * applies in reverse, before the modem starts producing.
+         */
+        if (txd > SIP_REC_Q / 2) {
+            wav_write(&c->wav, c->rec_tx[c->rec_tx_tail], silence, DMF_FRAME_8K);
+            c->rec_tx_tail = (c->rec_tx_tail + 1) % SIP_REC_Q;
+            c->rec_pairs++;
+            c->rec_tx_solo++;
+            continue;
+        }
+        if (rxd > SIP_REC_Q / 2) {
+            wav_write(&c->wav, silence, c->rec_rx[c->rec_rx_tail], DMF_FRAME_8K);
+            c->rec_rx_tail = (c->rec_rx_tail + 1) % SIP_REC_Q;
+            c->rec_pairs++;
+            c->rec_rx_solo++;
+            continue;
+        }
+        break;
     }
 }
 
@@ -271,9 +349,10 @@ void sip_close_recording(struct sipcall *c)
      * path; topping up with silence would erase it.
      */
     printf("[sip] recorded %lu frame pairs (%.1f s); "
-           "unpaired tx %d rx %d, dropped tx %lu rx %lu\n",
-           c->rec_pairs, c->rec_pairs * 0.02, tx_left, rx_left,
-           c->rec_tx_dropped, c->rec_rx_dropped);
+           "tx-only %lu, rx-only %lu, unpaired tx %d rx %d, "
+           "dropped tx %lu rx %lu\n",
+           c->rec_pairs, c->rec_pairs * 0.02, c->rec_tx_solo, c->rec_rx_solo,
+           tx_left, rx_left, c->rec_tx_dropped, c->rec_rx_dropped);
     fflush(stdout);
 }
 
@@ -304,6 +383,19 @@ static int relay_audio(struct sipcall *c)
     for (int i = 0; i < n; i++) {
         if (dmf_frame_type(fr[i]) != (int)DMF_TYPE_AUDIO) continue;
         if (c->remote_hung) memset(fr[i] + 4, 0, DMF_FRAME_8K * 2);
+        if (c->dt_active) {
+            if (frame_has_audio(fr[i]) || ++c->dt_frames > DT_MAX_FR) {
+                c->dt_active = 0;
+                printf("[sip] dial tone off after %lu frames (%.1f s)%s\n",
+                       c->dt_frames, c->dt_frames * 0.02,
+                       c->dt_frames > DT_MAX_FR ? " -- timed out" : ", far end has audio");
+                fflush(stdout);
+            } else {
+                int16_t dt[DMF_FRAME_8K];
+                gen_dialtone(c, dt, DMF_FRAME_8K);
+                dmf_make_audio(fr[i], dt, DMF_FRAME_8K);
+            }
+        }
         if (link_write_all(c->modem_audio, fr[i], DMF_FRAME_BYTES) < 0) return -1;
         c->frames_to_modem++;
         if (c->recording && dmf_frame_type(fr[i]) == DMF_TYPE_AUDIO)

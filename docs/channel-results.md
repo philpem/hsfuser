@@ -371,10 +371,70 @@ jitter, resampling for offset — and an implementation needs both. What it must
 not do is reconcile clock offset by letting the jitter buffer slip, which is
 the single combination these measurements say will not work.
 
+## 7. The first live call — 33600 over real SIP/RTP
+
+Extension to extension through the bench Asterisk, both ends HSF, one `hsfsip`
+endpoint each:
+
+```
++MCR: V34
++MRR: 33600, 33600
++ER: LAPM
++DR: V.42B
+CONNECT 33600
+```
+
+Both sides report it — the answering side saw `RING`, answered, and trained to
+the same rate. **Full rate, over a real packet network, with no channel model
+in the path.**
+
+Measured conditions during the call, from the endpoint's own RTCP:
+
+| | value |
+|---|---|
+| rx packets | 6416, **1 lost** (0.016 %), 0 duplicated, 0 reordered |
+| rx jitter | mean 431 µs, max 2875 µs |
+| tx packets | 6418, 0 lost |
+| round-trip time | mean 1112 µs, max 2746 µs |
+| ring underruns / overruns | 0 / 246 |
+
+This is a benign path, and that is the point of running it first: it is the
+control. Loss of 0.016 % is far below the ~0.5 % §4 measured as free, and 2.9 ms
+of jitter is nothing against a 20 ms frame. **The model predicted full rate here
+and reality agrees**, which is the first evidence that the modelled results mean
+anything about real paths.
+
+The 246 overruns are worth noting rather than dismissing: both endpoints ran on
+one machine and therefore one clock, so that is not clock offset — it is the
+ring's pacing against RTP arrival. On a trunk, where the oscillators really are
+independent, this is the counter that matters (§5, and the ASRC that does not
+yet exist).
+
+### Three things the live call found that no self-test had
+
+1. **RTP port collision.** pjsua defaults the media port to a fixed 4000 with no
+   range, so two endpoints on one machine collide: the second fails to bind, its
+   INVITE fails transport selection, and the call limps. Every test until then
+   had run one endpoint at a time — and running both ends on one host is exactly
+   what an extension-to-extension test is.
+
+2. **No dial tone on the SIP line.** `exchange.c` has always presented dial tone;
+   a SIP line is silent until the far end answers. The modem waited for it and
+   gave up with `NO DIALTONE`, never placing the call at all. `sipmode.c` now
+   presents the same 350+440 Hz until the far end has audio, so the two harnesses
+   are indistinguishable to the modem.
+
+3. **The capture lost 93 % of itself.** With the far end silent, the transmit
+   queue filled and dropped 7003 of 7499 frames. That is the wrong trade: what we
+   transmitted is exactly the record needed to work out why nothing came back.
+   One direction running dry now pairs against silence, which is also the honest
+   record — if no frame arrived, silence is what the modem heard.
+
 ## What is not modelled
 
-- **Real network transport.** Both modems run on one machine over socketpairs,
-  so there is no genuine two-oscillator drift, only the modelled kind.
+- **Real network transport with independent clocks.** §7 is a real network, but
+  both endpoints were on one machine and therefore one oscillator. A trunk call
+  is still the only way to see genuine two-crystal drift.
 - **An adaptive jitter buffer.** `CHAN_JBUF_MS` is a fixed depth, which is the
   right shape for asking how deep a buffer has to be, and matches what a real
   receiver does with a late packet — discard it. A real one grows and

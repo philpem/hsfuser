@@ -580,6 +580,9 @@ static int register_account(void)
          */
         PJ_LOG(3, (THIS_FILE, "no SIP_SERVER/SIP_USER/SIP_PASSWORD -- "
                               "running unregistered"));
+        pjsua_acc_config_default(&acc);
+        acc.rtp_cfg.port       = (unsigned)env_int("HSFSIP_RTP_PORT", 4000);
+        acc.rtp_cfg.port_range = (unsigned)env_int("HSFSIP_RTP_RANGE", 200);
         return pjsua_acc_add_local(g_tp, PJ_TRUE, &g_acc) == PJ_SUCCESS
                ? 0 : -1;
     }
@@ -595,6 +598,23 @@ static int register_account(void)
     acc.cred_info[0].username  = pj_str((char *)user);
     acc.cred_info[0].data_type = PJSIP_CRED_DATA_PLAIN_PASSWD;
     acc.cred_info[0].data      = pj_str((char *)pass);
+
+    /*
+     * RTP PORT, and why it needs a range.
+     *
+     * pjsua defaults this to a FIXED 4000, so two instances on one machine
+     * collide: the second gets "RTP socket bind() ... Address already in use",
+     * its INVITE fails transport selection, and the call limps or dies. That
+     * cost a live call to find, because every test until then ran one endpoint
+     * at a time -- and running both ends on one host is exactly what an
+     * extension-to-extension test does.
+     *
+     * A range lets the second instance step past the first without either
+     * needing to be told about the other. HSFSIP_RTP_PORT still pins it when a
+     * firewall needs a known port.
+     */
+    acc.rtp_cfg.port       = (unsigned)env_int("HSFSIP_RTP_PORT", 4000);
+    acc.rtp_cfg.port_range = (unsigned)env_int("HSFSIP_RTP_RANGE", 200);
 
     /* `id` carries the user and server; the password is never logged. */
     PJ_LOG(3, (THIS_FILE, "registering as %s", id));
