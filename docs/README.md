@@ -163,3 +163,6 @@ Open, deferred: the SCR trace prints floats as `-2147483648` on some lines —
 root-caused to a vendor bug in `CDbgScr::Format` and fully documented in
 [debug-trace.md](debug-trace.md) §9. Cosmetic, but the values *are* recoverable
 if we choose to fix it; §9.8 lays out the four ways and their trade-offs.
+- [running-tests.md](running-tests.md) — how to build, run the self-tests,
+  take measurements over the modelled channel, place live SIP calls, and drive
+  the bench's hardware modems. Start here.

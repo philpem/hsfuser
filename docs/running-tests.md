@@ -1,0 +1,221 @@
+# Running the tests and taking measurements
+
+Everything here is reproducible from a clean clone. Tests are grouped by what
+they cost: self-tests are free and fast, modelled-channel runs cost minutes,
+live calls cost a PBX and possibly money.
+
+---
+
+## 0. Build
+
+```sh
+git clone --recursive git@github.com:philpem/hsfuser.git
+cd hsfuser
+./build.sh        # 32-bit modem, channel models, self-tests. Seconds.
+```
+
+`build.sh` unpacks the vendor driver from `third_party/olitec/` on first run.
+Needs `gcc-multilib` — the vendor objects are x86-32.
+
+For SIP work only:
+
+```sh
+git submodule update --init    # if you did not clone --recursive
+./build-sip.sh                 # builds pjproject once, then hsfsip. Minutes.
+./build/hsfsip --selfcheck     # asserts the media config is modem-safe
+```
+
+`--selfcheck` has teeth: it exits non-zero if the jitter buffer is pinned or set
+to discard, which are the two settings that quietly break V.34.
+
+---
+
+## 1. Self-tests — free, run them always
+
+```sh
+./build.sh                     # runs them as part of the build
+for t in build/t_*; do "$t" || echo "FAILED: $t"; done
+```
+
+Nine of them. They cover the resampler's response, the G.711 codecs and tandem
+transcoding, the channel impairments, the line model, the clock-offset model,
+the frame codec, the SIP relay and its dial guards, the SIP endpoint's ring, and
+the line probe against known answers.
+
+They are the first thing to run after any change and the first thing to check
+when a measurement looks strange.
+
+---
+
+## 2. One call over the modelled channel
+
+```sh
+python3 tools/exchangetest.py
+```
+
+Two modem processes, one channel between them, verified data both directions.
+Expect `+MRR: 33600, 33600` and `VERIFIED` twice.
+
+**Always drive through `exchangetest.py`.** Running `hsfuser exchange` with
+nothing reading the PTYs fills the master buffers and stalls the DTE, which
+looks exactly like a training failure.
+
+Impairments are `CHAN_*` environment variables, documented in `src/impair.h`:
+
+```sh
+CHAN_SNR=33 CHAN_LOSS=0.01 CHAN_LINE=1 HSF_COMPAND=alaw \
+    HSF_WIRE=dmframe python3 tools/exchangetest.py
+```
+
+| variable | what |
+|---|---|
+| `CHAN_SNR` | AWGN, dB against the signal actually present |
+| `CHAN_LOSS` / `CHAN_BURST` | frame loss rate and mean burst length |
+| `CHAN_DELAY_MS` | bulk one-way delay |
+| `CHAN_JITTER_MS` / `CHAN_JBUF_MS` | network jitter, and the buffer covering it |
+| `CHAN_DRIFT_PPM` | clock offset as whole-sample **slip** |
+| `CHAN_SMOOTH_PPM` | clock offset done **smoothly** (`drift.c`) |
+| `CHAN_LINE` / `CHAN_TILT` | VG204 ATA response, and tilt across the band |
+| `CHAN_SEED` | channel realization — **see below** |
+| `HSF_COMPAND` | `alaw` / `ulaw` |
+| `HSF_WIRE=dmframe` | 8 kHz `socket_frame` instead of our 16 kHz block format |
+
+---
+
+## 3. Measuring properly — many trials, not one
+
+**A single call is not a measurement.** Two wrong conclusions in this project
+came from treating it as one. Use the sweep harness:
+
+```sh
+tools/sweep.py -n 15 -j 2 'clean (control):' 'loss 1%:CHAN_LOSS=0.01'
+```
+
+It reports a connect rate with a Wilson interval and — usually the informative
+half — the median and quartiles of the negotiated rate.
+
+Three rules, each learned the hard way:
+
+1. **Always include a `clean` control condition.** If it is not ~100 %, discard
+   the run: the rig is the problem, not the channel.
+2. **`-j 2`.** The exchange paces against the wall clock, so an overloaded
+   machine makes calls run slower than real time and a fixed training timeout
+   expires early — indistinguishable from a bad channel. `-j 4` costs about 10 %
+   in spurious failures on a 12-core box; `-j 2` is clean.
+3. **Let the seed vary.** `sweep.py` sets `CHAN_SEED` per trial. Pinning it
+   measures one realization N times, not the impairment — that produced a
+   confident, entirely false result before it was caught.
+
+Above about 1 % loss the connect rate saturates and only the *rate* moves, so
+read the median column, not pass/fail.
+
+---
+
+## 4. Live SIP calls
+
+```sh
+tools/livecall.sh <secret-file> <number> [seconds] [label]
+```
+
+Reads credentials at point of use, applies the audited media settings and the
+dial guards, verifies the media config **before** dialling, and writes
+everything to `captures/<date>-<label>/`:
+
+| file | |
+|---|---|
+| `audio.wav` | stereo, ch0 TX, ch1 RX, 8 kHz — the artefact that matters |
+| `call.log` | full log including RTCP |
+| `conditions.txt` | everything needed to repeat the run (no password) |
+| `probe.txt` / `.json` | analysis, where the capture allows it |
+
+### Two endpoints on one machine
+
+They must not collide. Give each its own SIP and RTP port:
+
+```sh
+# answering side
+HSFSIP_PORT=5080 HSFSIP_RTP_PORT=4000 tools/livecall.sh \
+    ~/dev/sip-D-modem/asterisk-login-4343.secret answer 240 ext-answer &
+sleep 15                       # let it register before calling it
+
+# originating side
+HSFSIP_PORT=5082 HSFSIP_RTP_PORT=4100 tools/livecall.sh \
+    ~/dev/sip-D-modem/asterisk-login-4242.secret 4343 150 ext-originate
+```
+
+pjsua defaults the RTP port to a fixed 4000, so without `HSFSIP_RTP_PORT` the
+second endpoint fails to bind and the call limps. Verify registration succeeded
+(`registration success, status=200`) before dialling — a call to an unregistered
+extension just fails.
+
+### Safety
+
+The PBX reaches the PSTN. `HSF_DIAL_ALLOW` restricts destinations and
+`HSF_DIAL_MAX` (default 3) bounds retries — a modem that fails to train hangs up
+and tries again, and each retry is a real call. `livecall.sh` sets both.
+
+---
+
+## 5. Hardware modem interop
+
+The bench has three real modems on this machine's USB serial ports. **Verify
+which is which at the start of every cycle** — the notes are explicit that node
+names and cabling must not be assumed stable, and a mis-identified modem
+silently attributes one device's results to another.
+
+```sh
+tools/modem-id.sh              # ATI3/ATI4 on every /dev/ttyUSB*
+```
+
+As measured on 2026-08-17 — note this is **not** in extension order:
+
+| device | modem | extension |
+|---|---|---|
+| `/dev/ttyUSB0` | Oli'Net V92 | 1903 |
+| `/dev/ttyUSB1` | USRobotics Courier HST Dual Standard V.34 | 1902 |
+| `/dev/ttyUSB2` | SupraExpress 56e PRO | 1901 |
+
+To have one answer a call, set auto-answer and leave it holding the port:
+
+```sh
+tools/modem-answer.sh /dev/ttyUSB1 120   # ATS0=1, then watch for 120 s
+```
+
+Then dial its extension from hsfuser as in §4. The Courier is the one that
+matters most: it is a reference V.34 implementation, and every other
+measurement in this project has had *our own code at both ends*, where a shared
+misreading of V.34 would be invisible.
+
+---
+
+## 6. Analysing a capture offline
+
+```sh
+./build/hsfuser probe-file captures/<dir>/audio.wav
+```
+
+The full report needs the probe's own stimulus. For a modem-call capture it will
+say so — but echo, delay and frequency response can still be recovered from
+arbitrary traffic by correlating ch0 against ch1, which is why TX is recorded
+alongside RX on one timebase and deliberately **not** delay-aligned.
+
+To characterise a path properly, send known signals instead:
+
+```sh
+./build/hsfuser probe <audio_fd> [out.wav]      # live
+PROBE_CLOCK_S=60 ./build/hsfuser probe-file in.wav
+```
+
+---
+
+## 7. What "good" looks like
+
+| test | expected |
+|---|---|
+| self-tests | 9/9 |
+| `exchangetest.py` | `+MRR: 33600, 33600`, `VERIFIED` twice |
+| clean sweep control | ~100 % connect, median 33600 |
+| live ext-to-ext SIP | `CONNECT 33600` both sides |
+
+Anything below that is a finding — check the control first, then the rig, then
+believe the channel.
