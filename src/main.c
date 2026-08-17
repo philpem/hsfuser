@@ -18,6 +18,7 @@
 #include "modemlink.h"
 #include "exchange.h"
 #include "sipmode.h"
+#include "probemode.h"
 
 /* Per-module init entry points, renamed by build.sh from init_module. */
 int  hsf_init_dbgscr_mod(void);
@@ -141,6 +142,10 @@ int main(int argc, char **argv)
      * Like `exchange`, this is a relay process -- it spawns the modem rather
      * than being one, so it returns before any driver initialisation. */
     int sip_mode   = (argc > 2 && strcmp(argv[1], "sip") == 0);
+    /* `probe <audio_fd> [file.wav]` characterises a path; `probe-file <wav>`
+     * re-analyses a recording. Neither touches the driver. */
+    int probe_mode = (argc > 2 && strcmp(argv[1], "probe") == 0);
+    int probef_mode = (argc > 2 && strcmp(argv[1], "probe-file") == 0);
     /* `modem <audio_fd> <ctl_fd> <role> [dmframe]` -- the optional 5th word
      * selects the D-modem wire format instead of our raw block format. */
     int link_mode = (argc > 5 && strcmp(argv[5], "dmframe") == 0)
@@ -154,6 +159,9 @@ int main(int argc, char **argv)
         return exchange_run(argv[0], nblocks);
     }
     if (sip_mode) return sipmode_run(argv[0], argv[2]);
+    if (probe_mode)
+        return probemode_run(atoi(argv[2]), argc > 3 ? argv[3] : NULL);
+    if (probef_mode) return probemode_offline(argv[2]);
     int stop_after = NMODS;
 
     printf("hsfuser harness\n");

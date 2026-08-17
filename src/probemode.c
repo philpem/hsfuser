@@ -1,0 +1,194 @@
+/*
+ * probemode.c - drive the probe over a real socket_frame path, and record it.
+ *
+ * Two entry points, and the second is the more important one:
+ *
+ *   probemode_run      play the stimulus down an fd, capture what comes back,
+ *                      write the recording, print the report.
+ *   probemode_offline  read a recording and print the same report.
+ *
+ * THE RECORDING IS THE DELIVERABLE. A trunk call costs money and may not be
+ * repeatable, so everything computed live can be recomputed from the file but
+ * nothing can be recovered that was not written. That is why the capture path
+ * is deliberately dumb -- it writes what was sent and what arrived, in the slot
+ * it happened, and does no alignment or repair -- and why the offline entry
+ * point produces the identical report rather than a reduced one.
+ *
+ * The recording is also useful for traffic that is not ours: with TX and RX
+ * sample-aligned in one file, the echo path can be fitted from a recording of
+ * an ordinary modem call, no test signal required.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "probe.h"
+#include "probemode.h"
+#include "dmframe.h"
+#include "wavio.h"
+
+#define MAXSAMP  (PROBE_RATE * 300)     /* five minutes is plenty */
+
+static int16_t g_ref[MAXSAMP];
+static int16_t g_rx[MAXSAMP];
+static struct probe_frame g_fr[MAXSAMP / PROBE_FRAME];
+
+static double now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+static void cfg_from_env(struct probe_cfg *c)
+{
+    const char *v;
+    probe_cfg_default(c);
+    /* Clock offset is the one measurement that only resolves with time, so it
+     * is the one worth lengthening for a trunk run. */
+    if ((v = getenv("PROBE_CLOCK_S"))) c->clock_s = atof(v);
+    if ((v = getenv("PROBE_LEVEL")))   c->level   = atof(v);
+}
+
+int probemode_run(int audio_fd, const char *wavpath)
+{
+    struct probe_cfg c;
+    struct probe_report r;
+    struct dmf_stream st;
+    struct wavwriter w;
+    uint8_t frame[DMF_FRAME_BYTES];
+    int n, i, nfr = 0, rec = (wavpath && *wavpath);
+    double t0;
+
+    cfg_from_env(&c);
+    n = probe_len(&c);
+    if (n > MAXSAMP) { fprintf(stderr, "[probe] stimulus too long\n"); return 1; }
+    probe_stimulus(&c, g_ref);
+    memset(&st, 0, sizeof(st));
+    memset(g_rx, 0, sizeof(int16_t) * (size_t)n);
+
+    printf("[probe] %d samples (%.1f s), clock section %.0f s%s%s\n",
+           n, (double)n / PROBE_RATE, c.clock_s,
+           rec ? ", recording to " : "", rec ? wavpath : "");
+    fflush(stdout);
+
+    if (rec && wav_create(&w, wavpath) != 0) {
+        fprintf(stderr, "[probe] cannot write %s\n", wavpath);
+        return 1;
+    }
+
+    t0 = now_ms();
+    {
+        struct timespec next;
+        clock_gettime(CLOCK_MONOTONIC, &next);
+    for (i = 0; i + PROBE_FRAME <= n; i += PROBE_FRAME) {
+        int16_t out[PROBE_FRAME];
+        int got = 0;
+
+        /*
+         * One frame out, one frame in, every 20 ms. The peer may be d-modem,
+         * whose media thread BLOCKS on this socket until an audio frame
+         * arrives (docs/pjsip-backend.md), so falling behind here stalls the
+         * far side rather than merely glitching.
+         */
+        dmf_make_audio(frame, g_ref + i, PROBE_FRAME);
+        if (write(audio_fd, frame, DMF_FRAME_BYTES) != DMF_FRAME_BYTES) break;
+
+        /*
+         * Wait up to a frame and a half. A frame that never comes is silence,
+         * which is exactly what the modem would have heard, so that is what
+         * gets recorded -- see the note in wavio.h about not repairing.
+         */
+        {
+            struct pollfd p = { .fd = audio_fd, .events = POLLIN };
+            uint8_t in[4][DMF_FRAME_BYTES];
+            if (poll(&p, 1, 30) > 0) {
+                int k, nf = dmf_stream_read(audio_fd, &st, in, 4);
+                if (nf < 0) break;
+                /* Take the FIRST audio frame of the batch, not the last: this
+                 * slot's arrival is the oldest one waiting, and keeping the
+                 * newest would silently discard the others as loss. */
+                for (k = 0; k < nf && !got; k++)
+                    if (dmf_frame_type(in[k]) == DMF_TYPE_AUDIO) {
+                        dmf_get_audio(in[k], out, PROBE_FRAME);
+                        got = 1;
+                    }
+            }
+        }
+        if (!got) memset(out, 0, sizeof(out));
+        memcpy(g_rx + i, out, sizeof(out));
+
+        if (nfr < (int)(sizeof(g_fr)/sizeof(g_fr[0]))) {
+            g_fr[nfr].t_ms = now_ms() - t0;
+            g_fr[nfr].arrived = got;
+            memcpy(g_fr[nfr].s, out, sizeof(out));
+            nfr++;
+        }
+        if (rec) wav_write(&w, g_ref + i, out, PROBE_FRAME);
+
+        /*
+         * PACE AT 20 ms, against an absolute schedule rather than a sleep of
+         * fixed length -- otherwise the run drifts by however long each
+         * iteration took. Without pacing the loop runs as fast as the socket
+         * allows, which floods a real peer and makes every arrival timestamp
+         * meaningless: jitter, VAD and loss-burst structure are all measured
+         * against the 20 ms cadence, so they measure nothing if we do not keep
+         * it ourselves.
+         */
+        next.tv_nsec += 20L * 1000L * 1000L;
+        while (next.tv_nsec >= 1000000000L) { next.tv_nsec -= 1000000000L; next.tv_sec++; }
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
+    }
+    }
+    if (rec && wav_close(&w) == 0)
+        printf("[probe] wrote %s\n", wavpath);
+
+    if (probe_analyse(&c, g_ref, g_rx, g_fr, nfr, &r) != 0) {
+        fprintf(stderr, "[probe] could not align: nothing recognisable came "
+                        "back. The recording is still on disk.\n");
+        return 1;
+    }
+    probe_print(&c, &r);
+    if (getenv("PROBE_JSON")) probe_print_json(&c, &r);
+    return 0;
+}
+
+int probemode_offline(const char *wavpath)
+{
+    struct probe_cfg c;
+    struct probe_report r;
+    int rate = 0;
+    long got;
+
+    cfg_from_env(&c);
+    got = wav_read(wavpath, g_ref, g_rx, MAXSAMP, &rate);
+    if (got <= 0) { fprintf(stderr, "[probe] cannot read %s\n", wavpath); return 1; }
+    if (rate != PROBE_RATE)
+        fprintf(stderr, "[probe] warning: %d Hz, expected %d\n", rate, PROBE_RATE);
+    printf("[probe] %ld samples (%.1f s) from %s\n",
+           got, (double)got / PROBE_RATE, wavpath);
+
+    /*
+     * The stimulus-specific measurements (codec, response, levels, VAD) assume
+     * channel 0 is our own stimulus, and PROBE_CLOCK_S has to match the run
+     * that produced the file. The echo fit and the delay do not care, so a
+     * recording of arbitrary traffic still yields those -- which is the point
+     * of recording TX alongside RX.
+     */
+    if (got < probe_len(&c))
+        fprintf(stderr, "[probe] file is shorter than the configured stimulus; "
+                        "set PROBE_CLOCK_S to the value used at capture\n");
+
+    if (probe_analyse(&c, g_ref, g_rx, NULL, 0, &r) != 0) {
+        fprintf(stderr, "[probe] could not align the two channels\n");
+        return 1;
+    }
+    probe_print(&c, &r);
+    if (getenv("PROBE_JSON")) probe_print_json(&c, &r);
+    return 0;
+}

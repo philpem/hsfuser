@@ -141,6 +141,23 @@ int dmf_pull_block(struct dmframe *d, int16_t *blk16k, int n)
     return 1;
 }
 
+void dmf_make_audio(uint8_t *frame324, const int16_t *pcm8k, int n)
+{
+    uint32_t type = DMF_TYPE_AUDIO;
+    if (n > DMF_FRAME_8K) n = DMF_FRAME_8K;
+    memset(frame324, 0, DMF_FRAME_BYTES);
+    memcpy(frame324, &type, 4);
+    memcpy(frame324 + 4, pcm8k, (size_t)n * sizeof(int16_t));
+}
+
+int dmf_get_audio(const uint8_t *frame324, int16_t *pcm8k, int n)
+{
+    if (dmf_frame_type(frame324) != DMF_TYPE_AUDIO) return 0;
+    if (n > DMF_FRAME_8K) n = DMF_FRAME_8K;
+    memcpy(pcm8k, frame324 + 4, (size_t)n * sizeof(int16_t));
+    return n;
+}
+
 void dmf_make_volume(uint8_t *frame324, int value)
 {
     uint32_t type = DMF_TYPE_VOLUME;

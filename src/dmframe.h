@@ -61,6 +61,11 @@ int  dmf_push_frame(struct dmframe *d, const uint8_t *frame324); /* 1 if audio *
 int  dmf_pull_block(struct dmframe *d, int16_t *blk16k, int n);  /* 0 on underrun */
 int  dmf_have_block(const struct dmframe *d, int n);
 
+/* Raw 8 kHz frame in and out, bypassing the resampler FIFO -- the probe works
+ * at the channel's own rate and has no engine to feed. */
+void dmf_make_audio(uint8_t *frame324, const int16_t *pcm8k, int n);
+int  dmf_get_audio(const uint8_t *frame324, int16_t *pcm8k, int n);
+
 void dmf_make_volume(uint8_t *frame324, int value);
 int  dmf_frame_type(const uint8_t *frame324);
 

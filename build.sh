@@ -74,6 +74,9 @@ gcc $CFLAGS -c "$TOP/src/sipmode.c" -o "$OBJ/sipmode.o"
 gcc $CFLAGS -c "$TOP/src/modemlink.c" -o "$OBJ/modemlink.o"
 gcc $CFLAGS -c "$TOP/src/link.c" -o "$OBJ/link.o"
 gcc $CFLAGS -c "$TOP/src/resample.c" -o "$OBJ/resample.o"
+gcc $CFLAGS -c "$TOP/src/probe.c"   -o "$OBJ/probe.o"
+gcc $CFLAGS -c "$TOP/src/probemode.c"   -o "$OBJ/probemode.o"
+gcc $CFLAGS -c "$TOP/src/wavio.c"   -o "$OBJ/wavio.o"
 gcc $CFLAGS -c "$TOP/src/dmframe.c"  -o "$OBJ/dmframe.o"
 gcc $CFLAGS -c "$TOP/src/g711.c"    -o "$OBJ/g711.o"
 gcc $CFLAGS -c "$TOP/src/impair.c"  -o "$OBJ/impair.o"
@@ -83,7 +86,7 @@ gcc $CFLAGS -c "$TOP/src/main.c"   -o "$OBJ/main.o"
 
 echo "== linking =="
 gcc -m32 -g -no-pie -o "$TOP/build/hsfuser" \
-    "$OBJ/main.o" "$OBJ/kstubs.o" "$OBJ/hwloop.o" "$OBJ/pair.o" "$OBJ/pty.o" "$OBJ/link.o" "$OBJ/modemlink.o" "$OBJ/exchange.o" "$OBJ/sipmode.o" "$OBJ/dmframe.o" "$OBJ/resample.o" "$OBJ/g711.o" "$OBJ/impair.o" "$OBJ/linemodel.o" "$OBJ/drift.o" \
+    "$OBJ/main.o" "$OBJ/kstubs.o" "$OBJ/hwloop.o" "$OBJ/pair.o" "$OBJ/pty.o" "$OBJ/link.o" "$OBJ/modemlink.o" "$OBJ/exchange.o" "$OBJ/sipmode.o" "$OBJ/probe.o" "$OBJ/probemode.o" "$OBJ/wavio.o" "$OBJ/dmframe.o" "$OBJ/resample.o" "$OBJ/g711.o" "$OBJ/impair.o" "$OBJ/linemodel.o" "$OBJ/drift.o" \
     $(for m in $MODULES; do echo "$OBJ/$m.o"; done) \
     -Wl,--no-as-needed -lm -lpthread
 
@@ -99,5 +102,9 @@ gcc -m32 -O2 -o "$TOP/build/t_drift" "$TOP/tools/t_drift.c" "$TOP/src/drift.c" -
 gcc -m32 -O2 -o "$TOP/build/t_sipmode" "$TOP/tools/t_sipmode.c" \
     "$TOP/src/sipmode.c" "$TOP/src/dmframe.c" "$TOP/src/resample.c" \
     "$TOP/src/link.c" -lm
+
+gcc -m32 -O2 -o "$TOP/build/t_probe" "$TOP/tools/t_probe.c" \
+    "$TOP/src/probe.c" "$TOP/src/wavio.c" "$TOP/src/g711.c" \
+    "$TOP/src/linemodel.c" "$TOP/src/impair.c" "$TOP/src/drift.c" -lm
 
 echo "== done: $TOP/build/hsfuser =="
