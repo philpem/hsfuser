@@ -127,7 +127,7 @@ gcc -m32 -O2 -o "$TOP/build/t_impair" "$TOP/tools/t_impair.c" "$TOP/src/impair.c
 gcc -m32 -O2 -o "$TOP/build/t_linemodel" "$TOP/tools/t_linemodel.c" "$TOP/src/linemodel.c" -lm
 gcc -m32 -O2 -o "$TOP/build/t_drift" "$TOP/tools/t_drift.c" "$TOP/src/drift.c" -lm
 gcc -m32 -O2 -o "$TOP/build/t_sipmode" "$TOP/tools/t_sipmode.c" \
-    "$TOP/src/sipmode.c" "$TOP/src/dmframe.c" "$TOP/src/resample.c" \
+    "$TOP/src/sipmode.c" "$TOP/src/dmframe.c" "$TOP/src/resample.c" "$TOP/src/wavio.c" \
     "$TOP/src/link.c" -lm
 
 gcc -m32 -O2 -o "$TOP/build/t_probe" "$TOP/tools/t_probe.c" \

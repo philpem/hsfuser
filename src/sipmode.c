@@ -76,6 +76,23 @@ void sip_init(struct sipcall *c, int modem_audio, int modem_ctl,
     c->dm_ctl      = dm_ctl;
     c->dialstr     = dialstr ? dialstr : "";
     {
+        /*
+         * HSF_RECORD names the stereo capture. Opened here rather than at first
+         * frame so a bad path fails immediately and visibly, not thirty seconds
+         * into a call that cannot be repeated.
+         */
+        const char *rp = getenv("HSF_RECORD");
+        if (rp && *rp) {
+            if (wav_create(&c->wav, rp) == 0) {
+                c->recording = 1;
+                printf("[sip] recording TX/RX to %s\n", rp);
+            } else {
+                fprintf(stderr, "[sip] cannot record to %s\n", rp);
+            }
+            fflush(stdout);
+        }
+    }
+    {
         const char *v = getenv("HSF_DIAL_MAX");
         c->dial_max = v ? atoi(v) : 3;
         if (c->dial_max < 1) c->dial_max = 1;
@@ -205,6 +222,61 @@ static int service_dm_ctl(struct sipcall *c)
     return 0;
 }
 
+/*
+ * Queue one frame slot for the recording.
+ *
+ * The two directions arrive in separate batches, so they are queued and paired
+ * as both become available. Pairing by INDEX is what wavio.h's contract asks
+ * for -- the k-th frame each way is the same 20 ms slot, and the content offset
+ * between the channels is the round-trip delay we want to keep.
+ *
+ * A full queue drops rather than blocks: recording must never be able to stall
+ * the relay, because the relay stalling stalls the far side's media thread.
+ * The drop is counted, so a recording that lost frames says so.
+ */
+static void rec_push(int16_t (*q)[DMF_FRAME_8K], int *head, int tail,
+                     unsigned long *dropped, const uint8_t *frame)
+{
+    int next = (*head + 1) % SIP_REC_Q;
+    if (next == tail) { (*dropped)++; return; }
+    dmf_get_audio(frame, q[*head], DMF_FRAME_8K);
+    *head = next;
+}
+
+static void rec_drain(struct sipcall *c)
+{
+    while (c->rec_tx_head != c->rec_tx_tail && c->rec_rx_head != c->rec_rx_tail) {
+        wav_write(&c->wav, c->rec_tx[c->rec_tx_tail], c->rec_rx[c->rec_rx_tail],
+                  DMF_FRAME_8K);
+        c->rec_tx_tail = (c->rec_tx_tail + 1) % SIP_REC_Q;
+        c->rec_rx_tail = (c->rec_rx_tail + 1) % SIP_REC_Q;
+        c->rec_pairs++;
+    }
+}
+
+void sip_close_recording(struct sipcall *c)
+{
+    int tx_left, rx_left;
+
+    if (!c->recording) return;
+    rec_drain(c);
+    tx_left = (c->rec_tx_head - c->rec_tx_tail + SIP_REC_Q) % SIP_REC_Q;
+    rx_left = (c->rec_rx_head - c->rec_rx_tail + SIP_REC_Q) % SIP_REC_Q;
+    wav_close(&c->wav);
+    c->recording = 0;
+
+    /*
+     * Report the imbalance rather than padding it away. Frames left over on one
+     * side mean that direction outran the other, which is a fact about the
+     * path; topping up with silence would erase it.
+     */
+    printf("[sip] recorded %lu frame pairs (%.1f s); "
+           "unpaired tx %d rx %d, dropped tx %lu rx %lu\n",
+           c->rec_pairs, c->rec_pairs * 0.02, tx_left, rx_left,
+           c->rec_tx_dropped, c->rec_rx_dropped);
+    fflush(stdout);
+}
+
 static int relay_audio(struct sipcall *c)
 {
     uint8_t fr[8][DMF_FRAME_BYTES];
@@ -218,6 +290,9 @@ static int relay_audio(struct sipcall *c)
         if (dmf_frame_type(fr[i]) != (int)DMF_TYPE_AUDIO) continue;
         if (link_write_all(c->dm_audio, fr[i], DMF_FRAME_BYTES) < 0) return -1;
         c->frames_to_dm++;
+        if (c->recording && dmf_frame_type(fr[i]) == DMF_TYPE_AUDIO)
+            rec_push(c->rec_tx, &c->rec_tx_head, c->rec_tx_tail,
+                     &c->rec_tx_dropped, fr[i]);
     }
 
     /* d-modem -> modem. Nothing is synthesised when the far end is quiet: the
@@ -231,6 +306,9 @@ static int relay_audio(struct sipcall *c)
         if (c->remote_hung) memset(fr[i] + 4, 0, DMF_FRAME_8K * 2);
         if (link_write_all(c->modem_audio, fr[i], DMF_FRAME_BYTES) < 0) return -1;
         c->frames_to_modem++;
+        if (c->recording && dmf_frame_type(fr[i]) == DMF_TYPE_AUDIO)
+            rec_push(c->rec_rx, &c->rec_rx_head, c->rec_rx_tail,
+                     &c->rec_rx_dropped, fr[i]);
     }
     return 0;
 }
@@ -251,6 +329,7 @@ int sip_step(struct sipcall *c, unsigned long now_ms)
     if (service_modem_ctl(c) < 0) return -1;
     if (service_dm_ctl(c) < 0)    return -1;
     if (relay_audio(c) < 0)       return -1;
+    if (c->recording) rec_drain(c);
     service_ring(c, now_ms);
     return 0;
 }
@@ -344,6 +423,14 @@ int sipmode_run(const char *self, const char *dialstr)
     pid_t m_pid, d_pid;
 
     signal(SIGINT, on_sig);
+    /*
+     * SIGTERM too, and specifically because that is how `timeout` ends a call.
+     * Without it the loop is killed outright, the recording never gets its
+     * final flush, and a capture that cannot be repeated is left truncated.
+     * wav_write patches the header as it goes so such a file is still readable,
+     * but ending cleanly is better than relying on that.
+     */
+    signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
     /*
@@ -403,6 +490,7 @@ int sipmode_run(const char *self, const char *dialstr)
     printf("[sip] frames modem->sip %lu, sip->modem %lu; "
            "verbs %lu; rings %lu\n",
            c.frames_to_dm, c.frames_to_modem, c.verbs_sent, c.rings_sent);
+    sip_close_recording(&c);
 
     close(m_audio); close(m_ctl); close(d_audio); close(d_ctl);
     kill(m_pid, SIGTERM);

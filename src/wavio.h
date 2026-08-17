@@ -33,6 +33,7 @@
 struct wavwriter {
     FILE *f;
     unsigned long frames;      /* sample pairs written */
+    unsigned long patched;     /* frames at last header patch; see wav_write */
 };
 
 /* Create a 2-channel 8 kHz 16-bit file. Returns 0 on success. */

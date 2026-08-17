@@ -56,6 +56,8 @@ int wav_create(struct wavwriter *w, const char *path)
     return ferror(w->f) ? -1 : 0;
 }
 
+static void wav_patch_sizes(struct wavwriter *w);
+
 int wav_write(struct wavwriter *w, const int16_t *tx, const int16_t *rx, int n)
 {
     int i;
@@ -67,16 +69,45 @@ int wav_write(struct wavwriter *w, const int16_t *tx, const int16_t *rx, int n)
         put16(w->f, (uint16_t)b);
     }
     w->frames += (unsigned long)n;
+
+    /*
+     * PATCH THE RIFF SIZES AS WE GO, not only at close.
+     *
+     * A capture is worth having only if it survives the ways a call actually
+     * ends -- a `timeout`, a Ctrl-C, a crash. With the sizes written once at
+     * close, any of those leaves a header claiming zero bytes and every reader
+     * rejecting the file as "not a WAVE file", which is how a trunk call that
+     * cannot be repeated produces nothing at all. Ask how it dies, not how it
+     * finishes.
+     *
+     * Once a second is a fair trade: a killed capture loses at most a second,
+     * and the cost is two seeks per second of audio.
+     */
+    if (w->frames - w->patched >= WAV_RATE) {
+        long here = ftell(w->f);
+        if (here >= 0) {
+            wav_patch_sizes(w);
+            if (fseek(w->f, here, SEEK_SET) != 0) return -1;
+            w->patched = w->frames;
+        }
+    }
     return ferror(w->f) ? -1 : 0;
+}
+
+/* Write the two length fields the RIFF header carries. Leaves the file
+ * position at the second of them; callers that continue writing must restore
+ * it themselves. */
+static void wav_patch_sizes(struct wavwriter *w)
+{
+    unsigned long bytes = w->frames * WAV_CH * 2;
+    if (fseek(w->f, 4, SEEK_SET) == 0) put32(w->f, (uint32_t)(36 + bytes));
+    if (fseek(w->f, 40, SEEK_SET) == 0) put32(w->f, (uint32_t)bytes);
 }
 
 int wav_close(struct wavwriter *w)
 {
-    unsigned long bytes;
     if (!w->f) return -1;
-    bytes = w->frames * WAV_CH * 2;
-    if (fseek(w->f, 4, SEEK_SET) == 0) put32(w->f, (uint32_t)(36 + bytes));
-    if (fseek(w->f, 40, SEEK_SET) == 0) put32(w->f, (uint32_t)bytes);
+    wav_patch_sizes(w);
     if (fclose(w->f) != 0) { w->f = NULL; return -1; }
     w->f = NULL;
     return 0;

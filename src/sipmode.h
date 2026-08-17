@@ -3,6 +3,9 @@
 
 #include <stdint.h>
 #include "dmframe.h"
+#include "wavio.h"
+
+#define SIP_REC_Q 64   /* frame slots queued per direction before pairing */
 
 /*
  * sipmode - hsfuser driving d-modem as its SIP/RTP front end.
@@ -53,6 +56,25 @@ struct sipcall {
     unsigned long frames_to_dm, frames_to_modem;
     unsigned long verbs_sent;
     unsigned long dials;      /* outbound MD attempts this process             */
+
+    /*
+     * RECORDING. A live call is the only place some of these measurements can
+     * be made, and a trunk call may not be repeatable -- so capture the audio
+     * regardless of what we think we want from it now. See wavio.h: ch0 TX,
+     * ch1 RX, one frame slot per sample index, deliberately NOT delay-aligned.
+     *
+     * The two directions arrive in separate batches, so they are queued and
+     * emitted in pairs. Any persistent imbalance is reported at close rather
+     * than quietly padded away, because a direction running dry is itself a
+     * finding about the path.
+     */
+    struct wavwriter wav;
+    int  recording;
+    int16_t rec_tx[SIP_REC_Q][DMF_FRAME_8K];
+    int16_t rec_rx[SIP_REC_Q][DMF_FRAME_8K];
+    int  rec_tx_head, rec_tx_tail;
+    int  rec_rx_head, rec_rx_tail;
+    unsigned long rec_pairs, rec_tx_dropped, rec_rx_dropped;
     int  dial_max;            /* cap on those; HSF_DIAL_MAX                     */
 };
 
@@ -72,6 +94,10 @@ struct sipcall {
  * What is NOT safe by construction is repetition, which HSF_DIAL_MAX covers.
  */
 int sip_dial_allowed(const char *number);
+
+/* Flush and close the capture, reporting anything left unpaired. Safe to call
+ * when not recording, and safe to call twice. */
+void sip_close_recording(struct sipcall *c);
 
 void sip_init(struct sipcall *c, int modem_audio, int modem_ctl,
               int dm_audio, int dm_ctl, const char *dialstr, int answer_mode);

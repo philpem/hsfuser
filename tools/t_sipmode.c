@@ -377,6 +377,65 @@ int main(void)
         check("a closed d-modem is reported as an error", rc < 0, "");
     }
     /*
+     * RECORDING. The stereo capture is the primary artefact of a trunk call --
+     * a call may not be repeatable, and everything computed live can be
+     * recomputed from the file. So prove it carries the right samples in the
+     * right channels, rather than merely producing a well-formed WAV.
+     */
+    printf("\n7. RECORDING\n");
+    {
+        struct rig r;
+        char path[] = "/tmp/t_sipmode_rec.wav";
+        unlink(path);
+        setenv("HSF_RECORD", path, 1);
+        rig_init(&r, "4242", 0);
+        unsetenv("HSF_RECORD");
+        clk = 0;
+
+        /* Distinct, recognisable content each way: TX ramps up, RX ramps down.
+         * Swapped channels or a duplicated direction cannot pass this. */
+        enum { NF = 5 };
+        int16_t tx[DMF_FRAME_8K], rx[DMF_FRAME_8K];
+        uint8_t f[DMF_FRAME_BYTES];
+        for (int k = 0; k < NF; k++) {
+            for (int i = 0; i < DMF_FRAME_8K; i++) {
+                tx[i] = (int16_t)( 1000 + k * 100 + i);
+                rx[i] = (int16_t)(-1000 - k * 100 - i);
+            }
+            dmf_make_audio(f, tx, DMF_FRAME_8K);
+            link_write_all(r.mod_audio, f, DMF_FRAME_BYTES);
+            dmf_make_audio(f, rx, DMF_FRAME_8K);
+            link_write_all(r.dm_audio.fd, f, DMF_FRAME_BYTES);
+            rig_run(&r, &clk, 3);
+        }
+        sip_close_recording(&r.c);
+
+        static int16_t gtx[DMF_FRAME_8K * NF], grx[DMF_FRAME_8K * NF];
+        int rate = 0;
+        long got = wav_read(path, gtx, grx, DMF_FRAME_8K * NF, &rate);
+        char b[96];
+        snprintf(b, sizeof(b), "(%ld samples at %d Hz, want %d at 8000)",
+                 got, rate, DMF_FRAME_8K * NF);
+        check("recording is 8 kHz and the expected length",
+              got == DMF_FRAME_8K * NF && rate == 8000, b);
+
+        int okc = 1;
+        for (int k = 0; k < NF && okc; k++)
+            for (int i = 0; i < DMF_FRAME_8K; i++) {
+                if (gtx[k*DMF_FRAME_8K+i] != (int16_t)( 1000 + k*100 + i) ||
+                    grx[k*DMF_FRAME_8K+i] != (int16_t)(-1000 - k*100 - i)) {
+                    okc = 0; break;
+                }
+            }
+        check("ch0 is TX and ch1 is RX, sample for sample", okc, "");
+        snprintf(b, sizeof(b), "(%lu pairs, %lu/%lu dropped)",
+                 r.c.rec_pairs, r.c.rec_tx_dropped, r.c.rec_rx_dropped);
+        check("every frame slot was paired, none dropped",
+              r.c.rec_pairs == NF && !r.c.rec_tx_dropped && !r.c.rec_rx_dropped, b);
+        unlink(path);
+    }
+
+    /*
      * REDIAL CAP. A modem that fails to train hangs up and tries again, and on
      * this path every attempt is a real call on a PBX wired to the PSTN. The
      * single deliberate call is safe by construction -- the number is fixed in
