@@ -451,10 +451,40 @@ merely self-consistent.
 
 ### Reading the rates
 
-**The Courier's 28800 is its own ceiling, not a fault.** `ATI7` lists its options
-as `HST, V32bis, Terbo, V.FC, V.34` — original V.34, which topped out at 28800.
-33600 arrived with the 1996 extension, and this Courier predates it. It also
-negotiated no compression, which fits a modem of that vintage against V.42bis.
+**The Courier's 28800 is its own ceiling, not a fault — and this is measured
+from both ends, not inferred from a model name.**
+
+*From the modem itself.* USR's `&N` command pins the link rate, so the values it
+accepts are the rates it can do:
+
+```
+AT&N14   (28800)  ->  OK
+AT&N15   (31200)  ->  ERROR
+AT&N16   (33600)  ->  ERROR
+```
+
+It refuses to be set above 28800. `ATI7` lists `HST, V32bis, Terbo, V.FC, V.34`
+— original V.34, which topped out at 28800; 33600 arrived with the 1996
+extension and this unit predates it. It also negotiated no compression, which
+fits its vintage against V.42bis.
+
+*From our own datapump.* The SCR trace records the V.34 rate selection, and it
+separates what the CHANNEL could carry from what was agreed:
+
+```
+ALL/V34Call/RxSym/RateSelection Max Rx Rate 31200
+ALL/V34Call/RxSym/RateSelection BitRates: Rx 28800 , Tx 28800
+```
+
+**Our receiver measured the channel as good for 31200 and then negotiated
+28800.** The path was not the limit; the far end was. Two independent
+measurements, from opposite ends of the call, agreeing.
+
+That also explains the other two. 31200 is what the SupraExpress and the
+Oli'Net each negotiated — i.e. exactly the channel ceiling our own receiver
+measured on this path. So the analogue hop to a hardware modem costs one step
+relative to SIP-to-SIP, both hardware modems hit that ceiling, and the Courier
+alone is held below it by its own capability.
 
 **Two independent chipsets both settling at 31200** is more interesting than
 either alone. The SupraExpress and the Oli'Net share no design, and both land one
@@ -468,10 +498,25 @@ must reach the PBX through an FXS port or ATA, which adds a genuine analogue hop
 measured a modelled VG204 ATA as costing nothing on its own but a step once
 combined with tilt or noise, and one step is exactly what shows up here.
 
-*Inference, not measurement:* we have not confirmed what gateway the modems sit
-behind, and the step could equally be conservatism in their rate negotiation.
-Distinguishing the two needs the probe run against a modem extension, which
-would characterise that analogue hop directly.
+This is now measurement rather than inference for the *ceiling* — `Max Rx Rate
+31200` is our receiver's own estimate of the channel, and both hardware modems
+landed on it. What remains uncharacterised is *why* the analogue hop costs that
+step: level, band-edge rolloff, hybrid echo or codec. The probe run against a
+modem extension would separate those.
+
+### Tracing the negotiation
+
+`HSF_SCR=scrXXXX.log` makes the driver decode the negotiation as it happens —
+the V.8 state machine, `AnsAm` detection, the V.21 capability exchange, the
+data pumps offered (`V90`, `V34 Duplex`, `V32`), the INFO0 fields one at a time
+(symbol rates 2743/2800/3429 supported, carrier abilities at 3000 and 3200), and
+then the rate selection above. It is the most direct answer to "what actually
+happened on that call".
+
+**But tracing is not free.** It writes ~100 KB per call and does file I/O on the
+audio path: a traced call to the SupraExpress failed to train where the untraced
+one reached 31200 reliably. Trace when the question is *why*, and measure rates
+untraced.
 
 ### Identifying the modems
 
