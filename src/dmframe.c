@@ -146,6 +146,48 @@ void dmf_make_volume(uint8_t *frame324, int value)
     memcpy(frame324 + 4, &value, sizeof(value));
 }
 
+void dmf_make_sipinfo(uint8_t *frame324, const char *msg)
+{
+    uint32_t type = DMF_TYPE_SIP_INFO;
+    int n;
+
+    memset(frame324, 0, DMF_FRAME_BYTES);
+    memcpy(frame324, &type, 4);
+    if (!msg) return;
+
+    /*
+     * Truncate rather than overrun, and keep the NUL: the receiver reads this
+     * as a C string, and the only field that could ever be long is a dial
+     * number. Copy at most MAX-1 so the terminator always survives -- the
+     * frame is already zeroed, so writing n bytes leaves it terminated.
+     */
+    n = (int)strlen(msg);
+    if (n > DMF_SIP_INFO_MAX - 1) n = DMF_SIP_INFO_MAX - 1;
+    memcpy(frame324 + 4, msg, (size_t)n);
+}
+
+int dmf_get_sipinfo(const uint8_t *frame324, char *out, int outsz)
+{
+    int i;
+
+    if (outsz <= 0) return 0;
+    if (dmf_frame_type(frame324) != DMF_TYPE_SIP_INFO) { out[0] = 0; return 0; }
+
+    /*
+     * Do not trust the sender to have terminated it. A 256-byte field arriving
+     * full of non-NUL bytes would otherwise run off the end of the union and
+     * into whatever follows, so bound the copy by BOTH the field and the
+     * caller's buffer and terminate here.
+     */
+    for (i = 0; i < outsz - 1 && i < DMF_SIP_INFO_MAX; i++) {
+        char c = (char)frame324[4 + i];
+        if (!c) break;
+        out[i] = c;
+    }
+    out[i] = 0;
+    return i;
+}
+
 int dmf_frame_type(const uint8_t *frame324)
 {
     uint32_t type;

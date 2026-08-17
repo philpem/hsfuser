@@ -12,6 +12,7 @@
 #define DMF_TYPE_AUDIO    0u
 #define DMF_TYPE_VOLUME   1u
 #define DMF_TYPE_SIP_INFO 2u
+#define DMF_SIP_INFO_MAX  256            /* char info[256] in the union     */
 
 /* our side */
 #define DMF_RATE_16K      16000
@@ -62,5 +63,26 @@ int  dmf_have_block(const struct dmframe *d, int n);
 
 void dmf_make_volume(uint8_t *frame324, int value);
 int  dmf_frame_type(const uint8_t *frame324);
+
+/*
+ * Call control, which rides the same wire as the audio.
+ *
+ * d-modem carries call setup in SIP_INFO frames rather than a separate
+ * channel, so this is what the control fd has to speak. The leading letter is a
+ * direction marker, checked separately from the command, so the command is the
+ * SECOND byte:
+ *
+ *     modem -> d-modem   "MD<number>"   dial
+ *                        "MA"           answer the pending inbound call
+ *                        "MH<0|1>"      hook state; MH0 hangs up
+ *     d-modem -> modem   "SR"           incoming call ringing
+ *                        "SH"           remote hung up
+ *
+ * See docs/pjsip-backend.md. MH carrying a hook state rather than being a bare
+ * command is easy to miss -- d-modem does packet++ then atoi() on the rest, and
+ * acts only on a transition.
+ */
+void dmf_make_sipinfo(uint8_t *frame324, const char *msg);
+int  dmf_get_sipinfo(const uint8_t *frame324, char *out, int outsz);
 
 #endif

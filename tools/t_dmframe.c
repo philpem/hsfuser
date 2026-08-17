@@ -105,6 +105,66 @@ int main(void)
     dmf_make_volume(f, 3);
     check("VOLUME frame is not treated as audio", dmf_push_frame(&e, f) == 0, "");
 
+    /* 6. SIP_INFO call control -- the frames that carry dial/answer/hangup */
+    {
+        char got[300];
+        dmf_make_sipinfo(f, "MD4242");
+        check("SIP_INFO frame is not treated as audio",
+              dmf_push_frame(&e, f) == 0, "");
+        check("SIP_INFO type is tagged",
+              dmf_frame_type(f) == DMF_TYPE_SIP_INFO, "");
+        dmf_get_sipinfo(f, got, sizeof(got));
+        snprintf(buf, sizeof(buf), "(\"%.32s\")", got);
+        check("dial string round-trips", strcmp(got, "MD4242") == 0, buf);
+
+        /* Each control verb, since a typo here misdials on a live PSTN bench */
+        static const char *verbs[] = { "MA", "MH0", "MH1", "SR", "SH" };
+        int allok = 1;
+        for (unsigned i = 0; i < sizeof(verbs)/sizeof(*verbs); i++) {
+            dmf_make_sipinfo(f, verbs[i]);
+            dmf_get_sipinfo(f, got, sizeof(got));
+            if (strcmp(got, verbs[i]) != 0) allok = 0;
+        }
+        check("every control verb round-trips exactly", allok, "");
+
+        /* An over-long message must truncate, not overrun the union. */
+        char big[600];
+        memset(big, 'D', sizeof(big) - 1);
+        big[sizeof(big) - 1] = 0;
+        memcpy(big, "MD", 2);
+        dmf_make_sipinfo(f, big);
+        int n = dmf_get_sipinfo(f, got, sizeof(got));
+        snprintf(buf, sizeof(buf), "(%d bytes, field is %d)", n, DMF_SIP_INFO_MAX);
+        check("over-long message truncates inside the field",
+              n == DMF_SIP_INFO_MAX - 1, buf);
+
+        /*
+         * A SENDER THAT DOES NOT TERMINATE. d-modem writes this field with
+         * snprintf so it always would, but the frame arrives off a socket and
+         * the decoder must not walk past the field looking for a NUL.
+         */
+        memset(f + 4, 'X', DMF_SIP_INFO_MAX);
+        n = dmf_get_sipinfo(f, got, sizeof(got));
+        snprintf(buf, sizeof(buf), "(stopped at %d)", n);
+        check("unterminated field is bounded by the field size",
+              n == DMF_SIP_INFO_MAX && got[n] == 0, buf);
+
+        /* And bounded by the caller's buffer, whichever is smaller. */
+        char small[8];
+        n = dmf_get_sipinfo(f, small, (int)sizeof(small));
+        snprintf(buf, sizeof(buf), "(%d into an %d-byte buffer)",
+                 n, (int)sizeof(small));
+        check("short caller buffer is respected",
+              n == (int)sizeof(small) - 1 && small[sizeof(small)-1] == 0, buf);
+
+        /* Asking a non-SIP frame for a string must yield nothing, not garbage */
+        dmf_make_volume(f, 3);
+        strcpy(got, "stale");
+        n = dmf_get_sipinfo(f, got, sizeof(got));
+        check("a VOLUME frame yields no SIP string",
+              n == 0 && got[0] == 0, "");
+    }
+
     printf("\n%s\n", fail ? "FAILED" : "all checks passed");
     return fail;
 }
