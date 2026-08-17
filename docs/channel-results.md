@@ -669,6 +669,31 @@ the 244–3674 Hz band that 33600 occupies.
 `t_linemodel.c` asserts both curves: the new one against the measured points
 (worst 0.37 dB), and that the old one is still reachable and still itself.
 
+### What actually changes — less than expected
+
+Re-running §3's impaired rows on both curves, 11 trials each with a clean
+control:
+
+| condition | curve | connect | median | p25–p75 |
+|---|---|---|---|---|
+| clean (control) | — | 11/11 | 33600 | 33600–33600 |
+| tilt −9, SNR 32 | vg204-2000 | 11/11 | 28800 | 28800–28800 |
+| tilt −9, SNR 32 | **ata-measured** | 11/11 | 28800 | 28800–28800 |
+| tilt −12, SNR 28 | vg204-2000 | 11/11 | 24000 | 24000–24000 |
+| tilt −12, SNR 28 | **ata-measured** | 10/11 | 24000 | 24000–**26400** |
+
+**The correction barely moves them**, and that is worth understanding rather
+than glossing over. Those rows combine the line curve with tilt *and* noise, and
+at these settings the tilt and SNR dominate: the band-edge difference between
+the curves is a few dB in a region the tilt is already attenuating and the noise
+is already limiting. Only the harshest row shows it at all, where the corrected
+curve reaches 26400 in the upper quartile against a flat 24000.
+
+So the honest summary is that the old curve was wrong about the *hop*, not
+necessarily about the *composite* conditions §3 tabulated. Where it matters is
+any result attributing a rate loss to the line response alone — §8's analogue
+hop costs one step, and the old curve would have predicted two.
+
 ## 11. Hybrid echo
 
 `impair.c` modelled everything except echo, which is a real omission for any
