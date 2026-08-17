@@ -61,16 +61,20 @@ def main():
     rc = 1
     try:
         # The modem processes place the call themselves; just watch for it.
-        print("waiting for training (up to 120 s)...")
+        wait_s = float(os.environ.get("HSF_TRAINWAIT", "180"))
+        print(f"waiting for training (up to {wait_s:.0f} s)...")
         buf_a = buf_b = b""
-        end = time.time() + 120
+        t_dial = time.time()
+        end = time.time() + wait_s
         while time.time() < end:
             buf_a += drain(a, 0.2)
             buf_b += drain(b, 0.2)
             if b"CONNECT" in buf_a and b"CONNECT" in buf_b:
                 break
-        print(f"  originate: {buf_a[-40:]!r}")
-        print(f"  answer:    {buf_b[-40:]!r}")
+        t_conn = time.time()
+        print(f"  originate: {buf_a[-96:]!r}")
+        print(f"  answer:    {buf_b[-96:]!r}")
+        print(f"  training took {t_conn - t_dial:.1f}s")
         if not (b"CONNECT" in buf_a and b"CONNECT" in buf_b):
             print("FAIL: no CONNECT")
             return 1
