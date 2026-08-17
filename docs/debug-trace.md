@@ -698,6 +698,31 @@ misclassification here. Note that it would *not* have been exact in 2000: kernel
 addresses `0xc0…`–`0xc7…` sit inside float range (§9.9), which is precisely why
 the bug printed plausible finite numbers there.
 
+**The link-displacement mechanism: checked, and it needs one change.**
+Measured before writing any code, because the shim option depends entirely on
+it:
+
+- `Format__7CDbgScrPce` is a plain `GLOBAL` symbol in `.text` in the pristine
+  vendor objects — *not* `.gnu.linkonce` as assumed above.
+- `build.sh` turns it **`LOCAL`** in every linked object (that is what
+  `--localize-symbols` is for, and it is why six copies can coexist at all).
+  A local definition is resolved inside its own module, so **a global shim
+  cannot displace it as things stand.** This kills the naive version.
+- But the call sites relocate against the **named symbol**, not against a
+  section and offset: `v34module.o` alone has **792** relocations naming
+  `Format__7CDbgScrPce`, and all 792 survive localisation unchanged.
+
+Symbolic references are what makes the shim rescuable. Weaken the vendor
+definitions instead of localising them (`objcopy --weaken-symbol` plus
+`--keep-global-symbol`) and supply one *strong* definition of our own: ELF
+resolution then binds all 792 references — and the equivalents in the other
+modules — to ours, with no byte-patching anywhere. Multiple weak definitions are
+legal, so the six copies stop colliding for the same reason localisation
+currently stops them.
+
+(Incidentally `mod_basic2.o` is not linked at all — `hwloop.c` replaces it — so
+only six of the seven copies are ever in play.)
+
 **Four ways to do it, roughly in order of preference:**
 
 | approach | recovers values? | cost / risk |
