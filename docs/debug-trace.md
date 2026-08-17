@@ -684,9 +684,32 @@ bothering.
 
 **Where the code is.** Seven vendor objects carry their own copy of the `%f`
 handler (`fbks_mod`, `fsks_mod`, `mod_basic2`, `mod_dev_mgr`, `tones_mod`,
-`v34module`, `v90_mod`) — `.gnu.linkonce` template dedup means six survive the
-link. Any byte-patching approach has to handle all of them, which `depriv.py`
-already does for other patterns.
+`v34module`, `v90_mod`). `mod_basic2` is **not linked at all** — `hwloop.c`
+replaces it — so six are in play.
+
+**How the six coexist, corrected.** An earlier version of this section said
+`.gnu.linkonce` dedup handled it. That is wrong, and it matters, because the
+whole shim approach depends on it. `Format__7CDbgScrPce` is a plain **`GLOBAL`
+`FUNC` in `.text`** — the objects do carry 187 linkonce sections each, but this
+is not one of them. What stops the six colliding is `build.sh`, which makes the
+symbol **`LOCAL`** in every object with `objcopy --localize-symbols`.
+
+That kills the naive shim: a local definition resolves within its own module, so
+a global replacement never gets a look in. What rescues the approach is that
+call sites relocate against the **named symbol** rather than a section offset —
+`v34module.o` alone has 792 relocations naming `Format`, and they all survive
+localisation. So the mechanism is to **weaken** the vendor definitions instead
+(`--weaken-symbol`, with `--keep-global-symbol`) and supply one strong
+definition. Ordinary ELF resolution then binds every reference in every module
+to ours, with no byte-patching anywhere. Multiple weak definitions are legal,
+which is what stops the six colliding once localisation is dropped.
+
+**The six copies are the same function**, so unifying them is safe — 169
+instructions each, byte-identical once relocation operands are discounted
+(identical mnemonic sequences, verified across all six). Had they differed,
+collapsing six implementations into one would have changed behaviour in five
+modules, which is the risk that makes this check worth doing rather than
+assuming.
 
 **How to tell the two forms apart.** Every legitimate `%f` argument reached
 `Format` by C's promotion of a `float`, so its exponent is always
