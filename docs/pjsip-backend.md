@@ -73,6 +73,80 @@ The control fd is currently unwired (`HSF_NOCTL`) precisely because slmodemd
 sends 324-byte frames here where our channel speaks newline-delimited text.
 That is the gap to close, and it is the only real protocol work.
 
+## Audit: is PJSIP configured safely for modem signals?
+
+PJMEDIA has several DSP features that exist to make *speech* sound better and
+that would each destroy a V.34 signal. Line numbers are `d-modem/d-modem.c`
+unless stated.
+
+### Already correct
+
+| risk | how it is handled |
+|---|---|
+| **Resampling / bandlimiting** | `med_cfg.clock_rate = SIP_RATE` (896). pjsua's default is **16000** (`pjsua.h:7174`); leaving it would put a resampler between the 8 kHz codec and the bridge. Set to 8000, so there is no rate conversion anywhere in the path. |
+| Silence suppression | `med_cfg.no_vad = true` (898), and `setting.vad = 0` on both G.711 codecs. |
+| Packet loss concealment | `setting.plc = 0` on both codecs. Verified this is the flag that matters: `stream.c:598` gates the PLC call on `stream->codec_param.setting.plc`, so no audio is fabricated on loss. |
+| Echo cancellation | `med_cfg.ec_tail_len = 0` (899) and `pjsua_set_ec(0,0)`. |
+| A compressing codec being negotiated | Only `PCMU/8000/1` and `PCMA/8000/1` get non-zero priority; every other codec is set to 0. |
+| Sound-card AGC / resampling | `pjsua_set_null_snd_dev()` — there is no device in the path. |
+| Frame geometry | Port is `SIP_RATE, 1 ch, 16 bit, SIP_FRAMESIZE` = 8000 Hz, mono, 160 samples, and `audio_frame_ptime = 20`. Identical to our `socket_frame`. |
+
+So the specific worry — that something bandlimits — is already answered: **there
+is no resampler**, because the one setting that would have introduced one is
+overridden.
+
+### Three things that are not right
+
+**1. The jitter buffer discards frames by default.** `jb_discard_algo` falls
+through to `PJMEDIA_JB_DISCARD_PROGRESSIVE` (954). Progressive discard *drops
+frames* to pull latency down when it judges the buffer over-full — loss
+manufactured locally, with nothing wrong on the network. `DMODEM_JB_DISCARD=none`
+exists but is not the default. For modem use it should be.
+
+**2. The prefetch is pinned, and this is probably the big one.**
+`jb_min_pre == jb_max_pre == 40` (926-927). The code's own comment (finding
+1941) states the consequence: pjmedia absorbs clock skew by *growing* the
+prefetch, `min == max` leaves it nothing to grow into, and the measured cost is
+**a fabricated frame on the receive path every four seconds with zero network
+loss**.
+
+That is a slip at 0.25/s, and it lands squarely on what §5 of
+[channel-results.md](channel-results.md) measured: an abrupt whole-sample
+retiming is the one impairment V.34 cannot absorb, where a *single* event during
+training is enough to break it, while a smooth offset is tolerated to 700 ppm.
+**A pinned prefetch converts an ordinary crystal difference into exactly the
+impairment V.34 cannot survive.** If D-modem has unexplained training failures,
+this is the first thing to look at, and `DMODEM_JB_MIN_PRE` already exists to
+test it without a rebuild.
+
+**3. Speaker volume attenuates the line.** `WITH_AUDIO` *is* defined (Makefile
+line 12), so the volume path is live. slmodemd sends a `SOCKET_FRAME_VOLUME`
+alongside every audio frame carrying `modem_volume` (`modem_main.c:840`), which
+`MDMCTL_SPEAKERVOL` sets (`modem_main.c:1047`). d-modem turns it into
+`pjsua_conf_adjust_tx_level(id, value / 3.0)` (506-514):
+
+| speaker volume | tx level |
+|---|---|
+| 0 | **0.0 — muted** |
+| 1 | 0.33 (−9.5 dB) |
+| 2 | 0.67 (−3.5 dB) |
+| 3 | 1.0 |
+
+`MDMCTL_SPEAKERVOL` is the *monitor speaker* — what the user hears while the
+call is set up. It must not touch the transmitted line signal at all. It does
+not fire today only because both sides happen to initialise to 0 and the write
+is guarded by `value != volume` (`d-modem.c:54`, `modem_main.c:157`), so the
+comparison is false on the first frame. Anything that sets speaker volume and
+then returns it to 0 mutes the transmit path.
+
+### Recommended settings for modem use
+
+```sh
+DMODEM_JB_DISCARD=none    # never manufacture loss locally
+DMODEM_JB_MIN_PRE=20      # leave the buffer room to grow into
+DMODEM_JB_MAX_PRE=100     # so clock skew becomes latency, not a slip
+```
+
 ## The bench, and its safety rules
 
 Read `/home/philpem/dev/sip-D-modem/README.md` before anything dials.
