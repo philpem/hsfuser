@@ -39,10 +39,65 @@
 #define GRID  512          /* magnitude samples over 0..rate/2 */
 #define NFFT  (2 * GRID - 2)
 
-/* The measured VG204 response. */
-static const double f_pts[]  = {    0,  300, 3000, 3300,  3400,  3700,  3900,  4000 };
-static const double d_pts[]  = {  0.0,  0.0,  0.0,  0.0,  -6.2, -15.5, -33.6, -40.0 };
-#define NPTS ((int)(sizeof(f_pts) / sizeof(f_pts[0])))
+/*
+ * TWO CURVES, because the original turned out to be about twice as steep as a
+ * real analogue hop.
+ *
+ * vg204-2000 is the curve this project was built on, fitted to points from a
+ * VG204 ATA (chanshim.py's finding 1907). Every result in section 3 of
+ * docs/channel-results.md was measured with it, so it stays reachable and
+ * reproducible.
+ *
+ * ata-measured is fitted to THIS bench, from the V.34 phase-2 line probe in
+ * recorded calls to all three hardware modems -- 21 equal-amplitude tones on a
+ * 150 Hz grid that the peer transmits to a standard, so every call carries a
+ * calibrated sweep. Taken as the DIFFERENCE from a pure-SIP call between two of
+ * our own endpoints, which cancels a +/-0.7 dB ripple that the 150 Hz grid beats
+ * against the analysis FFT and which appears identically in every column. What
+ * is left is what the analogue hop itself adds.
+ *
+ * The shape was right and the depth was not:
+ *
+ *     Hz     vg204-2000   measured
+ *     3400      -6.2       -2.2
+ *     3700     -15.5       -8.4
+ *
+ * That matters because V.34 at 3429 baud occupies 244-3674 Hz, so this is
+ * exactly the region that decides the rate. The old curve costs about a rate
+ * step more than the real hop does, which made every modelled result derived
+ * from it needlessly gloomy.
+ *
+ * Above 3750 Hz is EXTRAPOLATED, not measured: the probe grid stops there. The
+ * continuation keeps the measured slope and then steepens toward Nyquist, since
+ * an 8 kHz sampled path must have an anti-alias filter somewhere. Nothing in
+ * V.34 depends on it -- the signal is already 10 dB down and outside the band.
+ */
+static const double f_vg204[] = {    0,  300, 3000, 3300,  3400,  3700,  3900,  4000 };
+static const double d_vg204[] = {  0.0,  0.0,  0.0,  0.0,  -6.2, -15.5, -33.6, -40.0 };
+
+static const double f_ata[]   = {    0,  300, 2850, 3000, 3150, 3300, 3450, 3600,
+                                  3750, 3900, 4000 };
+static const double d_ata[]   = {  0.0,  0.0,  0.0, -0.5, -0.9, -1.6, -2.5, -5.2,
+                                 -10.0, -20.0, -30.0 };
+
+static const double *f_pts = f_ata, *d_pts = d_ata;
+static int NPTS = (int)(sizeof(f_ata) / sizeof(f_ata[0]));
+
+void linemodel_curve(const char *name)
+{
+    if (name && (!strcmp(name, "vg204") || !strcmp(name, "vg204-2000"))) {
+        f_pts = f_vg204; d_pts = d_vg204;
+        NPTS = (int)(sizeof(f_vg204) / sizeof(f_vg204[0]));
+    } else {
+        f_pts = f_ata; d_pts = d_ata;
+        NPTS = (int)(sizeof(f_ata) / sizeof(f_ata[0]));
+    }
+}
+
+const char *linemodel_curve_name(void)
+{
+    return f_pts == f_vg204 ? "vg204-2000" : "ata-measured";
+}
 
 static double interp_db(double f, double tilt_db)
 {

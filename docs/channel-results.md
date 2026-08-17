@@ -90,7 +90,9 @@ diagnostic rather than representative.
 ## 3. A realistic ATA channel
 
 VG204 line response (flat to 3300, −6.2 dB at 3400, −15.5 at 3700, −33.6 at
-3900), tilt, noise and A-law together:
+3900), tilt, noise and A-law together. **These rows were measured with the
+`vg204-2000` curve**, which §10 shows is about twice as steep as the real hop —
+reproduce them with `CHAN_LINE=vg204`:
 
 | condition | modulation | rx / tx | training |
 |---|---|---|---|
@@ -636,6 +638,76 @@ multi-value lines read past the end of the argument list and got garbage that
 looked like pointers — a hazard that does not exist on a line with a single
 conversion. A fix restricted to the last conversion in a format string would
 recover precisely this table while never dereferencing past the arguments.
+
+## 10. The line curve, re-fitted against real hardware
+
+§3's results were measured with `linemodel.c`'s original curve, fitted to points
+from a VG204 ATA. §9 measured the real analogue hop on this bench and found that
+curve **the right shape and about twice too steep**.
+
+The measurement is the difference between an analogue path and a pure-SIP call
+between two of our own endpoints. That subtraction matters: the V.34 probe grid
+beats against the analysis FFT and puts a ±0.7 dB ripple in *every* column
+including pure SIP, and differencing cancels it. What is left is what the
+analogue hop itself adds, averaged over all three modems:
+
+| Hz | 3000 | 3150 | 3300 | 3450 | 3600 | 3750 |
+|---|---|---|---|---|---|---|
+| measured | −0.5 | −0.9 | −1.6 | −2.5 | −5.2 | −10.0 |
+| vg204-2000 | −0.0 | −2.1 | −4.1 | −7.4 | −11.6 | −16.4 |
+
+`CHAN_LINE` now selects between them:
+
+- **`CHAN_LINE=1`** (or any value but `vg204`) — the curve measured here. The
+  default, because it is the accurate one.
+- **`CHAN_LINE=vg204`** — the original, kept so §3 stays reproducible.
+
+Above 3750 Hz is **extrapolated, not measured** — the probe grid stops there.
+Nothing V.34 does depends on it; the signal is already 10 dB down and outside
+the 244–3674 Hz band that 33600 occupies.
+
+`t_linemodel.c` asserts both curves: the new one against the measured points
+(worst 0.37 dB), and that the old one is still reachable and still itself.
+
+## 11. Hybrid echo
+
+`impair.c` modelled everything except echo, which is a real omission for any
+path touching the PSTN — and the reason V.34 carries an echo canceller at all.
+Every measurement before this was echo-free, so that canceller had **never been
+exercised**: a path the model called fine could have failed live for a reason we
+had no way to express.
+
+`CHAN_ECHO_MS` / `CHAN_ECHO_DB` give the near hybrid and `CHAN_ECHO2_*` the far
+one, since a SIP-to-PSTN call has one at each end. Return loss is quoted as
+positive dB **down**, the way it is measured — the opposite sense to
+`CHAN_ATTEN_DB`, which is worth knowing before reading a config line.
+
+It bites hard. On an otherwise clean channel:
+
+| echo | rate |
+|---|---|
+| none | 33600 |
+| 22 dB at 12 ms | **16800** |
+
+### Why the parameters are not fitted to the bench yet
+
+**Echo cannot be measured from a V.34 call recording by correlating transmit
+against receive.** Both ends transmit the *same* standardised sequences — the
+phase-2 probe tones on one 150 Hz grid, the training patterns — so the two
+channels are structurally correlated whether or not any echo exists.
+
+The control that settles it: correlating one call's transmit against an
+**unrelated** call's receive gives ~30 dB, against ~25 dB for a matched pair.
+The floor swamps the signal, and **the 33–37 dB "ERL" previously reported for
+these paths is that artifact rather than echo.**
+
+Separating them needs a stimulus the far end does not reproduce.
+`HSF_SIP_PROBE` makes `sipmode` host the line probe in place of the modem for
+exactly this, and `tools/echofit.py` does the fitting. The plumbing works and
+records, but a clean hybrid figure needs a far end that answers and then stays
+quiet, which these modems do not do by themselves — they answer and start
+training. Until that is arranged the model ships with echo **off** rather than
+with a plausible-sounding guess.
 
 ## What is not modelled
 

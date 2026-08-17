@@ -82,7 +82,9 @@ CHAN_SNR=33 CHAN_LOSS=0.01 CHAN_LINE=1 HSF_COMPAND=alaw \
 | `CHAN_JITTER_MS` / `CHAN_JBUF_MS` | network jitter, and the buffer covering it |
 | `CHAN_DRIFT_PPM` | clock offset as whole-sample **slip** |
 | `CHAN_SMOOTH_PPM` | clock offset done **smoothly** (`drift.c`) |
-| `CHAN_LINE` / `CHAN_TILT` | VG204 ATA response, and tilt across the band |
+| `CHAN_LINE` / `CHAN_TILT` | analogue-hop response, and tilt across the band. `CHAN_LINE=vg204` selects the original 2000-era curve; anything else selects the one measured on this bench (§10) |
+| `CHAN_ECHO_MS` / `CHAN_ECHO_DB` | near hybrid: delay, and return loss as positive dB **down** |
+| `CHAN_ECHO2_MS` / `CHAN_ECHO2_DB` | far hybrid, for a SIP-to-PSTN call with one at each end |
 | `CHAN_SEED` | channel realization — **see below** |
 | `HSF_COMPAND` | `alaw` / `ulaw` |
 | `HSF_WIRE=dmframe` | 8 kHz `socket_frame` instead of our 16 kHz block format |
@@ -205,6 +207,14 @@ The full report needs the probe's own stimulus. For a modem-call capture it will
 say so — but echo, delay and frequency response can still be recovered from
 arbitrary traffic by correlating ch0 against ch1, which is why TX is recorded
 alongside RX on one timebase and deliberately **not** delay-aligned.
+
+`tools/echofit.py captures/*/audio.wav` fits the echo path by correlating ch0
+against ch1. **Read §11 of [channel-results.md](channel-results.md) before
+believing a number it gives for a modem call** — both ends of a V.34 call send
+the same standardised sequences, so that correlation finds signal similarity
+rather than echo, and unrelated calls score about as well as matched ones. For a
+real echo figure use `HSF_SIP_PROBE=<wav>`, which makes `sipmode` host the line
+probe instead of the modem so the stimulus is one the far end cannot reproduce.
 
 `tools/v34probe.py captures/*/audio.wav` needs no stimulus at all. V.34 phase 2
 sends 21 equal-amplitude tones on a 150 Hz grid so the far end can measure the

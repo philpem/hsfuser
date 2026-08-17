@@ -208,11 +208,19 @@ int main(void)
             if (R.freq[i] <= 3400 && err > worst) { worst = err; at = R.freq[i]; }
         }
         snprintf(b, sizeof(b), "(worst %.2f dB at %.0f Hz)", worst, at);
-        check("recovers the VG204 curve to 3400 Hz within 2 dB", worst < 2.0, b);
+        check("recovers the line curve to 3400 Hz within 2 dB", worst < 2.0, b);
 
+        /*
+         * The threshold moved with the curve. This asserted < -3 dB because
+         * the VG204 fit put -6.2 dB here; the curve measured on the bench puts
+         * -2.2, and the probe recovering exactly that is the test passing, not
+         * failing. Kept as a real assertion rather than widened to nothing --
+         * the band edge must still roll off, just by what a real hop does.
+         */
         snprintf(b, sizeof(b), "(%.1f dB at 3400)",
                  R.nfreq > 12 ? R.resp_db[12] : 0.0);
-        check("sees the band edge roll off", R.resp_db[12] < -3.0, b);
+        check("sees the band edge roll off",
+              R.resp_db[12] < -1.0 && R.resp_db[12] > -4.0, b);
     }
 
     /* --------------------------------------------------------------------

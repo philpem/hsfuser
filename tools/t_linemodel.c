@@ -24,9 +24,14 @@ int main(void)
     static struct linemodel lm;
     char buf[96];
 
+    /*
+     * Both curves are asserted, because both are in use: the measured one is
+     * the default and the VG204 one still has to reproduce section 3.
+     */
+    linemodel_curve("ata-measured");
     linemodel_init(&lm, 8000, 0.0);
 
-    printf("VG204 response, achieved vs measured target:\n");
+    printf("%s response, achieved vs measured target:\n", linemodel_curve_name());
     double fs[] = { 300, 1000, 2000, 3000, 3300, 3400, 3700, 3900 };
     double worst = 0;
     for (unsigned i = 0; i < sizeof(fs)/sizeof(fs[0]); i++) {
@@ -40,12 +45,45 @@ int main(void)
     snprintf(buf, sizeof(buf), "(worst %.2f dB up to 3700)", worst);
     check("matches the measured curve within 1.5 dB", worst < 1.5, buf);
 
-    /* The band edge is what decides whether 3429 baud survives. */
+    /*
+     * The band edge decides whether 3429 baud survives, and this is where the
+     * two curves differ most -- the measured hop is far gentler than the VG204
+     * fit claimed, which is the whole point of re-fitting it.
+     */
     double d3400 = linemodel_response_db(&lm, 3400);
     double d3674 = linemodel_response_db(&lm, 3674);
     snprintf(buf, sizeof(buf), "(%.1f dB at 3400, %.1f dB at 3674)", d3400, d3674);
-    check("attenuates V.34's 3429-baud edge, as a real line does",
-          d3400 < -4.0 && d3674 < -10.0, buf);
+    check("rolls off at the band edge, as the real hop does",
+          d3400 < -1.0 && d3400 > -4.0 && d3674 < -4.0 && d3674 > -12.0, buf);
+
+    /* Against the measured points themselves, which is the claim being made. */
+    {
+        static const double mf[] = { 3000, 3150, 3300, 3450, 3600, 3750 };
+        static const double md[] = { -0.5,  -0.9, -1.6, -2.5, -5.2, -10.0 };
+        double w = 0;
+        printf("  measured points from three modems:\n");
+        for (unsigned i = 0; i < sizeof(mf)/sizeof(mf[0]); i++) {
+            double g = linemodel_response_db(&lm, mf[i]);
+            double e = fabs(g - md[i]);
+            if (e > w) w = e;
+            printf("   %5.0f Hz   got %6.2f   measured %6.2f\n", mf[i], g, md[i]);
+        }
+        snprintf(buf, sizeof(buf), "(worst %.2f dB)", w);
+        check("matches the bench measurement within 1.5 dB", w < 1.5, buf);
+    }
+
+    /* The original curve must still be reachable and still be its old self. */
+    {
+        static struct linemodel vg;
+        linemodel_curve("vg204");
+        linemodel_init(&vg, 8000, 0.0);
+        double v3400 = linemodel_response_db(&vg, 3400);
+        snprintf(buf, sizeof(buf), "(%s: %.1f dB at 3400)",
+                 linemodel_curve_name(), v3400);
+        check("vg204-2000 still available for section 3's results",
+              v3400 < -5.0 && v3400 > -7.5, buf);
+        linemodel_curve("ata-measured");
+    }
 
     /* Passband must be untouched. */
     double p1000 = linemodel_response_db(&lm, 1000);

@@ -18,6 +18,15 @@ struct linemodel {
 void   linemodel_init(struct linemodel *lm, int rate_hz, double tilt_db);
 void   linemodel_process(struct linemodel *lm, int16_t *buf, int n);
 
+/*
+ * Which curve. "vg204" / "vg204-2000" selects the original, kept so section 3's
+ * results stay reproducible; anything else (including NULL) selects the curve
+ * measured on this bench, which is the default because it is the accurate one.
+ * Call before linemodel_init.
+ */
+void   linemodel_curve(const char *name);
+const char *linemodel_curve_name(void);
+
 /* For the self-test: achieved response, and the curve it is fitted to. */
 double linemodel_response_db(const struct linemodel *lm, double f_hz);
 double linemodel_target_db(double f_hz, double tilt_db);
