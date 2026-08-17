@@ -28,6 +28,7 @@ attributes one device's results to another.
 | SIP ext → SIP ext | Both ends ours, one PBX, no trunk. The control case: the direct comparison against 33600 over the modelled channel. |
 | SIP ext → **USR Courier V.34** | **Interop against a reference V.34 implementation.** The Courier is the benchmark hardware of the era; if HSF trains 33600 to it, the datapump is right in a way no self-test can establish. |
 | SIP ext → the other two modems | A second and third independent implementation. Disagreement between them localises a fault to a chipset rather than to us. |
+| SIP ext → **any** hardware modem | **Real hybrid echo, for free.** These have a 2-wire hybrid, so they give a genuine echo path that can be measured repeatedly at no cost — which is what lets the echo model be *fitted and validated* rather than guessed from one expensive sample. |
 | SIP ext → external → back inbound, same operator | A real trunk with two genuinely independent oscillators, at low latency. **This is the first real test of §5's ASRC conclusion** — everything so far used one machine's clock with the offset modelled on top. |
 | SIP ext → external, cross-operator | The same, but traversing the PSTN, with more latency and the transcoding question below. |
 
@@ -58,11 +59,34 @@ worth spending only on questions a local call cannot answer.
 2. **SIP extension → SIP extension**, both hsfuser. Free. The control case.
 3. **SIP extension → the hardware modems**, especially the USR Courier. Free,
    and the interop result that matters most.
-4. **Same-operator trunk loop.** The first path with two genuinely independent
+4. **Echo, against the hardware modems.** Free, repeatable, and a real hybrid.
+   Our channel model has no echo at all, so this fills a genuine gap and does
+   not need a trunk to do it.
+5. **Same-operator trunk loop.** The first path with two genuinely independent
    oscillators, at low latency. Costs money but answers something local calls
    cannot.
-5. **Characterise the cross-operator path before any modem call crosses it** —
+6. **Characterise the cross-operator path before any modem call crosses it** —
    see below.
+
+## Record everything, in one stereo file
+
+**The recording is the primary deliverable of a trunk call, not a by-product.**
+The point of these calls is to gather enough to model and hypothesise offline,
+and anything computed live can be recomputed from a file — while nothing can be
+recovered that was not recorded. A trunk may not behave the same tomorrow.
+
+Format: **one WAV, 16-bit PCM, 8 kHz, two channels — ch0 = TX, ch1 = RX**,
+sharing a timebase, so sample *n* of each channel is the same 20 ms slot. The
+channels are deliberately *not* time-aligned: the offset between them **is** the
+round-trip delay, and is one of the measurements.
+
+Having TX alongside RX, sample-aligned, is what makes the file powerful. The
+echo path can be recovered by correlating ch0 against ch1 — and not merely as a
+delay and a level, but as a whole impulse response, by adaptive filter or
+deconvolution. That is the difference between "about 18 dB at 24 ms" and a
+filter that can be dropped straight into `impair.c`. The same trick yields
+frequency response and delay without needing a special probe signal, so **a
+recording of any audio has value, including a real modem call.**
 
 ### Characterise the cross-operator path before dialling a modem over it
 
@@ -77,6 +101,11 @@ modelled channel and so can be compared directly:
 | property | how | why it matters here |
 |---|---|---|
 | **Codec / transcoding** | quantise a known ramp and see which decision levels the samples land on | A-law and μ-law have different segment boundaries; a tandem pass is the thing the setup notes suspect |
+| **Echo** | correlate ch0 (TX) against ch1 (RX); fit the impulse response, not just a delay and a level | Not modelled at all today. V.34 carries an echo canceller for exactly this, and it has never been exercised by any measurement we have made |
+| **Loss burst structure** | run-length histogram, not just a rate | `impair.c` takes `CHAN_LOSS` *and* `CHAN_BURST`, so both are needed to replay a real trunk through our own model |
+| **Reordering / duplication** | sequence displacement histogram | Neither is modelled. Reordering within the buffer depth costs nothing; past it, it becomes discard |
+| **Carrier-side VAD / comfort noise** | transmit near-silence, watch for packets stopping or payload type 13 | We disable it locally, but a carrier may impose it, and it would be fatal to a modem |
+| **Level linearity** | sweep transmit level, check the return tracks it | Carrier AGC or "voice enhancement" would show as compression and break V.34's assumptions |
 | **Frequency response** | a stepped sine sweep, 300–3700 Hz | §3 measured what an ATA's rolloff costs; this says whether the trunk adds more |
 | **Level / attenuation** | RMS of a known tone | pre-emphasis and the equaliser trade against SNR at the top of the band |
 | **Round-trip delay** | a marker burst | harmless to 256 ms, so this is mostly a sanity check |
