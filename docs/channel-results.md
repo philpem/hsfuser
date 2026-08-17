@@ -70,6 +70,34 @@ VG204 ATA — which attenuates V.34's own 3429-baud upper edge by 14.9 dB —
 imposes unavoidably, and V.34 rides through both because its equaliser and
 pre-emphasis exist for exactly this.
 
+### Pre-emphasis: what the modem asks for
+
+The SCR trace reports the V.34 pre-emphasis filter the receiver requests
+(`Preemph chosen %d`, echoed as `Tx PreEmph`/`Rx PreEmph`). Against the VG204
+line with tilt added:
+
+| tilt | pre-emphasis filter | rate |
+|---|---|---|
+| 0 dB | 0 (flat) | 33600 |
+| −3 dB | 2 | 33600 |
+| −6 dB | 3 | 33600 |
+| −9 dB | 3 | 33600 |
+| −12 dB | 4 | 33600 |
+| −18 dB | 4 | 33600 |
+| −12 dB, **no A-law** | **4** | 33600 |
+
+So pre-emphasis is doing exactly the job it exists for: the receiver measures
+the slope, asks the far transmitter to pre-compensate, and full rate is held
+even at −18 dB of tilt. **A-law is not influencing the choice** — −12 dB
+selects filter 4 with or without companding.
+
+Two things worth noting. The index saturates at 4 even at −18 dB, yet the rate
+holds, so the adaptive equaliser is absorbing the residue. And tilt *alone*
+never costs rate here: the composite cases in §3 that did lose rate combined
+tilt with noise, which is consistent with pre-emphasis boosting the high end
+where the noise is and so trading tilt correction for signal-to-noise ratio at
+the top of the band.
+
 ## 4. Loss, jitter and sample slip
 
 This is where V.34 actually breaks, and the results are lopsided.
