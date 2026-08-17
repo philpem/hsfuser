@@ -56,7 +56,22 @@ struct line {
     int   dialled;          /* first non-silent transmit seen while off-hook */
     double phase[2];
     int16_t last[LINK_BLOCK_SAMPLES];
-    int16_t lastf[DMF_FRAME_8K];      /* most recent 8 kHz frame payload */
+    /*
+     * Frames waiting to be handed to this line, as a QUEUE not a slot.
+     *
+     * Keeping only "the most recent frame from the peer" silently drops one
+     * whenever a line sends two frames before the other sends any -- which
+     * happens at random because the two modems pace themselves independently.
+     * Losing a frame mid-V.8 makes the answering side miss the CM sync
+     * sequence, V.8 negotiation fails, and both ends fall back to V.22bis and
+     * never connect. That was an intermittent whole-call failure with no
+     * apparent cause, which is exactly what it looked like.
+     */
+#define FRQ     64
+#define FRQ_MAX  3            /* 3 frames = 60 ms of slack */
+    int16_t frq[FRQ][DMF_FRAME_8K];
+    int frq_head, frq_tail;
+    unsigned long frq_drops;
     int   have_last;
     unsigned long rings;
 };
@@ -274,8 +289,27 @@ static int exchange_run_frames(void)
                     for (int s2 = 0; s2 < DMF_FRAME_8K; s2++)
                         if (tx[s2]) { L[i].dialled = 1; break; }
                 }
-                memcpy(L[i].lastf, tx, DMF_FRAME_8K * 2);
-                L[i].have_last = 1;
+                /* Enqueue for the PEER: this is audio travelling towards it. */
+                {
+                    struct line *pl = &L[peer];
+                    int depth = (pl->frq_tail - pl->frq_head + FRQ) % FRQ;
+                    /*
+                     * Bounded, i.e. a jitter buffer rather than a queue. The
+                     * two modems pace themselves independently, so their frame
+                     * rates differ slightly; an unbounded queue grows without
+                     * limit and the accumulating delay eventually breaks V.34's
+                     * round-trip measurement. Dropping the OLDEST when too deep
+                     * bounds the delay and only happens under sustained
+                     * mismatch, unlike the single-slot version which dropped
+                     * frames at random and broke V.8.
+                     */
+                    if (depth >= FRQ_MAX) {
+                        pl->frq_head = (pl->frq_head + 1) % FRQ;
+                        pl->frq_drops++;
+                    }
+                    memcpy(pl->frq[pl->frq_tail], tx, DMF_FRAME_8K * 2);
+                    pl->frq_tail = (pl->frq_tail + 1) % FRQ;
+                }
 
                 /*
                  * One frame in from a line earns one frame back to it, which
@@ -289,8 +323,10 @@ static int exchange_run_frames(void)
                 int16_t *rxp = (int16_t *)(out + 4);
 
                 if (L[i].offhook && L[peer].offhook) {
-                    if (L[peer].have_last)
-                        memcpy(rxp, L[peer].lastf, DMF_FRAME_8K * 2);
+                    if (L[i].frq_head != L[i].frq_tail) {
+                        memcpy(rxp, L[i].frq[L[i].frq_head], DMF_FRAME_8K * 2);
+                        L[i].frq_head = (L[i].frq_head + 1) % FRQ;
+                    }   /* else silence: peer has not produced one yet */
                     /* The peer's transmit crossing to us: its impairments,
                      * then the codec, in that order -- the trunk companding
                      * happens after the line, not before it. A lost frame is
@@ -338,8 +374,9 @@ static int exchange_run_frames(void)
         nanosleep(&nap, NULL);
     }
 
-    printf("[exchange] frame relay: %lu frames; rings %lu / %lu\n",
-           frames, L[0].rings, L[1].rings);
+    printf("[exchange] frame relay: %lu frames; rings %lu / %lu; "
+           "jitter-buffer drops %lu / %lu\n",
+           frames, L[0].rings, L[1].rings, L[0].frq_drops, L[1].frq_drops);
     return 0;
 }
 
