@@ -6,8 +6,23 @@
 # one device's results to another, which is the kind of error that survives all
 # the way into conclusions -- so this is a start-of-cycle ritual, not a one-off.
 set -eu
-for d in "${@:-/dev/ttyUSB0 /dev/ttyUSB1 /dev/ttyUSB2}"; do
-    [ -c "$d" ] || continue
+# "${@:-a b c}" quoted expands to ONE word, so with no arguments this used to
+# iterate over the single string "/dev/ttyUSB0 /dev/ttyUSB1 /dev/ttyUSB2",
+# fail the -c test, and print NOTHING while exiting 0. A start-of-cycle ritual
+# that silently identifies nothing is worse than not having one.
+if [ $# -gt 0 ]; then
+    devs=("$@")
+else
+    devs=(/dev/ttyUSB0 /dev/ttyUSB1 /dev/ttyUSB2)
+fi
+
+found=0
+for d in "${devs[@]}"; do
+    if [ ! -c "$d" ]; then
+        printf '%-16s (no such device)\n' "$d"
+        continue
+    fi
+    found=$((found + 1))
     printf '%-16s ' "$d"
     timeout 15 python3 - "$d" <<'PY' || echo "(no reply)"
 import sys, serial, time
@@ -32,3 +47,5 @@ named = [c for c in cand if sum(ch.isalpha() for ch in c) >= 4]
 print(' | '.join(named[:2]) if named else (cand[0] if cand else '(no identification)'))
 PY
 done
+
+[ "$found" -gt 0 ] || { echo "no serial devices found -- nothing identified" >&2; exit 1; }

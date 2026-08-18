@@ -111,6 +111,12 @@ void sip_init(struct sipcall *c, int modem_audio, int modem_ctl,
      * train end to end; see docs/channel-results.md.
      */
     c->dt_fast = getenv("HSF_SIP_FAST") ? 1 : 0;
+    {
+        /* Same variable that swaps the modem for the probe when spawning; the
+         * relay has to know too, because a probe answers differently. */
+        const char *pw = getenv("HSF_SIP_PROBE");
+        c->probe_mode = (pw && *pw) ? 1 : 0;
+    }
     c->answer_mode = answer_mode;
     c->offhook     = -1;            /* unknown until the modem reports */
 }
@@ -257,7 +263,29 @@ static int service_dm_ctl(struct sipcall *c)
              * path for comparing against the exchange.
              */
             c->ring_pending = 1;
-            if (c->dt_fast) {
+
+            /*
+             * THE PROBE ANSWERS ITSELF.
+             *
+             * With HSF_SIP_PROBE the modem child is replaced by the line probe,
+             * which is given no control channel -- it has no hook state and no
+             * ring detector, so it can never report OFFHOOK and the inbound
+             * call would ring forever unanswered.
+             *
+             * Answering here directly is what makes a PAIRED probe possible:
+             * known signals at BOTH ends, each end quiet except when it is
+             * transmitting. Sections 11 and 13 of docs/channel-results.md are
+             * inconclusive about echo precisely because they could not have
+             * that -- the far end was a modem training, and the noise floor was
+             * set by how loudly it happened to be doing so.
+             */
+            if (c->probe_mode) {
+                c->ring_pending = 0;
+                c->call_up = 1;
+                printf("[sip] probe answering immediately\n");
+                fflush(stdout);
+                if (sip_send_verb(c, "MA") < 0) return -1;
+            } else if (c->dt_fast) {
                 link_send_ctl(c->modem_ctl, LINK_MSG_ANSWER);
                 printf("[sip] answering immediately (no ring cadence)\n");
                 fflush(stdout);

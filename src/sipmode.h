@@ -95,6 +95,7 @@ struct sipcall {
     unsigned long dt_frames;
     int  dial_max;            /* cap on those; HSF_DIAL_MAX                     */
     const char *last_err;     /* which peer went away; see sip_last_error       */
+    int  probe_mode;          /* the child is the line probe, not the modem    */
     int  want_restart;        /* call over; the modem child needs replacing     */
     unsigned long calls;      /* completed calls, for the run summary           */
 };

@@ -637,6 +637,42 @@ int main(void)
               rel == 1 && r.c.spurious_offhook == 1, buf);
     }
 
+    /* ------------------------------------------------------------------
+     * 10. THE PROBE ANSWERS ITSELF.
+     *
+     * With HSF_SIP_PROBE the child is the line probe, which has no control
+     * channel and so can never report OFFHOOK. Without this the inbound call
+     * rings forever and a paired probe -- known signals at BOTH ends, each
+     * quiet except when transmitting -- is not possible at all.
+     * ------------------------------------------------------------------ */
+    printf("\n10. THE PROBE ANSWERS ITSELF\n");
+    {
+        struct rig r;
+        setenv("HSF_SIP_PROBE", "/dev/null", 1);
+        rig_init(&r, "answer", 1);
+        unsetenv("HSF_SIP_PROBE");
+        clk = 0;
+        drain_verbs(&r.dm_ctl, verbs, 16);
+
+        uint8_t sr[DMF_FRAME_BYTES];
+        dmf_make_sipinfo(sr, "SR");
+        link_write_all(r.dm_ctl.fd, sr, DMF_FRAME_BYTES);
+        rig_run(&r, &clk, 10);
+
+        int n = drain_verbs(&r.dm_ctl, verbs, 16);
+        snprintf(buf, sizeof(buf), "(%d verbs, %.8s)", n, n ? verbs[0] : "-");
+        check("an inbound call is answered with MA and no ring cadence",
+              n == 1 && strcmp(verbs[0], "MA") == 0, buf);
+
+        /* And it must not have rung: the probe has no ring detector to hear it,
+         * so ringing would be three seconds of nothing followed by nothing. */
+        int rings = count_rings(r.mod_ctl);
+        snprintf(buf, sizeof(buf), "(%d rings, ring_pending=%d, call_up=%d)",
+                 rings, r.c.ring_pending, r.c.call_up);
+        check("the modem is not rung, and the call is marked up",
+              rings == 0 && !r.c.ring_pending && r.c.call_up, buf);
+    }
+
     printf("\n%s\n", fail ? "FAILED" : "all checks passed");
     return fail;
 }
