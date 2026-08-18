@@ -52,6 +52,7 @@
 #include <pjsua-lib/pjsua.h>
 
 #include "asrc.h"
+#include "sipflush.h"
 #include "dmframe.h"
 #include "sipring.h"
 
@@ -354,6 +355,26 @@ static void on_call_media_state(pjsua_call_id call)
 
     pjsua_call_get_info(call, &ci);
     if (ci.media_status != PJSUA_CALL_MEDIA_ACTIVE) return;
+
+    /*
+     * Before bridging, not after: once the conference port is connected
+     * get_frame starts running, and the backlog is into the elastic store
+     * within a few frames. See sipflush.h for what that cost.
+     *
+     * This ordering assumes the bridge does not pull from an unconnected port.
+     * If that is wrong the flush loses a race with get_frame AND the two share
+     * p->st across threads, so it is worth reading rather than assuming: a
+     * healthy call logs a discard near the backlog size with `held` small and
+     * `lapped 0`. A small discard with a large `held` means it lost, and the
+     * flush belongs inside get_frame behind a call-just-started flag instead.
+     */
+    {
+        unsigned long dropped = sip_discard_pending(g_port.audio_fd, &g_port.st,
+                                                    &g_port.ring, &g_port.asrc);
+        if (dropped)
+            PJ_LOG(3, (THIS_FILE, "discarded %lu pre-call frame(s), %.2f s, "
+                       "and reset the ASRC", dropped, dropped * 0.02));
+    }
 
     /* Bridge both ways: our port <-> the call's RTP stream. */
     pjsua_conf_connect(ci.conf_slot, g_slot);

@@ -9,6 +9,21 @@ Rates come from the modem's own `+MRR` report, not from throughput.
 `+MCR` gives the modulation, `+ER` the error control, `+DR` the compression.
 `AT+MR=1`, `AT+ER=1`, `AT+DR=1` enable them.
 
+**`+MRR: <transmit>, <receive>`, and `CONNECT` reports the receive rate.**
+Every table below said `rx / tx` until this was measured, and the order matters
+the moment a result is asymmetric — it decides which *direction* of the path is
+being blamed. Settled with `CHAN_L0_*` / `CHAN_L1_*`, which impair one
+direction only (`impair_env_overlay`, added for this):
+
+| impaired direction | originator reports | answerer reports |
+|---|---|---|
+| originator transmit (`CHAN_L0_SNR=21`) | `19200, 33600`, `CONNECT 33600` | `33600, 19200`, `CONNECT 19200` |
+| answerer transmit (`CHAN_L1_SNR=21`) | `33600, 19200`, `CONNECT 19200` | `19200, 33600`, `CONNECT 33600` |
+
+The impaired figure is the *first* field at the end that transmits into it and
+the *second* at the end that receives from it, both ways round. That reading
+inverted the diagnosis in §15.
+
 A typical clean connection reports:
 
 ```
@@ -73,7 +88,7 @@ wrong — which is exactly the sort of thing having a prediction is for.
 
 ## 2. Noise alone
 
-| SNR | modulation | rx / tx |
+| SNR | modulation | tx / rx |
 |---|---|---|
 | clean | V34 | 33600, 33600 |
 | 45 dB | V34 | 33600, 33600 |
@@ -94,7 +109,7 @@ VG204 line response (flat to 3300, −6.2 dB at 3400, −15.5 at 3700, −33.6 a
 `vg204-2000` curve**, which §10 shows is about twice as steep as the real hop —
 reproduce them with `CHAN_LINE=vg204`:
 
-| condition | modulation | rx / tx | training |
+| condition | modulation | tx / rx | training |
 |---|---|---|---|
 | VG204 line + A-law | V34 | 33600, 33600 | 22.5 s |
 | + tilt −6 dB, SNR 36 dB | V34 | 33600, 33600 | 22.5 s |
@@ -174,7 +189,7 @@ that you trade rate roughly a step per doubling.** Nothing falls over.
 involved: the accumulator is deterministic, so unlike the loss rows above these
 did not need re-measuring after the seed defect.
 
-| slip drift | modulation | rx / tx | training |
+| slip drift | modulation | tx / rx | training |
 |---|---|---|---|
 | 5 ppm | V34 | 33600, 33600 | 22.5 s |
 | 10 ppm | — | **no connect** | — |
@@ -221,7 +236,7 @@ resampled at 1 + ppm/1e6 through a 48-tap Kaiser-windowed sinc, so the sampling
 instants slide continuously and nothing ever jumps. The two ends get opposite
 signs, since they are offset from each other rather than from a reference.
 
-| smooth offset | modulation | rx / tx | training |
+| smooth offset | modulation | tx / rx | training |
 |---|---|---|---|
 | 10 ppm | V34 | 33600, 33600 | 28.9 s |
 | 50 ppm | V34 | 33600, 33600 | 33.0 s |
@@ -312,7 +327,7 @@ consume no randomness at all: `transit > jbuf_n` is unsatisfiable when
 `jbuf >= jitter`, verified as exactly zero drops at every seed tried. They are
 therefore seed-independent, and were never affected by the seed defect below.
 
-| jitter / buffer | discard | modulation | rx / tx |
+| jitter / buffer | discard | modulation | tx / rx |
 |---|---|---|---|
 | 20 ms / 20 ms | 0 % | V34 | 33600, 33600 |
 | 60 ms / 60 ms | 0 % | V34 | 33600, 33600 |
@@ -439,7 +454,7 @@ misreading of V.34 would be invisible to all of it. These are the first peers
 that are not ours. All calls placed from HSF over SIP through the bench PBX to
 the modem's extension.
 
-| peer | modulation | rx / tx | error control | compression | peer's own report |
+| peer | modulation | tx / rx | error control | compression | peer's own report |
 |---|---|---|---|---|---|
 | HSF (ours) | V34 | 33600, 33600 | LAPM | V.42bis | — |
 | SupraExpress 56e PRO | V34 | 31200, 31200 | LAPM | V.42bis | `CONNECT 31200` |
@@ -797,7 +812,7 @@ clean reflection, because a 300–3400 Hz sweep cannot represent a perfect impul
 and leaves shoulders about 18 dB down either side — a property of the probe, not
 of the path.
 
-## 13. The echo window was too narrow — and the result is still inconclusive
+## 12. The echo window was too narrow — and the result is still inconclusive
 
 **A real bug, found by reading D-modem's `chirpdelay.py`.** Its header records
 this bench's echo measured at **205.6 ms** — a round trip through both jitter
@@ -834,7 +849,7 @@ So the position is *inconclusive*, not *negative*, and specifically:
 - Confirming it needs repeats with a controlled floor — ideally a far end that
   answers and stays quiet, which is the same obstacle §11 hit.
 
-## 12. The gateway's line impedance explains both results
+## 13. The gateway's line impedance explains both results
 
 The bench's analogue side is a **Cisco VG204**, and its FXS ports are configured
 for modems rather than for speech: `no echo-cancel enable`, `no non-linear`,
@@ -909,7 +924,7 @@ Take the change date from the config header rather than the file's mtime: the
 older file was *saved* five days after the change it records, which would put a
 measurement on the wrong side of the boundary if trusted.
 
-## 10. Where the pre-training time goes
+## 14. Where the pre-training time goes
 
 `tools/phasetime.py` segments a stereo capture spectrally, so the timeline of a
 call can be read from its recording without instrumenting anything. On a SIP
@@ -971,7 +986,83 @@ already does and is clearly right, but the pair still does not train end to end.
 So `HSF_SIP_FAST` is **opt-in and off by default**; the default path is
 unchanged and still trains at 33600.
 
-## What is not modelled## What is not modelled
+## 15. The 4800/33600 asymmetry was ours, not the line's
+
+Every SIP call placed after 17 Aug 22:01 connected asymmetrically — one
+direction at 33600, the other at 4800 — and it reproduced on every call
+including the first of a run, so it was not left-over state from a previous
+call. It was our own transmit path.
+
+**The bracket.** 17 Aug 18:00, git `a363d1d`: `33600, 33600`. 17 Aug 23:30, git
+`34f9d2c`: `33600, 4800`. The ASRC landed inside that window, at 22:01
+(`5b47738`).
+
+**What the counters said.** hsfsip's own periodic report, originator and
+answerer on the same host, same binary, same Asterisk:
+
+| | modem→us | us→pjmedia | difference | ring overruns | correction |
+|---|---|---|---|---|---|
+| answerer | 1960 | 1959 | **1** | 0 | −154 ppm, never clamped |
+| originator | 2155 | 2063 | **92** | 13 | **+1000 ppm, clamped 2061 of 2063** |
+
+A 92-frame gap that does not change over the call — 1.84 s of audio held
+somewhere — and a correction pinned at its limit for the entire call.
+
+**The arithmetic identifies where it came from.** `asrc_pull` drains the ring
+completely each time, so a `get_frame` that reads the full 8 frames overruns the
+7-deep ring exactly once. 13 overruns × 7 net frames = 91 ≈ 92. The backlog
+therefore arrived as a burst over ~13 frames (260 ms), which is what it looks
+like when a media session starts and the socket already has audio in it.
+
+**Why it was there.** The originator is off-hook for the whole of dial tone,
+DTMF and ringing, emitting a frame every 20 ms. `hsfsip_get_frame` only runs
+once a call has media, so nothing consumes them and they queue in the socket.
+When media came up they were raked into the elastic store in a few frames.
+
+**Why the loop could not recover.** At `ASRC_LIMIT_PPM` = 1000 the correction
+removes 8 samples per second, so 1.84 s of backlog needs half an hour to drain
+— and `asrc_init()` ran exactly once, at process start, so nothing ever cleared
+it. Meanwhile the interpolator was holding ~12600 samples in `DRIFT_BUF` =
+8192, which laps: the write pointer overtakes the read pointer and the
+transmitted audio is spliced once every 1.024 s. `drift_push` counts that lap.
+**Nothing printed the count**, so the report said only "clamped", which reads as
+a tuning matter rather than as corrupted transmit audio.
+
+Everything then fits, once `+MRR` is read the right way round (see the top of
+this file — the order was documented backwards, which inverted the diagnosis
+and pointed it at the receive path for some time). The originator reports
+`4800, 33600`: **its transmit** is the broken direction, which is exactly where
+the railed correction and the lapping buffer are. The answerer's transmit is
+clean — 1 frame of gap, no overruns, −154 ppm — and the originator receives it
+at 33600.
+
+**The fix** is one change plus two that stop it recurring quietly. They are not
+interchangeable, and it is worth being exact about which does the work:
+
+1. **Discard the pre-call backlog** when media comes up, before bridging
+   (`sipflush.h`). This is the fix. It is also the wrong audio — dial tone and
+   DTMF for a call that has since connected — so nothing argues for keeping it.
+2. `asrc_reset()` per call. Per-call hygiene, **not sufficient alone**: the
+   backlog is in the *socket*, so a freshly zeroed store is refilled from it
+   within a few frames and rails exactly as before.
+3. `ASRC_MAX_HELD` plus reporting `held`, `shed` and `lapped`. A backstop,
+   **also not sufficient alone**: it would let the store climb to its ceiling
+   and then shed ~450 ms in one step, and §4 measured that a single slip during
+   training is the one impairment V.34 does not survive. Its real value is the
+   reporting — an invisible splice every second for a whole call is worse than
+   a slip, because nothing says it happened.
+
+`t_hsfsip.c` §6 covers the flush, `t_asrc.c` §6 and §7 the other two.
+`t_asrc.c`'s earlier sections deliberately started the ring at target depth —
+"the loop's job is to TRACK an offset, not to fill from empty" — which was a
+reasonable scope and is precisely the gap the live call fell through.
+
+**Still to confirm on a live call**: that the rate returns to 33600 both ways.
+The diagnosis above is measured, but the last link — that this defect and not
+something else on the path is what cost the rate — is inference until a call
+says so.
+
+## What is not modelled
 
 - **Real network transport with independent clocks.** §7 is a real network, but
   both endpoints were on one machine and therefore one oscillator. A trunk call

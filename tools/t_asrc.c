@@ -273,6 +273,88 @@ int main(void)
               fabs(s.a.ppm) <= ASRC_LIMIT_PPM + 0.5 && s.a.clamped > 0, b);
     }
 
+    /* ------------------------------------------------------------------
+     * 6. A BACKLOG AT THE START OF A CALL.
+     *
+     *    sim_init() above starts the ring at the target depth, and says so:
+     *    the loop's job is to TRACK an offset, not to fill from empty. That
+     *    was a reasonable scope and it is exactly the gap a live call fell
+     *    through. An originator is off-hook through dial tone, DTMF and
+     *    ringing, producing a frame every 20 ms that nothing consumes until
+     *    media comes up; the measured backlog was 92 frames.
+     *
+     *    What that did, before ASRC_MAX_HELD: the correction pinned at +1000
+     *    ppm for the whole call, the interpolator held ~12600 samples in an
+     *    8192-sample buffer and spliced the audio every lap, and the far end
+     *    trained at 4800 in that direction while the other made 33600. So this
+     *    section asserts the three things that were each individually enough
+     *    to have caught it.
+     * ------------------------------------------------------------------ */
+    printf("\n6. A BACKLOG AT THE START OF A CALL\n");
+    {
+        struct sim s;
+        int16_t z[SIPRING_FRAME];
+        unsigned long lapped_before;
+
+        sim_init(&s);
+        memset(z, 0, sizeof(z));
+
+        /*
+         * Deliver the backlog the way hsfsip does: get_frame reads up to
+         * SIPRING_FRAMES at a time, so 92 frames arrive as a burst over a
+         * handful of frames, not spread out. Pushing them all into the ring at
+         * once instead would be absorbed by the ring's own overflow drop and
+         * would not reach the elastic store at all -- which is the part that
+         * broke.
+         */
+        for (int f = 0; f < 92 / (SIPRING_FRAMES - 1) + 1; f++) {
+            for (int i = 0; i < SIPRING_FRAMES; i++) sipring_push(&s.r, z);
+            asrc_pull(&s.a, &s.r, z, SIPRING_FRAME);
+        }
+        lapped_before = s.a.d.overrun;
+        snprintf(b, sizeof(b), "(held %.0f samples, shed %lu)",
+                 drift_buffered(&s.a.d) - (double)s.a.d.prime, s.a.shed);
+        check("a start-of-call backlog is shed, not carried",
+              drift_buffered(&s.a.d) - (double)s.a.d.prime
+                  <= (double)ASRC_MAX_HELD, b);
+
+        /* Then a perfectly matched clock. Whatever the loop does now is
+         * recovery from the backlog and nothing else. */
+        asrc_reset_stats(&s.a);
+        sim_run(&s, 0.0, 50 * 120, NULL, NULL, 0);
+
+        snprintf(b, sizeof(b), "(mean %+.1f ppm, clamped %lu)",
+                 asrc_mean_ppm(&s.a), s.a.clamped);
+        check("and the correction comes back off the limit within 2 minutes",
+              fabs(asrc_mean_ppm(&s.a)) < ASRC_LIMIT_PPM * 0.5, b);
+
+        snprintf(b, sizeof(b), "(%lu laps during, %lu after)",
+                 lapped_before, s.a.d.overrun - lapped_before);
+        check("the interpolator never laps its buffer", s.a.d.overrun == 0, b);
+    }
+
+    /* ------------------------------------------------------------------
+     * 7. RESET IS WHAT MAKES THE NEXT CALL INDEPENDENT. hsfsip called
+     *    asrc_init() exactly once, at startup, so a second call inherited the
+     *    first one's queue and integrator.
+     * ------------------------------------------------------------------ */
+    printf("\n7. A RESET CLEARS THE PREVIOUS CALL\n");
+    {
+        struct sim s;
+        sim_init(&s);
+        sim_run(&s, 700.0, 50 * 600, NULL, NULL, 0);   /* leave it wound up */
+        double before = s.a.ppm;
+        asrc_reset(&s.a);
+        snprintf(b, sizeof(b), "(%+.1f ppm before, %+.1f after, held %.0f)",
+                 before, s.a.ppm,
+                 drift_buffered(&s.a.d) - (double)s.a.d.prime);
+        check("reset zeroes the correction, the integrator and the store",
+              fabs(s.a.ppm) < 0.001 && fabs(s.a.integ) < 0.001 &&
+              drift_buffered(&s.a.d) - (double)s.a.d.prime <= 0.001, b);
+        check("and keeps the tuning", s.a.on == 1 &&
+              s.a.limit == ASRC_LIMIT_PPM && s.a.target == ASRC_TARGET_FRAMES * 160, "");
+    }
+
     printf("\n%s\n", fail ? "FAILED" : "all checks passed");
     return fail;
 }

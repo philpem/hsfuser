@@ -166,6 +166,33 @@ int impair_config(struct impair *s, const char *key, const char *val);
 void impair_env(struct impair *s, const char *prefix);
 
 /*
+ * Apply <prefix>KEY on top of whatever impair_env() already set, for the keys
+ * that are actually present. This is how ONE direction is made worse than the
+ * other -- a real path with a single bad hop is asymmetric, and so is any
+ * measurement that has to say which way round a rate report reads.
+ *
+ * Two things it deliberately does NOT do, both of which would quietly undo the
+ * reason it exists:
+ *
+ *   - It does not touch the salt. The salt IS the noise realisation, and the
+ *     default of one prefix across both directions is what makes a run
+ *     reproduce a single physical channel (see the note above on seeds).
+ *     Re-salting here would decorrelate the two directions as a side effect of
+ *     asking for an overlay, and every earlier measurement would stop
+ *     comparing.
+ *
+ *   - It has no CHAN_ fallback. The point is to change one direction only;
+ *     falling back would re-apply the shared value and leave the overlay
+ *     indistinguishable from the base.
+ *
+ * Returns how many keys it applied, so a caller can SAY that one direction is
+ * being treated differently. An asymmetric channel that is not announced is
+ * the kind of thing that gets read back months later as a modem behaving
+ * oddly.
+ */
+int impair_env_overlay(struct impair *s, const char *prefix);
+
+/*
  * Impair one block in place, at the caller's block size (the loss model treats
  * one call as one packet). Always writes exactly n samples.
  *

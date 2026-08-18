@@ -114,9 +114,33 @@ struct asrc {
     unsigned long frames;       /* output frames produced           */
     unsigned long clamped;      /* times the correction hit a limit */
     unsigned long fed_silence;  /* ring was empty when input needed */
+    unsigned long shed;         /* samples discarded as undrainable */
     double ppm_min, ppm_max;    /* range the correction covered     */
     double ppm_sum;             /* for the mean; see below          */
 };
+
+/*
+ * The most the elastic store may hold before the excess is thrown away.
+ *
+ * This exists because the loop's authority is bounded and the store's capacity
+ * is not the same thing as the loop's reach. At ASRC_LIMIT_PPM the correction
+ * removes 8 samples per second, so a backlog of a second takes over an hour to
+ * drain -- for the whole of which the correction sits pinned at the limit, and
+ * the interpolator holds more than drift.c's buffer, which then laps and
+ * splices the audio once every DRIFT_BUF samples.
+ *
+ * MEASURED, and the reason this constant exists: a live originator started a
+ * call with 92 frames already queued from the dial-tone period, the correction
+ * railed at +1000 ppm for the entire call, and the far end trained at 4800
+ * instead of 33600 in that direction alone. Nothing said so -- drift.c counts
+ * the lap but nothing reported the count.
+ *
+ * Shedding is a slip, which is the impairment V.34 least tolerates, so it is
+ * the wrong answer to a small excursion and the right answer to a backlog the
+ * loop can never drain. Half the interpolator's buffer is well outside normal
+ * operation (the loop holds a few hundred samples) and well inside the lap.
+ */
+#define ASRC_MAX_HELD  (DRIFT_BUF / 2)
 
 /*
  * The MEAN correction is the offset estimate, not the instantaneous one.
@@ -137,6 +161,17 @@ static inline double asrc_mean_ppm(const struct asrc *a)
 void asrc_reset_stats(struct asrc *a);
 
 void asrc_init(struct asrc *a, int rate_hz);
+
+/*
+ * Start a fresh call: empty the elastic store, zero the integrator, keep the
+ * tuning and the `on` flag.
+ *
+ * A call is a new clock relationship and a new queue, and carrying either one
+ * across from the last call is how a backlog becomes permanent -- the loop
+ * spends the new call unwinding the old one's state. asrc_init() ran exactly
+ * once, at startup, which is why nothing ever cleared it.
+ */
+void asrc_reset(struct asrc *a);
 
 /*
  * Produce `n` samples for pjmedia, drawing input from `r` as needed, and update

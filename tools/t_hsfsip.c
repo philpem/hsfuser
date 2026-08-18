@@ -14,12 +14,18 @@
  * frame rather than the newest -- and because its counters are the number that
  * will decide whether an ASRC is needed on a real trunk.
  */
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
 
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include "../src/sipring.h"
 #include "../src/dmframe.h"
+#include "../src/sipflush.h"
 
 static int fail;
 
@@ -153,6 +159,75 @@ int main(void)
         snprintf(buf, sizeof(buf), "(%d bytes)", DMF_FRAME_BYTES);
         check("frame size matches the 64-bit build too",
               DMF_FRAME_BYTES == 324, buf);
+    }
+
+    /* ---------------------------------------------------------------- */
+    printf("\n6. DISCARDING THE PRE-CALL BACKLOG\n");
+    /*
+     * This is the part of the section 15 fix that PREVENTS the condition
+     * rather than surviving it, so it is the part most worth testing. The
+     * other two -- asrc_reset() per call and ASRC_MAX_HELD -- are covered in
+     * t_asrc.c, and neither would be sufficient alone: the backlog lives in
+     * the socket, so a freshly reset store simply refills from it.
+     *
+     * Both exits from the drain loop are exercised, because they are different
+     * paths: a short read (socket drained) and a full read (there may be more).
+     * 92 frames is the measured live backlog and is not a multiple of
+     * SIPRING_FRAMES; 64 is.
+     */
+    {
+        static const int counts[] = { 92, SIPRING_FRAMES * 8, 1, 0 };
+        int all_drained = 1, all_reported = 1, all_clean = 1;
+
+        for (unsigned c = 0; c < sizeof(counts)/sizeof(*counts); c++) {
+            int sv[2];
+            struct dmf_stream st;
+            struct sipring r;
+            struct asrc as;
+            uint8_t fr[DMF_FRAME_BYTES];
+            unsigned long dropped;
+
+            if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+                check("socketpair", 0, strerror(errno)); break;
+            }
+            /* The reader must not block once the backlog is gone -- the flush
+             * relies on a non-blocking fd to know it has reached the end. */
+            fcntl(sv[0], F_SETFL, O_NONBLOCK);
+
+            memset(&st, 0, sizeof(st));
+            sipring_init(&r);
+            asrc_init(&as, 8000);
+
+            fill(a, 7);
+            dmf_make_audio(fr, a, SIPRING_FRAME);
+            for (int i = 0; i < counts[c]; i++)
+                if (write(sv[1], fr, sizeof(fr)) != (ssize_t)sizeof(fr))
+                    all_drained = 0;
+
+            /* Wind the loop up first, the way a real call would arrive with
+             * the previous call's state still in it. */
+            as.ppm = 900.0; as.integ = 1e5;
+
+            dropped = sip_discard_pending(sv[0], &st, &r, &as);
+
+            if ((int)dropped != counts[c])            all_reported = 0;
+            /* Nothing left behind: not in the socket, not in the ring, not in
+             * the elastic store, not in the integrator. */
+            {
+                uint8_t left[1][DMF_FRAME_BYTES];
+                if (dmf_stream_read(sv[0], &st, left, 1) > 0) all_drained = 0;
+            }
+            if (sipring_count(&r) != 0 || as.ppm != 0.0 || as.integ != 0.0 ||
+                drift_buffered(&as.d) - (double)as.d.prime > 0.001)
+                all_clean = 0;
+
+            close(sv[0]); close(sv[1]);
+        }
+        check("every queued frame is read off the socket", all_drained, "");
+        snprintf(buf, sizeof(buf), "(92, %d, 1 and 0 frames)", SIPRING_FRAMES * 8);
+        check("and the count reported is the count discarded", all_reported, buf);
+        check("ring, elastic store and integrator all start from empty",
+              all_clean, "");
     }
 
     printf("\n%s\n", fail ? "FAILED" : "all checks passed");

@@ -258,6 +258,23 @@ void impair_env(struct impair *s, const char *prefix)
     }
 }
 
+int impair_env_overlay(struct impair *s, const char *prefix)
+{
+    char name[64];
+    int i, applied = 0;
+
+    if (!prefix) return 0;
+    /* No reseed and no CHAN_ fallback -- impair.h records why both would
+     * defeat the purpose. */
+    for (i = 0; KEYS[i]; i++) {
+        const char *v;
+        snprintf(name, sizeof(name), "%s%s", prefix, KEYS[i]);
+        v = getenv(name);
+        if (v && *v && impair_config(s, KEYS[i], v) == 0) applied++;
+    }
+    return applied;
+}
+
 int impair_active(const struct impair *s)
 {
     return s->snr_on || s->atten_db != 0.0 || s->loss_p > 0.0 ||

@@ -284,6 +284,23 @@ static int exchange_run_frames(void)
         if (!imp[i]) { fprintf(stderr, "[exchange] out of memory\n"); return 1; }
         impair_init(imp[i], DMF_RATE_8K);
         impair_env(imp[i], "CHAN_");
+        /*
+         * Per-direction overlay. CHAN_L0_* degrades what modem 0 SENDS and
+         * CHAN_L1_* what modem 1 sends, on top of the shared CHAN_* channel.
+         *
+         * A real path is rarely symmetric -- one bad hop impairs one direction
+         * -- and until this existed the harness could not produce that at all,
+         * which also left no way to check which of +MRR's two numbers is the
+         * receive rate and which the transmit rate. Every asymmetric result in
+         * docs/channel-results.md is read through that answer.
+         */
+        {
+            char pfx[16];
+            snprintf(pfx, sizeof(pfx), "CHAN_L%d_", i);
+            if (impair_env_overlay(imp[i], pfx) > 0)
+                printf("[exchange] modem %d TRANSMIT impaired by %s* "
+                       "(asymmetric channel)\n", i, pfx);
+        }
         ec[i] = calloc(1, sizeof(struct echo));
         if (!ec[i]) { fprintf(stderr, "[exchange] out of memory\n"); return 1; }
         echo_init(ec[i], DMF_RATE_8K);

@@ -73,6 +73,16 @@ static void asrc_control(struct asrc *a, double fill_samples, int n)
     drift_set_ppm(&a->d, ppm);
 }
 
+void asrc_reset(struct asrc *a)
+{
+    int rate = a->rate, on = a->on;
+    double kp = a->kp, ki = a->ki, limit = a->limit;
+    int target = a->target;
+
+    asrc_init(a, rate);
+    a->on = on; a->kp = kp; a->ki = ki; a->limit = limit; a->target = target;
+}
+
 void asrc_pull(struct asrc *a, struct sipring *r, int16_t *out, int n)
 {
     int16_t f[SIPRING_FRAME];
@@ -95,6 +105,29 @@ void asrc_pull(struct asrc *a, struct sipring *r, int16_t *out, int n)
     while (sipring_count(r) > 0) {
         sipring_pop(r, f);
         drift_push(&a->d, f, SIPRING_FRAME);
+    }
+
+    /*
+     * Shed a backlog the loop could never drain. asrc.h records the measurement
+     * that made this necessary; the short version is that the correction's
+     * authority is 8 samples per second and a backlog can arrive in one step,
+     * so "wait for the loop to fix it" means holding more than drift.c's buffer
+     * for the rest of the call while it laps and splices the audio.
+     *
+     * Discard down to the target rather than to the ceiling: stopping at the
+     * ceiling would leave the loop pinned just under it and shed again on the
+     * next frame, turning one honest slip into a permanent stream of them. The
+     * integrator goes with it -- it accumulated against a queue that no longer
+     * exists.
+     */
+    {
+        double held = drift_buffered(&a->d) - (double)a->d.prime;
+        if (held > (double)ASRC_MAX_HELD) {
+            unsigned long drop = (unsigned long)(held - (double)a->target);
+            a->d.rd += (double)drop;
+            a->shed += drop;
+            a->integ = 0.0;
+        }
     }
 
     /*
@@ -123,6 +156,7 @@ void asrc_reset_stats(struct asrc *a)
     a->ppm_sum = 0.0;
     a->clamped = 0;
     a->fed_silence = 0;
+    a->shed    = 0;
     a->ppm_min = a->ppm_max = a->ppm;
 }
 
@@ -130,9 +164,20 @@ int asrc_describe(const struct asrc *a, char *out, int outsz)
 {
     /* Mean first: that is the clock-offset estimate. The instantaneous value
      * rides the sawtooth and is reported only to show the ripple. */
+    /*
+     * held and lapped are here because their absence cost a whole batch of
+     * measurements. The correction railed at the limit for entire calls while
+     * the interpolator held more than its buffer and spliced the audio once a
+     * second; the lap was counted in drift.c and never printed, so the report
+     * said only "clamped", which reads as a tuning matter rather than as
+     * corrupted transmit audio.
+     */
     return snprintf(out, (size_t)outsz,
                     "asrc mean %+.1f ppm (now %+.1f, range %+.1f..%+.1f), "
-                    "clamped %lu, silence-fed %lu",
+                    "clamped %lu, silence-fed %lu, held %.0f, shed %lu, "
+                    "lapped %lu",
                     asrc_mean_ppm(a), a->ppm, a->ppm_min, a->ppm_max,
-                    a->clamped, a->fed_silence);
+                    a->clamped, a->fed_silence,
+                    drift_buffered(&a->d) - (double)a->d.prime,
+                    a->shed, a->d.overrun);
 }

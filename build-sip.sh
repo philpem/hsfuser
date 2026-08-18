@@ -129,6 +129,9 @@ gcc -o "$OUT/hsfsip" \
 echo "== done: $OUT/hsfsip =="
 
 echo "== self-test =="
+# asrc/drift come in via sipflush.h, which resets the elastic store as part of
+# discarding a pre-call backlog -- see section 15 of docs/channel-results.md.
 gcc -O2 -Wall -I"$TOP/src" -o "$OUT/t_hsfsip" \
-    "$TOP/tools/t_hsfsip.c" "$OUT/obj64/dmframe.o" "$OUT/obj64/resample.o" -lm
+    "$TOP/tools/t_hsfsip.c" "$OUT/obj64/dmframe.o" "$OUT/obj64/resample.o" \
+    "$OUT/obj64/asrc.o" "$OUT/obj64/drift.o" -lm
 "$OUT/t_hsfsip"
