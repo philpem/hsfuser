@@ -1,6 +1,15 @@
 /*
- * memguard.c - stop the driver allocating against a client it has just
- * unregistered.
+ * memguard.c - make the vendor's teardown paths survivable.
+ *
+ * ATH is the first thing in this project that ever asked the driver to tear a
+ * SESSION down; every call before that ended by killing the process, so none of
+ * these paths had ever run. Two of them are unsafe, and both are fixed here.
+ *
+ *   1. Allocating against a client that has just been unregistered  (below)
+ *   2. A critical section used after it is destroyed                (at the end)
+ *
+ *
+ * 1. ALLOCATING AGAINST AN UNREGISTERED CLIENT
  *
  * THE BUG. Every module caches "the" MemMgr client handle in a global,
  * ghMemMgrClient, and operator new passes that cached handle to MemMgr_Alloc.
@@ -103,4 +112,46 @@ int memguard_install(void)
 unsigned long memguard_cleared(void)
 {
     return g_cleared;
+}
+
+
+/* ------------------------------------------------------------------------
+ * 2. A CRITICAL SECTION USED AFTER IT IS DESTROYED
+ *
+ * The vendor's OSCriticalSectionDestroy is literally kfree(p) -- two copies,
+ * byte-identical. build.sh weakens both so this strong definition replaces
+ * them, the same weaken-and-replace it already uses for CDbgScr::Format.
+ *
+ * WHAT IT FIXES. The Automode element's critical section is created when
+ * training starts and destroyed on carrier loss:
+ *
+ *   alloc  AnswerRingSeenGoToTraining -> AnswerStartTraining
+ *            -> SessionMgrControl -> DataSessionControl
+ *            -> DevMgr_ActivateMsParams -> ElementInit -> Element_AutomodeInit
+ *            -> RTMgr_CriticalSectionCreate -> OSCriticalSectionCreate
+ *   free   DispatchAsyncCall -> ExecuteAsyncCall -> debComplete
+ *            -> DataSessionCarrierLost -> DataSessionRealHangup
+ *            -> DevMgr_Control -> ElementClose -> Element_AutomodeClose
+ *            -> RTMgr_CriticalSectionDestroy -> OSCriticalSectionDestroy
+ *
+ * Something then ACQUIRES it. OSCriticalSectionAcquire is `pushfd; pop [p]`, so
+ * the acquire writes EFLAGS into the freed four bytes -- and the low byte of
+ * EFLAGS always has bit 1 set, which is exactly the 0x02 and 0x06 the tracker
+ * saw. glibc keeps its tcache forward pointer in those same bytes, hence
+ * "malloc(): unaligned tcache chunk detected" at the next small allocation.
+ *
+ * WHY LEAK RATHER THAN FIND THE ACQUIRER. The acquirer holds a stale pointer
+ * from before the close, and finding it means following object lifetimes
+ * through code we do not have. Four bytes per session is not worth that: an
+ * answerer taking a call a minute leaks a quarter of a kilobyte a day. The
+ * write then lands on memory nobody else owns, which is the whole problem
+ * removed.
+ *
+ * This is a containment, not a repair -- the driver still uses a dead object,
+ * it just can no longer hurt anything by it. If the stale acquirer is ever
+ * identified, fix that and delete this.
+ * ------------------------------------------------------------------------ */
+void OSCriticalSectionDestroy(void *cs)
+{
+    (void)cs;
 }

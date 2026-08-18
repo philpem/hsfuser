@@ -101,6 +101,23 @@ for m in $MODULES; do
         weaken=()
     fi
 
+    # OSCriticalSectionDestroy is weakened the same way, and replaced by our own
+    # do-nothing definition in src/memguard.c. NOT opt-in: it is a fix.
+    #
+    # The vendor's is literally `kfree(p)` and both copies are byte-identical.
+    # The Automode element's critical section is created by
+    # Element_AutomodeInit when training starts and destroyed by
+    # Element_AutomodeClose on carrier loss -- and something then ACQUIRES it,
+    # writing EFLAGS into freed memory. Caught with HSF_MEMTRACK=2 on a live
+    # call, with both backtraces; see task #49. Leaking four bytes per session
+    # makes that write land on memory we still own.
+    CSD_SYM=OSCriticalSectionDestroy
+    if grep -qx "$CSD_SYM" "$OBJ/$m.local"; then
+        grep -vx "$CSD_SYM" "$OBJ/$m.local" > "$OBJ/$m.local.tmp"
+        mv "$OBJ/$m.local.tmp" "$OBJ/$m.local"
+        weaken+=(--weaken-symbol="$CSD_SYM")
+    fi
+
     # dbgscr_mod's SCR trace is switched on by a module parameter, which
     # insmod used to patch by name. We link statically, so expose the symbol
     # and let the harness set it before calling init.
