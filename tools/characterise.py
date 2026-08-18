@@ -69,6 +69,7 @@ class Path:
         self.tty = tty
         self.probe = {}
         self.modem = {}
+        self.replay = None      # (tx, rx) from replaying CHAN_* through impair.c
 
 
 #
@@ -158,10 +159,14 @@ def arm(tty, secs):
     if not os.access(tty, os.R_OK | os.W_OK):
         print(f"   ! cannot open {tty}; skipping this path")
         return None
-    print(f"   arming {tty} to answer for {secs}s")
+    # Logged, not discarded. A modem that failed to arm looks exactly like a
+    # path that will not answer, and with the output thrown away there is
+    # nothing to tell them apart afterwards.
+    log = f"/tmp/.char-arm-{os.path.basename(tty)}.log"
+    print(f"   arming {tty} to answer for {secs}s (log {log})")
+    f = open(log, "w")
     return subprocess.Popen(["tools/modem-answer.sh", tty, str(secs)],
-                            cwd=TOP, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
+                            cwd=TOP, stdout=f, stderr=subprocess.STDOUT)
 
 
 def disarm(proc):
@@ -253,6 +258,17 @@ def parse_rtcp(capture):
         return {}
     out = {}
     m = None
+    # No media at all reads as loss=0, jitter=0 -- i.e. as a PERFECT path --
+    # unless it is distinguished. A call that confirmed and dropped a second
+    # later must not appear in the table as the best result in it.
+    out["media"] = "CONFIRMED" in log and "state DISCONNECTED" in log
+    if re.search(r"rx pkt (\d+)", log):
+        pkts = max(int(x) for x in re.findall(r"rx pkt (\d+)", log))
+        out["rx_pkts"] = pkts
+        if pkts < 50:
+            out["media"] = False
+    else:
+        out["media"] = False
     for m in RTCP_RX.finditer(log):      # the last block is the whole call
         pass
     if m:
@@ -362,13 +378,26 @@ def chan_line(p):
         bits.append(f"CHAN_LOSS={pr['rtcp_loss_pct'] / 100.0:.4f}")
     jm = pr.get("rtcp_jitter_max_ms")
     if isinstance(jm, float) and jm >= 1.0:
-        bits.append(f"CHAN_JITTER_MS={jm:.0f}")
+        # ALWAYS with a buffer. Section 4 measured jitter with no buffer as "no
+        # connect" -- and that is not the path being reproduced: the modem never
+        # sees raw jitter, because hsfsip absorbs it in a jitter buffer sized by
+        # HSFSIP_JB_INIT. Emitting the jitter alone models a path that does not
+        # exist and, measured, fails to train where the real one gives 33600.
+        bits.append(f"CHAN_JITTER_MS={jm:.0f} CHAN_JBUF_MS=60")
     ppm = pr.get("clock_ppm")
     if isinstance(ppm, float) and abs(ppm) >= 1:
         # SMOOTH, not DRIFT: two endpoints with their own crystals differ
         # continuously, and section 5 measured that the same offset costs
         # nothing resampled and breaks V.34 at 10 ppm slipped.
         bits.append(f"CHAN_SMOOTH_PPM={ppm:.0f}")
+    # The analogue hop's response is the single biggest thing the probe found
+    # on this bench, so the reproducing line has to carry it or it reproduces
+    # the wrong path. CHAN_LINE is the fitted VG204 curve from section 10.
+    if p.tty:
+        bits.append("CHAN_LINE=1")
+    lvl = pr.get("level_db")
+    if isinstance(lvl, float) and lvl < -0.5:
+        bits.append(f"CHAN_ATTEN_DB={-lvl:.0f}")
     if pr.get("codec"):
         bits.append("HSF_COMPAND=" +
                     ("alaw" if "A" in pr["codec"] else "ulaw"))
@@ -379,6 +408,22 @@ def fmt(v, unit="", nd=1):
     if isinstance(v, (int, float)):
         return f"{v:.{nd}f}{unit}"
     return "-"
+
+
+def validate(p):
+    """Replay this path's CHAN_* line through the model and report the rate.
+
+    THIS IS THE ACCEPTANCE TEST. A characterisation that cannot reproduce the
+    path it measured has not characterised it -- probe.h is explicit that the
+    reason to measure a real path is to improve the model. Offline and free, so
+    there is no excuse for not closing the loop.
+    """
+    line = chan_line(p)
+    if not line.startswith("HSF_WIRE"):
+        return None
+    rc, out = sh(f"{line} timeout 200 python3 tools/exchangetest.py", timeout=260)
+    m = MRR.search(out)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
 
 
 def report(paths, out):
@@ -428,6 +473,10 @@ def report(paths, out):
     w("|---|---|---|---|---|---|\n")
     for p in paths:
         pr = p.probe
+        if not pr.get("media"):
+            w(f"| {p.label} | **no media** — the call confirmed and dropped "
+              f"({pr.get('rx_pkts', 0)} packets) | - | - | - | - |\n")
+            continue
         w(f"| {p.label} | {fmt(pr.get('rtcp_loss_pct'),' %',2)} "
           f"| {fmt(pr.get('rtcp_jitter_ms'),'',2)} / "
           f"{fmt(pr.get('rtcp_jitter_max_ms'),' ms',2)} "
@@ -435,6 +484,19 @@ def report(paths, out):
           f"| {fmt(pr.get('rtt_ms'),' ms',2)} |\n")
 
     w("\n## Reproducing each path in the model\n\n")
+    w("The acceptance test: a characterisation that cannot reproduce the path\n")
+    w("it measured has not characterised it.\n\n")
+    if any(p.replay for p in paths):
+        w("| path | real (tx/rx) | modelled (tx/rx) | agrees? |\n|---|---|---|---|\n")
+        for p in paths:
+            if not p.replay:
+                continue
+            real = f"{p.modem.get('tx','-')}/{p.modem.get('rx','-')}"
+            mod = f"{p.replay[0]}/{p.replay[1]}" if p.replay[0] else "no train"
+            ok = (p.replay[0] == p.modem.get("tx") and
+                  p.replay[1] == p.modem.get("rx"))
+            w(f"| {p.label} | {real} | {mod} | {'yes' if ok else '**no**'} |\n")
+        w("\n")
     for p in paths:
         w(f"**{p.label}** — {p.note}\n\n```sh\n{chan_line(p)} \\\n")
         w("    python3 tools/exchangetest.py\n```\n\n")
@@ -458,6 +520,11 @@ def main():
     ap.add_argument("--secs", type=int, default=75, help="seconds per call")
     ap.add_argument("--probe-only", action="store_true")
     ap.add_argument("--modem-only", action="store_true")
+    ap.add_argument("--validate", action="store_true",
+                    help="replay each emitted CHAN_* line through the model and "
+                         "compare with what the real path did")
+    ap.add_argument("--report-only", action="store_true",
+                    help="rebuild the report from the newest captures, no calls")
     ap.add_argument("-o", "--out", default="docs/path-characterisation.md")
     a = ap.parse_args()
 
@@ -476,6 +543,37 @@ def main():
     for f in (SECRET_ANS, SECRET_ORIG):
         if not os.access(f, os.R_OK):
             sys.exit(f"cannot read {f}")
+
+    if a.report_only:
+        # Everything the report says can be recomputed from what was captured;
+        # nothing can be recovered that was not. So rebuilding it must never
+        # require dialling again -- a path may not behave the same tomorrow, and
+        # some of them cost money.
+        for p in paths:
+            cap = newest(f"char-{p.label}-probe")
+            p.probe = parse_probe(cap)
+            p.probe.update(parse_probe_text(cap))
+            p.probe.update(parse_rtcp(cap))
+            p.probe["capture"] = cap
+            mcap = newest(f"char-{p.label}-modem")
+            if mcap:
+                try:
+                    p.modem = parse_modem(
+                        open(os.path.join(mcap, "call.log"),
+                             errors="replace").read(), mcap)
+                except OSError:
+                    pass
+        if a.validate:
+            for p in paths:
+                print(f"   replaying {p.label} through the model")
+                p.replay = validate(p)
+                print(f"      modelled {p.replay}, real "
+                      f"({p.modem.get('tx','-')}, {p.modem.get('rx','-')})")
+        path = os.path.join(TOP, a.out)
+        with open(path, "w") as f:
+            report(paths, f)
+        print(f"== report written to {a.out} (from existing captures) ==")
+        return 0
 
     print("== pre-flight ==")
     if not idle():
