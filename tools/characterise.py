@@ -53,20 +53,61 @@ ALLOWED = {"1901", "1902", "1903", "4242", "4343", "answer"}
 ANS_SIP, ANS_RTP = 5090, 4010
 ORIG_SIP, ORIG_RTP = 5092, 4110
 
-SECRET_ANS = os.path.expanduser("~/dev/sip-D-modem/asterisk-login-4343.secret")
-SECRET_ORIG = os.path.expanduser("~/dev/sip-D-modem/asterisk-login-4242.secret")
+SECRET_4343 = os.path.expanduser("~/dev/sip-D-modem/asterisk-login-4343.secret")
+SECRET_4242 = os.path.expanduser("~/dev/sip-D-modem/asterisk-login-4242.secret")
+SECRET_INFO = os.path.expanduser("~/dev/sip-D-modem/asterisk-info.secret")
+
+# Local paths: 4343 answers, 4242 originates.
+SECRET_ANS, SECRET_ORIG = SECRET_4343, SECRET_4242
+
+
+def trunk_paths():
+    """The external numbers, read from the secret file at point of use.
+
+    NOT hardcoded and NOT written to the report. bench-matrix.md is explicit
+    that nothing from these files is copied into the repository; a trunk number
+    committed to git is committed for good. The labels are what appears
+    anywhere durable.
+
+    Both trunks route INBOUND to extension 4242, so a loop test has to
+    originate from 4343 and answer on 4242 -- the reverse of every local path
+    here. And outbound always leaves by the A&A trunk whichever number is
+    dialled, so the Sipgate number is an A&A-out / Sipgate-in path and is
+    labelled for what it is rather than as "Sipgate".
+    """
+    try:
+        info = open(SECRET_INFO, errors="replace").read()
+    except OSError:
+        return []
+    out = []
+    for line in info.splitlines():
+        m = re.match(r"\s*(\d{6,})\s*-\s*incoming calls are directed to "
+                     r"extension (\d+)\.\s*Trunk operator (.+?)\.", line)
+        if not m:
+            continue
+        number, ext, op = m.group(1), m.group(2), m.group(3).strip()
+        tag = re.sub(r"[^a-z0-9]+", "", op.lower())
+        out.append(Path(number, f"trunk-{tag}", True,
+                        f"out via the A&A trunk, back in via {op} to "
+                        f"extension {ext} -- leaves the building",
+                        inbound_ext=ext))
+    return out
 
 
 class Path:
     """One bench path: where to dial, and whether we own the far end."""
 
-    def __init__(self, number, label, paired, note, tty=None):
+    def __init__(self, number, label, paired, note, tty=None, inbound_ext=None):
         self.number, self.label = number, label
         self.paired = paired          # can we run our probe at the far end too?
         self.note = note
         # A hardware modem has to be told to answer, and holds the port while it
         # does. None means nothing to arm (the far end is ours).
         self.tty = tty
+        # Which extension the call lands on. A trunk loops back INBOUND to a
+        # fixed extension, so the answerer has to be that one and the
+        # originator has to be the other.
+        self.inbound_ext = inbound_ext
         self.probe = {}
         self.modem = {}
         self.replay = None      # (tx, rx) from replaying CHAN_* through impair.c
@@ -128,11 +169,18 @@ def newest(pattern):
     return os.path.join(CAPTURES, sorted(dirs)[-1]) if dirs else None
 
 
-def start_answerer(label, secs, probe_wav=None):
+def secrets_for(p):
+    """(answerer, originator) credentials for this path."""
+    if p.inbound_ext == "4242":
+        return SECRET_4242, SECRET_4343      # the loop lands on 4242
+    return SECRET_4343, SECRET_4242
+
+
+def start_answerer(label, secs, probe_wav=None, secret=None):
     env = {"HSFSIP_PORT": str(ANS_SIP), "HSFSIP_RTP_PORT": str(ANS_RTP)}
     if probe_wav:
         env["HSF_SIP_PROBE"] = probe_wav
-    cmd = (f"tools/livecall.sh {SECRET_ANS} answer {secs} {label} "
+    cmd = (f"tools/livecall.sh {secret or SECRET_ANS} answer {secs} {label} "
            f"> /tmp/.char-ans.log 2>&1 &")
     e = dict(os.environ)
     e.update(env)
@@ -179,12 +227,12 @@ def disarm(proc):
         proc.kill()
 
 
-def place(number, label, secs, probe_wav=None):
+def place(number, label, secs, probe_wav=None, secret=None):
     env = {"HSFSIP_PORT": str(ORIG_SIP), "HSFSIP_RTP_PORT": str(ORIG_RTP)}
     if probe_wav:
         env["HSF_SIP_PROBE"] = probe_wav
     rc, out = sh(f"timeout {secs + 45} tools/livecall.sh "
-                 f"{SECRET_ORIG} {number} {secs} {label}",
+                 f"{secret or SECRET_ORIG} {number} {secs} {label}",
                  env=env, timeout=secs + 90)
     return out
 
@@ -296,6 +344,13 @@ PROBE_NUM = {
     "delay_ms":  re.compile(r"delay\s+[\d.]+ samples \(([\d.]+) ms\)"),
     "clock_ppm": re.compile(r"offset\s+([+-][\d.]+) ppm"),
     "echo_db":   re.compile(r"return loss\s+([+-][\d.]+) dB"),
+    # "matches ONE pass" is how the probe reports whether the samples still sit
+    # where a SINGLE companding would have left them. A low figure with a flat
+    # response means the path companded more than once -- which is exactly the
+    # A-law/mu-law transform the notes warn may be happening on one trunk, and
+    # section 1 measured as costing about 4 dB and one rate step.
+    "one_pass_pct": re.compile(r"matches ONE pass\s+([\d.]+)%"),
+    "levels":    re.compile(r"distinct levels\s+(\d+)"),
 }
 PROBE_RESP = re.compile(r"^\s+(\d+) Hz\s+([+-][\d.]+)$", re.M)
 
@@ -447,19 +502,21 @@ def report(paths, out):
           f"| {m.get('modulation','-')} | {m.get('tx','-')} | {m.get('rx','-')} |\n")
 
     w("\n## The audio path, from the probe\n\n")
-    w("| path | codec | flat to 3400 Hz | worst departure | level | delay | clock |\n")
-    w("|---|---|---|---|---|---|---|\n")
+    w("| path | codec | flat to 3400 Hz | worst departure | level | delay | clock | one-pass | levels |\n")
+    w("|---|---|---|---|---|---|---|---|---|\n")
     for p in paths:
         pr = p.probe
         if not pr.get("aligned"):
-            w(f"| {p.label} | (probe did not align) | - | - | - | - | - |\n")
+            w(f"| {p.label} | (probe did not align) | - | - | - | - | - | - | - |\n")
             continue
         w(f"| {p.label} | {pr.get('codec','-')} "
           f"| {fmt(pr.get('resp_3400'),' dB',2)} "
           f"| {fmt(pr.get('resp_worst'),' dB',2)} "
           f"| {fmt(pr.get('level_db'),' dB',2)} "
           f"| {fmt(pr.get('delay_ms'),' ms',0)} "
-          f"| {fmt(pr.get('clock_ppm'),' ppm',0)} |\n")
+          f"| {fmt(pr.get('clock_ppm'),' ppm',0)} "
+          f"| {fmt(pr.get('one_pass_pct'),' %',1)} "
+          f"| {pr.get('levels','-')} |\n")
 
     w("\n## The packet path, from RTCP\n\n")
     w("The probe's own transport figures are **not** used here. It recovers\n")
@@ -528,13 +585,17 @@ def main():
     ap.add_argument("-o", "--out", default="docs/path-characterisation.md")
     a = ap.parse_args()
 
-    paths = PATHS
+    paths = PATHS + trunk_paths()
     if a.only:
         want = set(a.only.split(","))
         paths = [p for p in PATHS if p.label in want]
         if not paths:
             sys.exit(f"no such path; have {', '.join(p.label for p in PATHS)}")
 
+    # The trunk numbers are authorised, and are read from the secret file
+    # rather than written here -- see trunk_paths().
+    for t in trunk_paths():
+        ALLOWED.add(t.number)
     for p in paths:
         if p.number not in ALLOWED:
             sys.exit(f"REFUSING {p.number}: this bench reaches the PSTN and only "
@@ -592,7 +653,9 @@ def main():
             ans_ok = True
             if p.paired:
                 print("   starting the probe answerer (both ends ours)")
-                ans_ok = start_answerer(f"char-{p.label}-ans", a.secs + 60, answav)
+                sa, so = secrets_for(p)
+                ans_ok = start_answerer(f"char-{p.label}-ans", a.secs + 60,
+                                        answav, secret=sa)
                 if not ans_ok:
                     print("   ! answerer did not register; skipping the probe")
             armed = arm(p.tty, a.secs + 30) if p.tty else None
@@ -600,7 +663,8 @@ def main():
                 ans_ok = False
             if ans_ok:
                 print("   probe call")
-                place(p.number, f"char-{p.label}-probe", a.secs, wav)
+                place(p.number, f"char-{p.label}-probe", a.secs, wav,
+                      secret=secrets_for(p)[1])
                 cap = newest(f"char-{p.label}-probe")
                 p.probe = parse_probe(cap)
                 p.probe.update(parse_probe_text(cap))
@@ -614,7 +678,8 @@ def main():
             ans_ok = True
             if p.paired:
                 print("   starting the modem answerer")
-                ans_ok = start_answerer(f"char-{p.label}-mans", a.secs + 60)
+                ans_ok = start_answerer(f"char-{p.label}-mans", a.secs + 60,
+                                        secret=secrets_for(p)[0])
                 if not ans_ok:
                     print("   ! answerer did not register; skipping the modem call")
             armed = arm(p.tty, a.secs + 30) if p.tty else None
@@ -622,7 +687,8 @@ def main():
                 ans_ok = False
             if ans_ok:
                 print("   modem call")
-                out = place(p.number, f"char-{p.label}-modem", a.secs)
+                out = place(p.number, f"char-{p.label}-modem", a.secs,
+                            secret=secrets_for(p)[1])
                 p.modem = parse_modem(out, newest(f"char-{p.label}-modem"))
                 print(f"   modem: {p.modem.get('modulation','-')} "
                       f"tx={p.modem.get('tx','-')} rx={p.modem.get('rx','-')}")
