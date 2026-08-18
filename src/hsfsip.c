@@ -44,6 +44,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -108,6 +109,18 @@ struct media_cfg {
     int      no_vad;
 };
 static struct media_cfg g_cfg;
+
+/*
+ * SIGTERM has to reach the main loop, not kill us where we stand.
+ *
+ * There was no handler, so `timeout` -- and sipmode's own SIGTERM to its
+ * children -- killed this process outright: no BYE, and the dialogue stayed up
+ * on the PBX until it timed out. MEASURED at two and a half minutes, during
+ * which a LATER call was answered and then torn down by the stale one's
+ * DISCONNECT. Falling out of the loop instead reaches the
+ * pjsua_call_hangup_all() that was already there.
+ */
+static void on_sig(int s) { (void)s; g_running = 0; }
 
 static int env_int(const char *name, int dflt)
 {
@@ -358,7 +371,26 @@ static void on_call_state(pjsua_call_id call, pjsip_event *e)
                call, (int)ci.state_text.slen, ci.state_text.ptr));
 
     if (ci.state == PJSIP_INV_STATE_DISCONNECTED) {
-        g_media_active = 0;    /* the main loop is the reader again */
+        /*
+         * ONLY FOR THE CALL WE ARE ON. A call we are no longer using can
+         * disconnect at any time -- if the far end is killed rather than
+         * hanging up, the dialogue lingers until the PBX times it out, which
+         * MEASURED at two and a half minutes.
+         *
+         * This used to act on any call id at all, so that late DISCONNECT sent
+         * SH and released the line with ATH while a LATER, live call was being
+         * answered -- killing it. That is what made every third call in a rapid
+         * sequence fail to train: 12:37:14 call 0 answered, 12:39:38 call 0
+         * finally disconnected, 12:40:02 call 2 answered into an ATH meant for
+         * a call that had ended long before.
+         */
+        if (call != g_call && call != g_pending) {
+            PJ_LOG(3, (THIS_FILE, "call %d disconnected but is not the current "
+                       "call (%d); leaving the line alone", call, g_call));
+            return;
+        }
+
+        if (call == g_call) g_media_active = 0;   /* main loop reads again */
         report_stats("hangup");
         /*
          * Tell the modem the far end went away, but do NOT synthesise a result
@@ -783,6 +815,10 @@ int main(int argc, char *argv[])
      * through get_frame/put_frame; all this does is carry call control and
      * report statistics periodically.
      */
+    signal(SIGTERM, on_sig);
+    signal(SIGINT,  on_sig);
+    signal(SIGPIPE, SIG_IGN);
+
     for (i = 0; g_running; i++) {
         uint8_t fr[8][DMF_FRAME_BYTES];
         char msg[DMF_SIP_INFO_MAX];
