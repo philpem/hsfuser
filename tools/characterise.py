@@ -585,12 +585,17 @@ def main():
     ap.add_argument("-o", "--out", default="docs/path-characterisation.md")
     a = ap.parse_args()
 
-    paths = PATHS + trunk_paths()
+    known = PATHS + trunk_paths()
+    paths = known
     if a.only:
         want = set(a.only.split(","))
-        paths = [p for p in PATHS if p.label in want]
+        # `known`, not PATHS: the trunks are discovered at runtime from the
+        # secret file, so filtering the static list silently dropped every one
+        # of them and reported them as unknown.
+        paths = [p for p in known if p.label in want]
         if not paths:
-            sys.exit(f"no such path; have {', '.join(p.label for p in PATHS)}")
+            sys.exit(f"no such path; have "
+                     f"{', '.join(p.label for p in known)}")
 
     # The trunk numbers are authorised, and are read from the secret file
     # rather than written here -- see trunk_paths().
