@@ -344,20 +344,41 @@ where before it answered once and died.
 
 ### What is still broken
 
-Live batches still give roughly 1–2 connections in 4, and the answerer sometimes
-dies mid-batch with the modem child aborting (**SIGABRT**) on a call *after* a
-successful restart. That is a second, separate driver fault — a freshly spawned
-child answering and then aborting — and it is not the hook-state bug.
+The line is now **released with ATH** rather than by replacing the modem child.
+That was impossible until the two faults in §49 were fixed (`src/memguard.c`,
+`tools/depriv.py`), and it removes the respawn's ~1.4 s unanswerable window, the
+repeated init sequence, and the respawn path's own crash. `HSF_RESTART_ON_HANGUP=1`
+restores the old behaviour.
 
-**That 1–2 in 4 is no longer a like-for-like baseline.** It was measured before
-§15 of `channel-results.md`, when the answerer's ASRC carried its wound-up state
-from one call into the next (`−152.0` at hangup reappearing on the following
-call, visible in the `rearm4` logs). The endpoint now resets per call and gives
-the socket a reader during ringing, so a batch needs re-measuring before any
-figure is attributed to the remaining SIGABRT.
+Measured offline: two calls answered and released on ONE child,
+`offhook 0->1->0->1->0`. `t_sipmode` asserts three.
 
-So: **restart the answering side between calls**, and check it is alive before
-attributing any failure to the channel:
+**Live, it gets one call.** 18 Aug, 4242 → 4343: call 1 connected `33600, 33600`
+both ways and ran for 100 s; the answerer's modem child then died at carrier
+loss with
+
+```
+malloc(): unaligned tcache chunk detected
+```
+
+which is glibc's heap-corruption detector, not a fault in the driver's own
+logic. So the remaining blocker is **heap corruption**, surfacing about 103 s
+in, at the moment the far end goes away.
+
+What is known about it, all of which narrows where to look:
+
+- it does **not** reproduce in the exchange — `tools/t_teardown.py lost` trains,
+  drops carrier and hangs up, and survived 4 of 4;
+- it does **not** reproduce against `fake-dmodem`, including a 138 s call with a
+  full release — so it needs a **trained** session, not merely a torn-down one;
+- it therefore needs a trained V.34 session **over real SIP**, which is also the
+  most expensive place to debug it;
+- the driver has printed `MemMgr_Free - failed to find pMem in AllocList` for
+  the whole life of this project, which is the same allocator in its non-fatal
+  form.
+
+Before attributing any live failure to the channel, check the answerer is still
+alive:
 
 ```sh
 pgrep -xc hsfsip        # 0 means your answerer is gone
