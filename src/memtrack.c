@@ -24,6 +24,25 @@ struct ent {
     const char *what;
 };
 
+/*
+ * Quarantine. Freed blocks are held here, filled with QPAT, instead of being
+ * returned to glibc -- see memtrack.h for why that is the only way to see the
+ * fault we are chasing. Sized to hold a few seconds of the driver's churn; the
+ * memory is bounded because eviction really frees.
+ */
+#define QCAP  4096
+#define QPAT  0xDF
+
+struct qent {
+    void       *p;
+    size_t      size;
+    const char *what;
+};
+
+static struct qent      g_q[QCAP];
+static unsigned         g_qhead;          /* next slot to write */
+static unsigned long    g_quarantined, g_uaf;
+
 static struct ent       g_tab[CAP];
 static pthread_mutex_t  g_lock = PTHREAD_MUTEX_INITIALIZER;
 static int              g_on = -1;
@@ -33,13 +52,16 @@ void memtrack_init(void)
 {
     if (g_on >= 0) return;
     const char *v = getenv("HSF_MEMTRACK");
-    g_on = (v && *v && *v != '0') ? 1 : 0;
-    if (g_on)
+    g_on = (v && *v && *v != '0') ? atoi(v) : 0;
+    if (g_on >= 2)
+        fprintf(stderr, "[memtrack] on, mode %d: every free checked, and freed "
+                        "blocks quarantined and watched for writes\n", g_on);
+    else if (g_on)
         fprintf(stderr, "[memtrack] on: every free is checked against what "
                         "kmalloc returned\n");
 }
 
-int memtrack_on(void) { return g_on == 1; }
+int memtrack_on(void) { return g_on >= 1; }
 
 static unsigned slot(void *p)
 {
@@ -50,7 +72,7 @@ static unsigned slot(void *p)
 
 void memtrack_alloc(void *p, size_t size, const char *what)
 {
-    if (g_on != 1 || !p) return;
+    if (g_on < 1 || !p) return;
     pthread_mutex_lock(&g_lock);
     unsigned i = slot(p);
     for (unsigned n = 0; n < CAP; n++, i = (i + 1) & (CAP - 1)) {
@@ -76,13 +98,58 @@ void memtrack_alloc(void *p, size_t size, const char *what)
     pthread_mutex_unlock(&g_lock);
 }
 
+/* Check one held block. Caller holds the lock. Returns 1 if it was written. */
+static int q_check(const struct qent *q)
+{
+    const unsigned char *b = (const unsigned char *)q->p;
+    for (size_t i = 0; i < q->size; i++) {
+        if (b[i] != QPAT) {
+            fprintf(stderr, "[memtrack] *** WRITE AFTER FREE: %zu-byte block "
+                            "from %s at %p, first change at +%zu (0x%02x)\n",
+                    q->size, q->what, q->p, i, b[i]);
+            fflush(stderr);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int memtrack_sweep(void)
+{
+    int bad = 0;
+    if (g_on < 2) return 0;
+    pthread_mutex_lock(&g_lock);
+    for (unsigned i = 0; i < QCAP; i++)
+        if (g_q[i].p && q_check(&g_q[i])) { bad++; g_uaf++; g_q[i].p = NULL; }
+    pthread_mutex_unlock(&g_lock);
+    return bad;
+}
+
+/* Hold p instead of freeing it. Returns the block to really free, or NULL. */
+static void *quarantine(void *p, size_t size, const char *what)
+{
+    void *evict = NULL;
+    struct qent *q = &g_q[g_qhead];
+
+    if (q->p) {                      /* ring is full here; check and release */
+        if (q_check(q)) g_uaf++;
+        evict = q->p;
+    }
+    memset(p, QPAT, size);
+    q->p = p; q->size = size; q->what = what;
+    g_qhead = (g_qhead + 1) % QCAP;
+    g_quarantined++;
+    return evict;
+}
+
 int memtrack_free(void *p, const char *what)
 {
-    if (g_on != 1 || !p) return 0;
+    if (g_on < 1 || !p) return 0;
     pthread_mutex_lock(&g_lock);
     unsigned i = slot(p);
     for (unsigned n = 0; n < CAP; n++, i = (i + 1) & (CAP - 1)) {
         if (g_tab[i].p == p) {
+            size_t freed_size = g_tab[i].size;
             g_blocks--; g_bytes -= g_tab[i].size;
             g_tab[i].p = NULL;         /* tombstone-free: see the note below */
             /*
@@ -98,6 +165,12 @@ int memtrack_free(void *p, const char *what)
                 while (g_tab[k].p) k = (k + 1) & (CAP - 1);
                 g_tab[k] = e;
                 j = (j + 1) & (CAP - 1);
+            }
+            if (g_on >= 2 && freed_size) {
+                void *evict = quarantine(p, freed_size, what);
+                pthread_mutex_unlock(&g_lock);
+                if (evict) free(evict);
+                return 1;          /* caller must NOT free p */
             }
             pthread_mutex_unlock(&g_lock);
             return 0;
@@ -122,5 +195,5 @@ void memtrack_stats(unsigned long *blocks, unsigned long *bytes,
 {
     if (blocks) *blocks = g_blocks;
     if (bytes)  *bytes  = g_bytes;
-    if (bad)    *bad    = g_bad;
+    if (bad)    *bad    = g_bad + g_uaf;
 }

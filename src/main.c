@@ -405,12 +405,18 @@ int main(int argc, char **argv)
                 fflush(stdout);
                 init_i++;
             }
-            if ((n % 500) == 499)
+            if ((n % 500) == 499) {
                 printf("modem[%s] blocks=%lu rings=%lu offhook=%d "
                        "tx_nz=%lu rx_nz=%lu\n",
                        role, modemlink_blocks, modemlink_rings,
                        hwloop_is_offhook(0),
-                       modemlink_tx_nz, modemlink_rx_nz), fflush(stdout);
+                       modemlink_tx_nz, modemlink_rx_nz);
+                fflush(stdout);
+                /* Under HSF_MEMTRACK=2, check the quarantined blocks now. The
+                 * point is to report a write-after-free within ten seconds of
+                 * it happening rather than whenever that block is evicted. */
+                memtrack_sweep();
+            }
             /*
              * Answer on request rather than on a detected ring. The ring
              * detector needs a burst of ring events and then needs the burst to

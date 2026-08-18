@@ -66,14 +66,16 @@ void *kmalloc(size_t size, int flags)
  */
 void kfree(const void *p)
 {
-    memtrack_free((void *)p, "kfree");
+    /* 1 means memtrack is holding the block; freeing it too would be the very
+     * double-free this is here to detect. */
+    if (memtrack_free((void *)p, "kfree") == 1) return;
     free((void *)p);
 }
 
 void kfree_s(const void *p, int n)
 {
     (void)n;
-    memtrack_free((void *)p, "kfree_s");
+    if (memtrack_free((void *)p, "kfree_s") == 1) return;
     free((void *)p);
 }
 
@@ -86,7 +88,7 @@ void *vmalloc(unsigned long size)
 
 void vfree(void *p)
 {
-    memtrack_free(p, "vfree");
+    if (memtrack_free(p, "vfree") == 1) return;
     free(p);
 }
 
@@ -105,7 +107,7 @@ unsigned long __get_free_pages(int flags, unsigned long order)
 void free_pages(unsigned long addr, unsigned long order)
 {
     (void)order;
-    memtrack_free((void *)addr, "free_pages");
+    if (memtrack_free((void *)addr, "free_pages") == 1) return;
     free((void *)addr);
 }
 
