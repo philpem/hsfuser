@@ -19,6 +19,7 @@
 #include "exchange.h"
 #include "sipmode.h"
 #include "memguard.h"
+#include "memtrack.h"
 #include "probemode.h"
 
 /* Per-module init entry points, renamed by build.sh from init_module. */
@@ -216,6 +217,9 @@ int main(int argc, char **argv)
     hsf_fake_current_init();
     hsf_time_init();
     hsf_time_tick();
+
+    /* Before the first kmalloc, which happens inside module init. */
+    memtrack_init();
 
     for (int i = 0; i < NMODS && i < stop_after; i++) {
         printf("--- init %s ---\n", mods[i].name);

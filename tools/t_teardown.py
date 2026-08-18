@@ -17,6 +17,12 @@ teardown cannot handle:
     offhook     ATH after ATA, which answers into silence and gives up by itself
     trained     ATH while a V.34 session is up and passing data
     lost        ATH after the FAR END went away -- the live case
+    soak        as `lost`, but the call RUNS for a while first
+
+The last rung exists because the live abort did not happen at teardown of a
+freshly trained call: it happened after 100 s of data phase, at the moment the
+far end went away. `lost` drops carrier two seconds after CONNECT, which is a
+different experiment however similar it reads. HSF_SOAK_S sets the hold.
 
 Usage:
     tools/t_teardown.py [rung ...]      default: all of them
@@ -30,7 +36,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.join(HERE, os.pardir, "build", "hsfuser")
-RUNGS = ["idle", "offhook", "trained", "lost"]
+RUNGS = ["idle", "offhook", "trained", "lost", "soak"]
 
 
 def kill_group(proc):
@@ -153,7 +159,7 @@ def rung_trained(trainwait=90):
     return proc, how_it_died(proc)
 
 
-def rung_lost(trainwait=90):
+def rung_lost(trainwait=90, hold=2.0):
     """The live case. The FAR end hangs up first, so this modem loses carrier
     and reports NO CARRIER but keeps the line seized -- then ATH."""
     proc, ptys = start_exchange()
@@ -161,12 +167,24 @@ def rung_lost(trainwait=90):
     if not ok:
         kill_group(proc)
         return proc, "NO TRAIN (inconclusive)"
-    time.sleep(2.0)
+    # Keep reading while we hold, or the PTY master fills and stalls the DTE,
+    # which would make the modem unhappy for a reason unrelated to the test.
+    end = time.time() + hold
+    while time.time() < end:
+        drain(a, 0.2)
+        drain(b, 0.2)
+        if proc.poll() is not None:
+            return proc, how_it_died(proc)
     os.write(a, b"ATH\r")                      # far end goes away
     wait_for(b, b"NO CARRIER", 30)
     os.write(b, b"ATH\r")                      # and now us
     time.sleep(4.0)
     return proc, how_it_died(proc)
+
+
+def rung_soak():
+    """`lost`, after the call has actually run. See the note at the top."""
+    return rung_lost(hold=float(os.environ.get("HSF_SOAK_S", "120")))
 
 
 def main():

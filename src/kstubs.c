@@ -25,6 +25,8 @@
 #include <errno.h>
 #include <sys/mman.h>
 
+#include "memtrack.h"
+
 int  hsf_trace_enabled = 1;
 
 #define TRACE(fmt, ...) do { if (hsf_trace_enabled) \
@@ -45,20 +47,48 @@ int  hsf_trace_enabled = 1;
  */
 void *kmalloc(size_t size, int flags)
 {
+    void *p;
     (void)flags;
     if (size >= 4096) {
-        void *p = NULL;
-        if (posix_memalign(&p, 65536, size) == 0)
-            return p;
-        return NULL;
+        p = NULL;
+        if (posix_memalign(&p, 65536, size) != 0) return NULL;
+    } else {
+        p = malloc(size);
     }
-    return malloc(size);
+    memtrack_alloc(p, size, "kmalloc");
+    return p;
 }
 
-void kfree(const void *p)          { free((void *)p); }
-void kfree_s(const void *p, int n) { (void)n; free((void *)p); }
-void *vmalloc(unsigned long size)  { return malloc(size); }
-void vfree(void *p)                { free(p); }
+/*
+ * Every free goes through memtrack when HSF_MEMTRACK=1, so a pointer we never
+ * handed out is named HERE rather than several allocations later inside glibc.
+ * See memtrack.h -- this is the instrumentation for the live heap corruption.
+ */
+void kfree(const void *p)
+{
+    memtrack_free((void *)p, "kfree");
+    free((void *)p);
+}
+
+void kfree_s(const void *p, int n)
+{
+    (void)n;
+    memtrack_free((void *)p, "kfree_s");
+    free((void *)p);
+}
+
+void *vmalloc(unsigned long size)
+{
+    void *p = malloc(size);
+    memtrack_alloc(p, size, "vmalloc");
+    return p;
+}
+
+void vfree(void *p)
+{
+    memtrack_free(p, "vfree");
+    free(p);
+}
 
 unsigned long __get_free_pages(int flags, unsigned long order)
 {
@@ -68,12 +98,14 @@ unsigned long __get_free_pages(int flags, unsigned long order)
     if (posix_memalign(&p, 4096, sz) != 0)
         return 0;
     memset(p, 0, sz);
+    memtrack_alloc(p, sz, "__get_free_pages");
     return (unsigned long)p;
 }
 
 void free_pages(unsigned long addr, unsigned long order)
 {
     (void)order;
+    memtrack_free((void *)addr, "free_pages");
     free((void *)addr);
 }
 
