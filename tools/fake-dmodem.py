@@ -18,6 +18,10 @@ Behaviour is deliberately minimal and honest about what it is not:
     looping a modem's own transmit back at it is an echo path, not a peer.
   - control verbs are printed so the caller can assert on them.
   - with --ring it sends SR once, to exercise the inbound path.
+  - --call=RING,HANGUP (repeatable) schedules a whole call: SR at RING seconds,
+    SH at HANGUP. Two of them is the re-arm test -- can the answerer take a
+    SECOND call after the first one ends -- which is the question tasks #48 and
+    #49 exist to answer, and it needs no network to ask.
 
 Environment it reads, matching the real one: SIP_SERVER / SIP_USER /
 SIP_PASSWORD are NOT read here and never printed -- if this ever grows to log
@@ -69,6 +73,13 @@ def main():
         if a.startswith("--hangup="):
             hangup_at = float(a.split("=", 1)[1])
 
+    # Scheduled calls: [(ring_at, hangup_at), ...], each fired once.
+    calls = []
+    for a in sys.argv[1:]:
+        if a.startswith("--call="):
+            r_at, h_at = a.split("=", 1)[1].split(",")
+            calls.append([float(r_at), float(h_at), False, False])
+
     apart = b""
     spart = b""
     frames = 0
@@ -88,6 +99,17 @@ def main():
             os.write(sfd, make_frame(TYPE_SIP_INFO, b"SH"))
             print("fake-dmodem: sent SH", flush=True)
             sent_hangup = True
+
+        now = time.time() - t0
+        for c in calls:
+            if not c[2] and now > c[0]:
+                os.write(sfd, make_frame(TYPE_SIP_INFO, b"SR"))
+                print(f"fake-dmodem: sent SR (call at {c[0]:.0f}s)", flush=True)
+                c[2] = True
+            elif c[2] and not c[3] and now > c[1]:
+                os.write(sfd, make_frame(TYPE_SIP_INFO, b"SH"))
+                print(f"fake-dmodem: sent SH (call at {c[0]:.0f}s)", flush=True)
+                c[3] = True
 
         if afd in r:
             chunk = os.read(afd, 65536)

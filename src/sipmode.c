@@ -278,16 +278,28 @@ static int service_dm_ctl(struct sipcall *c)
              */
             if (c->answer_mode) {
                 /*
-                 * HSF_ATH_ON_HANGUP=1 takes the crashing route on purpose, so
-                 * the fault can be reproduced and worked on. Off by default and
-                 * never used by any test that is measuring something else.
+                 * ATH, which is what a human replacing the handset does. This
+                 * used to crash the driver, so the line was released by
+                 * replacing the whole modem child instead; src/memguard.c is
+                 * what made ATH safe. Measured with no network: two calls
+                 * answered and released on ONE child, offhook 0->1->0->1->0,
+                 * no crash.
+                 *
+                 * Releasing beats respawning on every count -- no ~1.4 s window
+                 * where a fresh child cannot answer, no init sequence to redo,
+                 * AT state known rather than hoped for, and the respawn path's
+                 * own SIGABRT simply never runs.
+                 *
+                 * HSF_RESTART_ON_HANGUP=1 restores the respawn, because that is
+                 * the variant with live hours on it and this one does not yet.
                  */
-                if (getenv("HSF_ATH_ON_HANGUP")) {
-                    link_send_ctl(c->modem_ctl, LINK_MSG_HANGUP);
-                    printf("[sip] far end gone; sending ATH (HSF_ATH_ON_HANGUP)\n");
-                } else {
+                if (getenv("HSF_RESTART_ON_HANGUP")) {
                     c->want_restart = 1;
-                    printf("[sip] far end gone; restarting the modem for the next call\n");
+                    printf("[sip] far end gone; restarting the modem "
+                           "(HSF_RESTART_ON_HANGUP)\n");
+                } else {
+                    link_send_ctl(c->modem_ctl, LINK_MSG_HANGUP);
+                    printf("[sip] far end gone; releasing the line with ATH\n");
                 }
                 fflush(stdout);
             }

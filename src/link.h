@@ -47,62 +47,48 @@
 #define LINK_MSG_ANSWER    "ANSWER"
 
 /*
- * NOT ON THE PRODUCTION PATH -- a way back into the ATH crash, for fixing it.
- *
- * sipmode.c sends this only under HSF_ATH_ON_HANGUP=1, and the modem child
- * turns it into an ATH. It exists because the fault below is worth fixing and
- * cannot be worked on without a way to trigger it on demand; tools/t_teardown.py
- * uses it. Leave it off unless that is what you are doing.
- */
-#define LINK_MSG_HANGUP    "HANGUP"
-
-/*
- * THERE IS DELIBERATELY NO HANGUP VERB ON THE NORMAL PATH.
+ * HANGUP -- release the line, so the modem can be rung again.
  *
  * The far end going away does not put our modem back on-hook: it loses carrier
  * and reports NO CARRIER, but the line stays seized, so it can never be rung
- * again and a second inbound call is silently unanswerable.
+ * again and a second inbound call is silently unanswerable. On a real telephone
+ * replacing the handset is the human's job; on SIP nobody does it, so sipmode.c
+ * sends this and the modem child issues an ATH.
  *
- * The obvious fix -- have the relay ask the modem to hang up, and issue ATH --
- * CRASHES THE DRIVER. Measured with no network in the path at all: SR, MA, SH,
- * ATH, and the modem child dies with SIGSEGV. So the line is released by
- * restarting the modem child instead; see sipmode.c.
+ * THIS USED TO CRASH THE DRIVER, and the line was released by replacing the
+ * whole modem child instead. src/memguard.c is what made it safe; do not remove
+ * that without reading this. The fault and how it was found:
  *
- * WHY, as far as it is now understood. An earlier version of this comment named
- * three vendor functions (Osatoi, LL_DestroyNode, PlaceInt) and concluded the
- * fault was spread across the OSAL. That was wrong: those were
- * nearest-preceding-GLOBAL-symbol artefacts of objcopy --localize-symbols, and
- * they meant nothing. Reading the faulting instruction out of dmesg's `Code:`
- * bytes, and then off a core, gave one call chain:
+ *   Symptom: SR, MA, SH, ATH -> SIGSEGV, with no network in the path.
+ *
+ *   A first version of this comment named three vendor functions -- Osatoi+0x3,
+ *   LL_DestroyNode+0x5, PlaceInt+0x87 -- and concluded the fault was spread
+ *   across the OSAL. All three were nearest-preceding-GLOBAL-symbol artefacts
+ *   of objcopy --localize-symbols and meant nothing. Decoding the faulting
+ *   instruction from dmesg's `Code:` bytes, then taking a core, gave one chain:
  *
  *     LL_SearchNode <- MemMgr_Alloc <- operator new <- RingDetCreate
  *       <- DevMgr_SetRingDetect <- StartRingDetector <- CallProgressControl
  *       <- SessionMgrControl <- AtKeyAbort
  *
- * ATH takes the session back to idle, which restarts the ring detector, which
- * news a CRingDetector. Two separate faults sat on that path:
+ *   ATH takes the session back to idle, which restarts the ring detector, which
+ *   news a CRingDetector. Two faults sat on that path:
  *
- *   1. LL_SearchNode's not-found exit wrote its answer through an unchecked
- *      pointer while its found exit tested the same pointer. A vendor bug, and
- *      FIXED -- tools/depriv.py patches it in place, six bytes for six.
+ *     1. LL_SearchNode's not-found exit wrote through an unchecked pointer
+ *        while its found exit tested the same one. A vendor bug; tools/depriv.py
+ *        patches it in place.
+ *     2. The allocation then failed honestly -- "cann't find hMemClient in
+ *        ClientsList" -- because the driver caches a MemMgr client handle in a
+ *        global that nothing clears when the client is unregistered. Watched
+ *        under gdb: the client being unregistered IS the cached one.
+ *        src/memguard.c clears the cache so the allocator falls back to its own
+ *        default client, which is a case it is built to serve.
  *
- *   2. Still open. With (1) fixed the allocation reaches the vendor's own error
- *      path and says what is actually wrong:
- *
- *          MemMgr_Alloc:: failed, cann't find hMemClient in ClientsList
- *
- *      operator new passes the global ghMemMgrClient, which by then holds a
- *      handle no longer in the list. new returns NULL, GCC 2.x runs the
- *      constructor anyway, and CModem::CModem writes its vtable through it.
- *
- * The suspected root of (2) is ours, not the vendor's: twelve COMMON globals --
- * the MemMgr/RTMgr/StatMgr/DbgMgr instance, client and interface pointers, plus
- * AsyncCallInfo -- are defined once per module and MERGED into one by our link,
- * because objcopy --localize-symbols silently does nothing to a COMMON symbol.
- * Under 2.2 each module had its own. So one module's teardown unregisters the
- * client every module is using. Splitting them back out was tried and stops the
- * modem training at all; build.sh records what was measured. See task #49.
+ * Measured with no network: two calls answered and released on ONE child,
+ * offhook 0->1->0->1->0, no crash. HSF_RESTART_ON_HANGUP=1 restores the old
+ * respawn, which is the variant with live hours on it.
  */
+#define LINK_MSG_HANGUP    "HANGUP"
 
 /* Read/write exactly n bytes, restarting on partial transfers and EINTR.
  * Returns n, or -1 on error/EOF. */

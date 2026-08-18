@@ -412,9 +412,8 @@ int main(int argc, char **argv)
                 fflush(stdout);
             }
             /*
-             * ATH, which CRASHES the driver -- that is the point. Reached only
-             * under HSF_ATH_ON_HANGUP=1 so the fault can be reproduced on
-             * demand while it is being fixed. See link.h and task #49.
+             * ATH: release the line so this modem can be rung again. It used to
+             * crash the driver; src/memguard.c is what made it safe. See link.h.
              */
             if (modemlink_hangup_req) {
                 modemlink_hangup_req = 0;
