@@ -245,8 +245,42 @@ static int service_dm_ctl(struct sipcall *c)
              * would mean inventing a result code the modem did not produce.
              */
             c->remote_hung = 1;
-        c->dt_active = 0;            /* the call is over; do not hold the line open */
+            c->dt_active = 0;        /* the call is over; do not hold the line open */
             c->ring_pending = 0;
+            /*
+             * AND PUT THE LINE BACK DOWN, or this is the last call we can take.
+             *
+             * Cutting the audio makes the modem lose carrier and report NO
+             * CARRIER, but it leaves the line seized -- on a real telephone
+             * replacing the handset is the human's job, and on SIP nobody
+             * does. service_ring refuses to ring an off-hook line, so the next
+             * SR sets ring_pending against a modem that is never rung and the
+             * call is silently unanswerable.
+             *
+             * Measured before this: SR, MA, SH, then SR with no off-hook and
+             * no MA ever after. It reads as an intermittent SIP path, which is
+             * how it survived unnoticed -- see docs/running-tests.md.
+             */
+            /*
+             * AND THE LINE HAS TO BE RELEASED, or this is the last call we can
+             * take. Losing carrier makes the modem report NO CARRIER but leaves
+             * the line seized -- on a real telephone replacing the handset is
+             * the human's job, and on SIP nobody does it. service_ring refuses
+             * to ring an off-hook line, so the next SR sets ring_pending
+             * against a modem that is never rung, and the call is silently
+             * unanswerable. Measured before this fix: SR, MA, SH, then SR with
+             * no off-hook and no MA ever after.
+             *
+             * ATH would be the obvious way and CRASHES THE DRIVER -- SIGSEGV,
+             * reproduced with no network in the path (see link.h). So the child
+             * is replaced instead, which also guarantees a clean AT state
+             * rather than hoping one survived a torn-down call.
+             */
+            if (c->answer_mode) {
+                c->want_restart = 1;
+                printf("[sip] far end gone; restarting the modem for the next call\n");
+                fflush(stdout);
+            }
         }
     }
     return 0;
@@ -384,7 +418,7 @@ static int relay_audio(struct sipcall *c)
     /* modem -> d-modem. One for one: see the note at the top on why this must
      * never be throttled or coalesced. */
     n = dmf_stream_read(c->modem_audio, &c->st_modem, fr, 8);
-    if (n < 0) return -1;
+    if (n < 0) { c->last_err = "modem audio (modem child gone)"; return -1; }
     for (int i = 0; i < n; i++) {
         if (dmf_frame_type(fr[i]) != (int)DMF_TYPE_AUDIO) continue;
         /*
@@ -402,7 +436,8 @@ static int relay_audio(struct sipcall *c)
                    c->dt_frames, c->dt_frames * 0.02);
             fflush(stdout);
         }
-        if (link_write_all(c->dm_audio, fr[i], DMF_FRAME_BYTES) < 0) return -1;
+        if (link_write_all(c->dm_audio, fr[i], DMF_FRAME_BYTES) < 0) {
+            c->last_err = "write to d-modem audio (d-modem gone)"; return -1; }
         c->frames_to_dm++;
         if (c->recording && dmf_frame_type(fr[i]) == DMF_TYPE_AUDIO)
             rec_push(c->rec_tx, &c->rec_tx_head, c->rec_tx_tail,
@@ -414,7 +449,7 @@ static int relay_audio(struct sipcall *c)
      * what an idle line sounds like, and inventing frames here would let the
      * FIFO grow once real ones started arriving. */
     n = dmf_stream_read(c->dm_audio, &c->st_dm_audio, fr, 8);
-    if (n < 0) return -1;
+    if (n < 0) { c->last_err = "d-modem audio (d-modem gone)"; return -1; }
     for (int i = 0; i < n; i++) {
         if (dmf_frame_type(fr[i]) != (int)DMF_TYPE_AUDIO) continue;
         if (c->remote_hung) memset(fr[i] + 4, 0, DMF_FRAME_8K * 2);
@@ -437,7 +472,8 @@ static int relay_audio(struct sipcall *c)
                 dmf_make_audio(fr[i], dt, DMF_FRAME_8K);
             }
         }
-        if (link_write_all(c->modem_audio, fr[i], DMF_FRAME_BYTES) < 0) return -1;
+        if (link_write_all(c->modem_audio, fr[i], DMF_FRAME_BYTES) < 0) {
+            c->last_err = "write to modem audio (modem child gone)"; return -1; }
         c->frames_to_modem++;
         if (c->recording && dmf_frame_type(fr[i]) == DMF_TYPE_AUDIO)
             rec_push(c->rec_rx, &c->rec_rx_head, c->rec_rx_tail,
@@ -457,11 +493,43 @@ static void service_ring(struct sipcall *c, unsigned long now_ms)
     link_send_ctl(c->modem_ctl, LINK_MSG_RING);
 }
 
+/*
+ * Which peer went away, in words.
+ *
+ * "a peer closed" was all this used to say, and with three children on four
+ * sockets that is barely a clue -- it cost a live debugging session working out
+ * whether the modem, d-modem or the relay itself had gone. Naming the source
+ * costs one enum and turns the same failure into an answer.
+ */
+void sip_rebind_modem(struct sipcall *c, int modem_audio, int modem_ctl)
+{
+    c->modem_audio = modem_audio;
+    c->modem_ctl   = modem_ctl;
+    memset(&c->st_modem, 0, sizeof(c->st_modem));   /* new fd, new frame state */
+
+    /* Per-call state only. The recording, counters and configuration survive:
+     * one capture spans the session and the totals stay comparable. */
+    c->offhook      = -1;        /* unknown again until the fresh child reports */
+    c->ring_pending = 0;
+    c->call_up      = 0;
+    c->remote_hung  = 0;
+    c->dt_active    = 0;
+    c->dt_frames    = 0;
+    c->want_restart = 0;
+    c->last_err     = NULL;
+    c->calls++;
+}
+
+const char *sip_last_error(const struct sipcall *c)
+{
+    return c->last_err ? c->last_err : "none";
+}
+
 int sip_step(struct sipcall *c, unsigned long now_ms)
 {
-    if (service_modem_ctl(c) < 0) return -1;
-    if (service_dm_ctl(c) < 0)    return -1;
-    if (relay_audio(c) < 0)       return -1;
+    if (service_modem_ctl(c) < 0) { c->last_err = "modem control channel"; return -1; }
+    if (service_dm_ctl(c) < 0)    { c->last_err = "d-modem control channel"; return -1; }
+    if (relay_audio(c) < 0)       { if (!c->last_err) c->last_err = "audio relay"; return -1; }
     if (c->recording) rec_drain(c);
     service_ring(c, now_ms);
     return 0;
@@ -641,8 +709,47 @@ int sipmode_run(const char *self, const char *dialstr)
         unsigned long ms = (unsigned long)((now.tv_sec - t0.tv_sec) * 1000L
                          + (now.tv_nsec - t0.tv_nsec) / 1000000L);
         if (sip_step(&c, ms) < 0) {
-            fprintf(stderr, "[sip] a peer closed\n");
+            fprintf(stderr, "[sip] stopping: %s\n", sip_last_error(&c));
             break;
+        }
+        /*
+         * Replace the modem child between calls, so the answerer can take the
+         * next one. Killing and respawning costs the init sequence (~1.4 s by
+         * default, less with HSF_INIT_BLOCKS) and buys a guaranteed-clean AT
+         * state -- which matters more here, because the alternative was a modem
+         * left off-hook that could never be rung again.
+         */
+        if (c.want_restart) {
+            int st, na, nc;
+            close(m_audio); close(m_ctl);
+            kill(m_pid, SIGTERM);
+            waitpid(m_pid, &st, 0);
+            /*
+             * RE-ARM FAST, or the next call lands mid-init and is lost.
+             *
+             * A cold start paces the init one command per 200 ms, and the
+             * seventh is ATS0=1 -- so a fresh child is not answerable for
+             * ~1.4 s. Ringing is 2 s on in a 6 s cadence, so a call arriving in
+             * that window gets a burst the modem cannot yet answer and the next
+             * chance is 6 s later, by which time the caller has given up.
+             * Measured as calls alternating connect/fail.
+             *
+             * The pacing is generous rather than required -- the AT parser
+             * wants one line at a time, not one line per 200 ms -- and this is
+             * a re-arm, not a cold start, so take the shorter setting unless
+             * the caller has already chosen one.
+             */
+            if (!getenv("HSF_INIT_BLOCKS")) setenv("HSF_INIT_BLOCKS", "3", 1);
+            m_pid = spawn_modem(self, "answer", &na, &nc);
+            if (m_pid < 0) {
+                fprintf(stderr, "[sip] cannot respawn the modem child\n");
+                break;
+            }
+            sip_rebind_modem(&c, na, nc);
+            m_audio = na; m_ctl = nc;
+            printf("[sip] modem child replaced (pid %d); ready for the next call\n",
+                   (int)m_pid);
+            fflush(stdout);
         }
         struct timespec nap = { 0, 1000000 };   /* 1 ms */
         nanosleep(&nap, NULL);
@@ -652,6 +759,23 @@ int sipmode_run(const char *self, const char *dialstr)
            "verbs %lu; rings %lu\n",
            c.frames_to_dm, c.frames_to_modem, c.verbs_sent, c.rings_sent);
     sip_close_recording(&c);
+
+    /*
+     * Report how each child ended BEFORE signalling them. "a peer closed" tells
+     * you a socket went; whether the far side crashed or exited cleanly is a
+     * different bug, and reaping without looking throws that away.
+     */
+    {
+        int st;
+        if (waitpid(m_pid, &st, WNOHANG) == m_pid)
+            fprintf(stderr, "[sip] modem child ended: %s %d\n",
+                    WIFSIGNALED(st) ? "signal" : "exit",
+                    WIFSIGNALED(st) ? WTERMSIG(st) : WEXITSTATUS(st));
+        if (waitpid(d_pid, &st, WNOHANG) == d_pid)
+            fprintf(stderr, "[sip] d-modem child ended: %s %d\n",
+                    WIFSIGNALED(st) ? "signal" : "exit",
+                    WIFSIGNALED(st) ? WTERMSIG(st) : WEXITSTATUS(st));
+    }
 
     close(m_audio); close(m_ctl); close(d_audio); close(d_ctl);
     kill(m_pid, SIGTERM);

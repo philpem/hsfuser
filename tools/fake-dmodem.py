@@ -62,11 +62,19 @@ def main():
     dialstr, afd, sfd = args[0], int(args[1]), int(args[2])
     print(f"fake-dmodem: dialstr={dialstr!r} audio_fd={afd} sip_fd={sfd}", flush=True)
 
+    # --hangup=N: send SH N seconds in, so the relay's far-end-gone path (and
+    # the ATH it now sends the modem) can be exercised with no network at all.
+    hangup_at = None
+    for a in sys.argv[1:]:
+        if a.startswith("--hangup="):
+            hangup_at = float(a.split("=", 1)[1])
+
     apart = b""
     spart = b""
     frames = 0
     t0 = time.time()
     sent_ring = False
+    sent_hangup = False
 
     while time.time() - t0 < seconds:
         r, _, _ = select.select([afd, sfd], [], [], 0.05)
@@ -75,6 +83,11 @@ def main():
             os.write(sfd, make_frame(TYPE_SIP_INFO, b"SR"))
             print("fake-dmodem: sent SR", flush=True)
             sent_ring = True
+
+        if hangup_at is not None and not sent_hangup and time.time() - t0 > hangup_at:
+            os.write(sfd, make_frame(TYPE_SIP_INFO, b"SH"))
+            print("fake-dmodem: sent SH", flush=True)
+            sent_hangup = True
 
         if afd in r:
             chunk = os.read(afd, 65536)

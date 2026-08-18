@@ -46,6 +46,20 @@
  */
 #define LINK_MSG_ANSWER    "ANSWER"
 
+/*
+ * THERE IS DELIBERATELY NO HANGUP VERB.
+ *
+ * The far end going away does not put our modem back on-hook: it loses carrier
+ * and reports NO CARRIER, but the line stays seized, so it can never be rung
+ * again and a second inbound call is silently unanswerable.
+ *
+ * The obvious fix -- have the relay ask the modem to hang up, and issue ATH --
+ * CRASHES THE DRIVER. Measured with no network in the path at all: SR, MA, SH,
+ * ATH, and the modem child dies with SIGSEGV. So the line is released by
+ * restarting the modem child instead; see sipmode.c. Do not reintroduce an ATH
+ * path without establishing why the vendor code faults on it.
+ */
+
 /* Read/write exactly n bytes, restarting on partial transfers and EINTR.
  * Returns n, or -1 on error/EOF. */
 int link_read_all(int fd, void *buf, int n);

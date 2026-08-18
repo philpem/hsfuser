@@ -93,6 +93,9 @@ struct sipcall {
     double dt_phase1, dt_phase2;
     unsigned long dt_frames;
     int  dial_max;            /* cap on those; HSF_DIAL_MAX                     */
+    const char *last_err;     /* which peer went away; see sip_last_error       */
+    int  want_restart;        /* call over; the modem child needs replacing     */
+    unsigned long calls;      /* completed calls, for the run summary           */
 };
 
 /*
@@ -116,6 +119,16 @@ int sip_dial_allowed(const char *number);
  * when not recording, and safe to call twice. */
 void sip_close_recording(struct sipcall *c);
 
+/*
+ * Rebind to a freshly spawned modem child and clear the per-call state.
+ *
+ * Everything a call touches goes back to its starting value; the recording,
+ * the counters and the configuration do NOT -- one capture spans the whole
+ * session, so a batch of calls is one file rather than a scatter of them, and
+ * the totals stay comparable across the run.
+ */
+void sip_rebind_modem(struct sipcall *c, int modem_audio, int modem_ctl);
+
 void sip_init(struct sipcall *c, int modem_audio, int modem_ctl,
               int dm_audio, int dm_ctl, const char *dialstr, int answer_mode);
 
@@ -125,6 +138,10 @@ void sip_init(struct sipcall *c, int modem_audio, int modem_ctl,
  * deterministically. Returns 0, or -1 if a peer has gone away.
  */
 int sip_step(struct sipcall *c, unsigned long now_ms);
+
+/* Which peer went away, in words. "a peer closed" with three children on four
+ * sockets is barely a clue; this names the source. */
+const char *sip_last_error(const struct sipcall *c);
 
 /* Encode and send one control verb to d-modem. Exposed for the self-test. */
 int sip_send_verb(struct sipcall *c, const char *verb);

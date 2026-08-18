@@ -317,24 +317,52 @@ and 40 dB echoes to within 0.3 dB.
 
 ---
 
-## 10. `sip answer` handles ONE call, then exits
+## 10. Repeated SIP calls: partly fixed, still not reliable
 
-Measured: an answerer started with a 400 s budget took the first call, reported
-`CONNECT`, and exited. Three subsequent calls to it all gave `NO CARRIER` —
-because nothing was listening, not because the path failed.
+The answerer used to take exactly one call and exit, so every later call in a
+batch failed against a peer that was no longer there. That specific defect is
+fixed, but repeated live calls are **still not dependable** — read this before
+trusting any batch of SIP measurements.
 
-**This is the single most misleading behaviour on the bench**, because it looks
-exactly like an intermittent SIP path: the first call works, later ones fail,
-and the failure is at the far end where nothing obvious is wrong. An earlier
-run was read as "the live SIP path is flaky, 2 of 4 calls connect" and it was
-this instead.
+### What was wrong, and what now happens
 
-So: **restart the answering side before every call**, and if a batch of SIP
-calls degrades as it goes, check the answerer is still alive before believing
-anything about the channel:
+The far end hanging up does not put our modem back on-hook: it loses carrier and
+reports `NO CARRIER`, but the line stays seized. `service_ring` refuses to ring
+an off-hook line, so the next `SR` set `ring_pending` against a modem that was
+never rung — silently unanswerable. Traced: `SR, MA, SH,` then `SR` with no
+off-hook and no `MA` ever after.
+
+`ATH` is the obvious fix and **crashes the driver** (SIGSEGV), reproduced with no
+network in the path at all. So the modem child is **replaced** between calls
+instead, which also guarantees a clean AT state. The re-arm uses a shortened
+init (`HSF_INIT_BLOCKS=3`): at the default pacing a fresh child is not answerable
+for ~1.4 s, and with ringing 2 s on in a 6 s cadence a call arriving in that
+window is missed entirely.
+
+Measured effect: the answerer now survives across calls and answers repeatedly,
+where before it answered once and died.
+
+### What is still broken
+
+Live batches still give roughly 1–2 connections in 4, and the answerer sometimes
+dies mid-batch with the modem child aborting (**SIGABRT**) on a call *after* a
+successful restart. That is a second, separate driver fault — a freshly spawned
+child answering and then aborting — and it is not the hook-state bug.
+
+So: **restart the answering side between calls**, and check it is alive before
+attributing any failure to the channel:
 
 ```sh
 pgrep -xc hsfsip        # 0 means your answerer is gone
 ```
 
-Until it re-arms, any SIP measurement of more than one call is measuring this.
+`[sip] stopping: <peer>` now names which peer went away, and the child's exit is
+reported as `signal N` or `exit N` — worth reading before assuming a channel
+problem.
+
+### The 4800/33600 asymmetry
+
+Every successful call in these batches negotiated **4800 up / 33600 down**, where
+the same path gave a clean 33600/33600 earlier. It reproduces on the *first* call
+of a run, so it is **not** caused by unclean teardown and is a separate problem
+still to be explained.

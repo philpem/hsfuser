@@ -495,6 +495,99 @@ int main(void)
     }
 
 
+    /* ------------------------------------------------------------------
+     * REPEATED INBOUND CALLS.
+     *
+     * An answerer that takes one call and stops is the worst failure this rig
+     * can have, because of how it PRESENTS: the first call connects, every one
+     * after it fails at a far end with nothing obviously wrong, and the whole
+     * thing reads as an intermittent SIP path. One live batch was written up
+     * as "2 of 4 calls connect" and was entirely this.
+     *
+     * So drive three calls through ONE sipcall and assert the third behaves
+     * exactly like the first. Checking the state resets is not enough -- the
+     * observable behaviour is what a measurement depends on.
+     * ------------------------------------------------------------------ */
+    printf("\n8. REPEATED INBOUND CALLS\n");
+    {
+        struct rig r;
+        uint8_t sr[DMF_FRAME_BYTES], sh[DMF_FRAME_BYTES];
+        int call, ok_ma = 1, ok_ring = 1, ok_state = 1;
+
+        dmf_make_sipinfo(sr, "SR");
+        dmf_make_sipinfo(sh, "SH");
+        rig_init(&r, "answer", 1);
+        clk = 0;
+
+        for (call = 1; call <= 3; call++) {
+            /* Align to a cadence boundary so each call sees the same ring
+             * window; the cadence is keyed off absolute time. */
+            clk = (unsigned long)call * 12000;
+
+            link_write_all(r.dm_ctl.fd, sr, DMF_FRAME_BYTES);
+            rig_run(&r, &clk, 2000);
+            if (count_rings(r.mod_ctl) < 10) ok_ring = 0;
+
+            link_send_ctl(r.mod_ctl, "OFFHOOK");
+            rig_run(&r, &clk, 5);
+            int n = drain_verbs(&r.dm_ctl, verbs, 16);
+            if (n != 1 || strcmp(verbs[0], "MA") != 0) ok_ma = 0;
+            snprintf(buf, sizeof(buf), "(call %d: %d verbs, %.8s)",
+                     call, n, n > 0 ? verbs[0] : "-");
+            check("each inbound call is answered with MA",
+                  n == 1 && strcmp(verbs[0], "MA") == 0, buf);
+
+            /*
+             * Far end hangs up. The relay cannot simply tell the modem to hang
+             * up -- ATH segfaults the driver (see link.h) -- so it asks for the
+             * child to be REPLACED, and the run loop does that. Here we play
+             * the run loop: assert the request, then rebind to a fresh pair.
+             */
+            link_write_all(r.dm_ctl.fd, sh, DMF_FRAME_BYTES);
+            rig_run(&r, &clk, 20);
+            snprintf(buf, sizeof(buf), "(call %d: want_restart=%d)",
+                     call, r.c.want_restart);
+            check("the far end going away asks for a fresh modem child",
+                  r.c.want_restart, buf);
+
+            /* The run loop's half: new child, new sockets, rebind. */
+            {
+                int na_us, na_them, nc_us, nc_them;
+                close(r.mod_audio); close(r.mod_ctl);
+                make_pair(&na_them, &na_us);
+                make_pair(&nc_them, &nc_us);
+                r.mod_audio = na_us;
+                r.mod_ctl   = nc_us;
+                sip_rebind_modem(&r.c, na_them, nc_them);
+            }
+            rig_run(&r, &clk, 5);
+            drain_verbs(&r.dm_ctl, verbs, 16);
+
+            /*
+             * Every field the next call keys off must be back where it started.
+             * ring_pending especially: an SR arriving while it is still set
+             * from the previous call is silently dropped.
+             */
+            if (r.c.ring_pending || r.c.call_up || r.c.remote_hung ||
+                r.c.offhook != -1 || r.c.dt_active)
+                ok_state = 0;
+            snprintf(buf, sizeof(buf),
+                     "(call %d: ring_pending=%d call_up=%d remote_hung=%d "
+                     "offhook=%d dt=%d)", call, r.c.ring_pending, r.c.call_up,
+                     r.c.remote_hung, r.c.offhook, r.c.dt_active);
+            /* offhook is -1, not 0: a fresh child has not reported its hook
+             * state yet, and pretending we know it is how a stray MH0 gets sent
+             * before any call exists. */
+            check("state returns to idle after the call",
+                  !r.c.ring_pending && !r.c.call_up && !r.c.remote_hung &&
+                  r.c.offhook == -1 && !r.c.dt_active, buf);
+        }
+
+        check("three consecutive calls all answered", ok_ma, "");
+        check("three consecutive calls all rang", ok_ring, "");
+        check("state is reusable across all three", ok_state, "");
+    }
+
     printf("\n%s\n", fail ? "FAILED" : "all checks passed");
     return fail;
 }
