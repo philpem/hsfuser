@@ -1089,6 +1089,105 @@ the elastic store through one of those, so their absence is a positive
 statement that the path is clean — the confirming call logged none. Aggregate
 counters could say a backlog existed by the end; only this says when it arrived.
 
+## 16. The two trunks, compared — and what Sipgate is doing to the audio
+
+Both trunks were measured the same way on 18 Aug: a paired line probe over the
+path, then two Conexant softmodems over the same path. **Outbound always leaves
+by the A&A trunk**, whichever number is dialled, so the "Sipgate" path is
+A&A-out / Sipgate-in and only the return leg differs.
+
+### The result
+
+| path | modem calls | rate |
+|---|---|---|
+| A&A out, A&A back | **3 of 3 trained** | 33600 / 33600 every time |
+| A&A out, Sipgate back | **1 of 3 trained** | 28800 / 26400 on the one that did |
+
+Two softmodems reach full V.34 rate over a trunk that leaves the building. The
+same pair, minutes apart, on the same machine and binaries, mostly cannot train
+at all when the return leg is Sipgate.
+
+### A&A is a passthrough, and the numbers say so precisely
+
+| | sip-to-sip | A&A | Sipgate |
+|---|---|---|---|
+| samples on the A-law grid | 100.00 % | 100.00 % | 100.00 % |
+| distinct levels | 224 | **224** | **252** |
+| matches ONE companding pass | 0.3 % | **0.3 %** | 0.4 % |
+| clock offset | −226.74 ppm | **−226.73 ppm** | **−45.74 ppm** |
+| worst response departure | 0.18 dB | **0.21 dB** | **8.18 dB** |
+
+A&A is indistinguishable from the purely local path on every one of these — the
+same level count, the same companding figure, the same response, and the same
+clock offset to two decimal places. That is what a byte-preserving relay looks
+like, and it is what the bench notes predicted for an A&A-only route.
+
+### What Sipgate is doing
+
+**Re-clocking, almost certainly resampling.** The clock offset is the strongest
+single piece of evidence. Our two endpoints and the PBX did not change between
+these calls — the A&A run minutes earlier measured −226.73 ppm — yet the Sipgate
+return leg reads **−45.74 ppm**. A path that merely forwards packets preserves
+the timing relationship between the two ends. A different offset means the audio
+was regenerated on somebody else's clock in between, which is resampling.
+
+**Filtering.** The response is flat to 1900 Hz and then:
+
+| | 2200 Hz | 3400 Hz | 3600 Hz | 3700 Hz |
+|---|---|---|---|---|
+| A&A | −0.01 | −0.13 | −0.15 | −0.18 |
+| Sipgate | **−1.05** | −0.52 | **−2.90** | **−8.18** |
+
+An isolated 1 dB notch at 2200 Hz with flat neighbours either side, and a band
+edge that falls away from 3400 Hz. **That is what breaks the modem.** V.34 at
+3429 baud on a 1959 Hz carrier occupies up to about 3674 Hz, so the top of the
+band is sitting in 3 to 8 dB of roll-off — and §3 measured that rolloff of this
+order is worth rate steps even before noise is added.
+
+**Transcoding: not proven, and the usual test cannot prove it here.** All three
+paths show 100 % of samples on the A-law grid, which is expected either way — a
+G.711A→µ→A round trip re-encodes to A-law and lands back on the grid. The
+distinguishing signature would be *fewer* distinct levels, because several
+A-law codes collapse onto one through µ-law. Sipgate shows **more** (252 vs
+224), which is the signature of the samples having been *altered* — by the
+filtering and resampling above — rather than merely re-quantised. So the
+measured evidence supports **processing**, and does not by itself establish an
+A/µ transform. §1's prediction for a transcode was "about one rate step, not a
+failure", and what is seen here is worse than one rate step, which is itself
+consistent with something more than transcoding.
+
+**Packet loss and jitter are NOT the problem.** Both trunks:
+
+| | loss | jitter mean / max | reordered | RTT |
+|---|---|---|---|---|
+| A&A | 0.1 % | 0.33 / 1.0 ms | 0 | 0.90 ms |
+| Sipgate | 0.1 % | 0.20 / 0.5 ms | 1 | 0.75 ms |
+
+§4 measured 0.5 % loss still returning a 33600 median, so 0.1 % is nowhere near
+enough to explain a failure to train, and sub-millisecond jitter is absorbed by
+the endpoint's buffer many times over. **Whatever costs Sipgate its rate is in
+the audio, not in the packets.**
+
+### What to do about it
+
+The bench notes already anticipated this and named the remedy: if the Sipgate
+line proves unusable, request an extension whose *outgoing* route is Sipgate.
+That is worth doing for a different reason than originally intended — every
+measurement here has Sipgate on the **return leg only**, so it isolates one
+direction. A Sipgate-out extension would say whether the processing is applied
+to both directions or only inbound, which is the difference between "avoid this
+trunk for modem calls" and "avoid this direction".
+
+Until then: **A&A carries V.34 at full rate; Sipgate should not be used for
+modem calls.** One call in three is not a link.
+
+### Reproducing the Sipgate path in the model
+
+The response above is the part that matters, and `linemodel.c` has no curve for
+it. `CHAN_LINE` fits an analogue hop, not this shape — flat, then a notch, then
+a cliff — so reproducing Sipgate needs a new curve fitted to the measured table,
+not a parameter change. The probe capture holds the full response.
+
 ## What is not modelled
 
 - **Real network transport with independent clocks.** §7 is a real network, but

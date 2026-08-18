@@ -87,10 +87,12 @@ def trunk_paths():
             continue
         number, ext, op = m.group(1), m.group(2), m.group(3).strip()
         tag = re.sub(r"[^a-z0-9]+", "", op.lower())
-        out.append(Path(number, f"trunk-{tag}", True,
-                        f"out via the A&A trunk, back in via {op} to "
-                        f"extension {ext} -- leaves the building",
-                        inbound_ext=ext))
+        t = Path(number, f"trunk-{tag}", True,
+                 f"out via the A&A trunk, back in via {op} to "
+                 f"extension {ext} -- leaves the building",
+                 inbound_ext=ext)
+        t.secret_number = True
+        out.append(t)
     return out
 
 
@@ -108,6 +110,9 @@ class Path:
         # fixed extension, so the answerer has to be that one and the
         # originator has to be the other.
         self.inbound_ext = inbound_ext
+        # True when the number came from a secret file, so it must not be
+        # written into the report -- which is committed.
+        self.secret_number = False
         self.probe = {}
         self.modem = {}
         self.replay = None      # (tx, rx) from replaying CHAN_* through impair.c
@@ -498,7 +503,8 @@ def report(paths, out):
     w("| path | ends | modulation | tx | rx |\n|---|---|---|---|---|\n")
     for p in paths:
         m = p.modem
-        w(f"| {p.label} ({p.number}) | {'paired' if p.paired else 'single-ended'} "
+        who = p.label if p.secret_number else f"{p.label} ({p.number})"
+        w(f"| {who} | {'paired' if p.paired else 'single-ended'} "
           f"| {m.get('modulation','-')} | {m.get('tx','-')} | {m.get('rx','-')} |\n")
 
     w("\n## The audio path, from the probe\n\n")
@@ -647,7 +653,9 @@ def main():
     print("   no run of ours is left over")
 
     for p in paths:
-        print(f"\n===== {p.label} ({p.number}) -- {p.note} =====")
+        # Label only. The trunk numbers come from a secret file and there is no
+        # reason for them to end up in a log, a scrollback or a paste.
+        print(f"\n===== {p.label} -- {p.note} =====")
 
         if not a.modem_only:
             # A path per END. Both ends were handed the same name and wrote

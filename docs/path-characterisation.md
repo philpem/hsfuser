@@ -18,13 +18,17 @@ list, so it is not covered — see the note at the end.
 |---|---|---|---|---|
 | sip-to-sip (4343) | paired | V34 | 33600 | 33600 |
 | courier (1902) | single-ended | V34 | 21600 | 14400 |
+| trunk-aa | paired | V34 | 33600 | 33600 |
+| trunk-sipgate | paired | - | - | - |
 
 ## The audio path, from the probe
 
-| path | codec | flat to 3400 Hz | worst departure | level | delay | clock |
-|---|---|---|---|---|---|---|
-| sip-to-sip | A-law | -0.13 dB | 0.18 dB | 6.01 dB | 89 ms | -227 ppm |
-| courier | A-law | 0.54 dB | 7.58 dB | -10.27 dB | 171 ms | -227 ppm |
+| path | codec | flat to 3400 Hz | worst departure | level | delay | clock | one-pass | levels |
+|---|---|---|---|---|---|---|---|---|
+| sip-to-sip | A-law | -0.13 dB | 0.18 dB | 6.01 dB | 89 ms | -227 ppm | 0.3 % | 224.0 |
+| courier | A-law | 0.54 dB | 7.58 dB | -10.27 dB | 171 ms | -227 ppm | 0.5 % | 196.0 |
+| trunk-aa | A-law | -0.13 dB | 0.18 dB | 6.01 dB | 109 ms | -227 ppm | 0.3 % | 224.0 |
+| trunk-sipgate | A-law | -0.52 dB | 8.18 dB | 6.01 dB | 56 ms | -46 ppm | 0.4 % | 252.0 |
 
 ## The packet path, from RTCP
 
@@ -40,16 +44,13 @@ packets and does not care what is in them.
 |---|---|---|---|---|---|
 | sip-to-sip | 0.00 % | 0.53 / 1.62 ms | 0 | 0 | 1.14 ms |
 | courier | 0.00 % | 0.22 / 0.50 ms | 0 | 0 | 1.08 ms |
+| trunk-aa | 0.10 % | 0.33 / 1.00 ms | 0 | 0 | 0.90 ms |
+| trunk-sipgate | 0.10 % | 0.20 / 0.50 ms | 1 | 0 | 0.75 ms |
 
 ## Reproducing each path in the model
 
 The acceptance test: a characterisation that cannot reproduce the path
 it measured has not characterised it.
-
-| path | real (tx/rx) | modelled (tx/rx) | agrees? |
-|---|---|---|---|
-| sip-to-sip | 33600/33600 | 33600/33600 | yes |
-| courier | 21600/14400 | 33600/33600 | **no** |
 
 **sip-to-sip** — both ends ours, one PBX, no trunk -- the control case
 
@@ -65,10 +66,26 @@ HSF_WIRE=dmframe CHAN_DELAY_MS=171 CHAN_SMOOTH_PPM=-227 CHAN_LINE=1 CHAN_ATTEN_D
     python3 tools/exchangetest.py
 ```
 
+**trunk-aa** — out via the A&A trunk, back in via A&A to extension 4242 -- leaves the building
+
+```sh
+HSF_WIRE=dmframe CHAN_DELAY_MS=109 CHAN_LOSS=0.0010 CHAN_JITTER_MS=1 CHAN_JBUF_MS=60 CHAN_SMOOTH_PPM=-227 HSF_COMPAND=alaw \
+    python3 tools/exchangetest.py
+```
+
+**trunk-sipgate** — out via the A&A trunk, back in via Sipgate to extension 4242 -- leaves the building
+
+```sh
+HSF_WIRE=dmframe CHAN_DELAY_MS=56 CHAN_LOSS=0.0010 CHAN_SMOOTH_PPM=-46 HSF_COMPAND=alaw \
+    python3 tools/exchangetest.py
+```
+
 ## Captures
 
 - **sip-to-sip**: probe `20260818-144010-char-sip-to-sip-probe`, modem `20260818-144058-char-sip-to-sip-modem`
 - **courier**: probe `20260818-144306-char-courier-probe`, modem `20260818-144356-char-courier-modem`
+- **trunk-aa**: probe `20260818-151638-char-trunk-aa-probe`, modem `20260818-153127-char-trunk-aa-modem`
+- **trunk-sipgate**: probe `20260818-152007-char-trunk-sipgate-probe`, modem `20260818-152646-char-trunk-sipgate-modem`
 
 ## What is not here
 
