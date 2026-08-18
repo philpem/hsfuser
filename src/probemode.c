@@ -30,6 +30,10 @@
 #include "chirp.h"
 #include "probe.h"
 #include "probemode.h"
+
+/* Tunable because the right window depends on the path: tens of ms for a
+ * hybrid, hundreds for a packet round trip. See CHIRP_MAXTAP. */
+static int g_echo_taps = PROBE_ECHO_TAPS;
 #include "dmframe.h"
 #include "wavio.h"
 
@@ -80,6 +84,7 @@ static int chirpmode_run(int audio_fd, const char *wavpath)
     chirp_cfg_default(&c);
     if ((v = getenv("CHIRP_SWEEP_S"))) c.sweep_s = atof(v);
     if ((v = getenv("CHIRP_GAP_S")))   c.gap_s   = atof(v);
+    if ((v = getenv("PROBE_ECHO_TAPS"))) g_echo_taps = atoi(v);
     if ((v = getenv("CHIRP_REPS")))    c.reps    = atoi(v);
     if ((v = getenv("CHIRP_LEVEL")))   c.level   = atof(v);
 
@@ -129,7 +134,7 @@ static int chirpmode_run(int audio_fd, const char *wavpath)
     }
     if (rec && wav_close(&w) == 0) printf("[chirp] wrote %s\n", wavpath);
 
-    if (chirp_fit(&c, g_rx, n, PROBE_ECHO_TAPS, &r) != 0) {
+    if (chirp_fit(&c, g_rx, n, g_echo_taps, &r) != 0) {
         fprintf(stderr, "[chirp] fit failed\n");
         return 1;
     }
@@ -148,6 +153,7 @@ int chirpmode_offline(const char *wavpath)
     chirp_cfg_default(&c);
     if ((v = getenv("CHIRP_SWEEP_S"))) c.sweep_s = atof(v);
     if ((v = getenv("CHIRP_GAP_S")))   c.gap_s   = atof(v);
+    if ((v = getenv("PROBE_ECHO_TAPS"))) g_echo_taps = atoi(v);
     if ((v = getenv("CHIRP_REPS")))    c.reps    = atoi(v);
     if ((v = getenv("CHIRP_LEVEL")))   c.level   = atof(v);
 
@@ -162,7 +168,7 @@ int chirpmode_offline(const char *wavpath)
      * analysis reconstructs the sweep rather than reading it from ch0, so a
      * mismatch reads as no echo rather than as an error.
      */
-    if (chirp_fit(&c, g_rx, got, PROBE_ECHO_TAPS, &r) != 0) {
+    if (chirp_fit(&c, g_rx, got, g_echo_taps, &r) != 0) {
         fprintf(stderr, "[chirp] fit failed\n");
         return 1;
     }

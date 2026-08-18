@@ -797,6 +797,43 @@ clean reflection, because a 300–3400 Hz sweep cannot represent a perfect impul
 and leaves shoulders about 18 dB down either side — a property of the probe, not
 of the path.
 
+## 13. The echo window was too narrow — and the result is still inconclusive
+
+**A real bug, found by reading D-modem's `chirpdelay.py`.** Its header records
+this bench's echo measured at **205.6 ms** — a round trip through both jitter
+buffers, packetisation and the VG204, not a 2-wire reflection.
+
+Our probe could not have seen that. It fitted 512 taps (**64 ms**), and
+`chirp_fit` additionally clamps the fit to the inter-sweep gap, which was
+150 ms. So §11's "no credible echo" meant **"we did not look far enough out"**,
+twice over. A packet path puts its echo hundreds of milliseconds away, not tens.
+
+Fixed: `CHIRP_MAXTAP` now covers 512 ms, `PROBE_ECHO_TAPS` is tunable at run
+time, and `CHIRP_GAP_S` must be opened past the delay of interest **at capture
+time**, since the gap is part of the stimulus and cannot be widened afterwards.
+
+### What the wider window actually showed
+
+| run | window | strongest path | floor | verdict |
+|---|---|---|---|---|
+| 1901, run 1 | 300 ms | **175.75 ms, 39.1 dB down** | −48.2 dB | 9 dB margin |
+| 1901, run 2 | 300 ms | −67.6 dB | −37.9 dB | nothing |
+| 1901, run 2 | 64 ms (control) | −101.6 dB | −58.9 dB | nothing |
+
+**One candidate, not reproduced.** The second run's noise floor was 10 dB worse,
+which is enough to hide a 39 dB echo entirely — so it does not refute the first,
+it just fails to confirm it. The floor is set by how loudly the far end happens
+to be training over the measurement, and that varies per call.
+
+So the position is *inconclusive*, not *negative*, and specifically:
+
+- §11's bound of "no echo above ~46 dB" applies **only within 64 ms** and should
+  be read that way. It says nothing about the packet round trip.
+- There is a candidate at ~176 ms, in the same regime as D-modem's 205.6 ms,
+  worth chasing rather than claiming.
+- Confirming it needs repeats with a controlled floor — ideally a far end that
+  answers and stays quiet, which is the same obstacle §11 hit.
+
 ## 12. The gateway's line impedance explains both results
 
 The bench's analogue side is a **Cisco VG204**, and its FXS ports are configured

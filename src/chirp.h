@@ -46,7 +46,20 @@
 #define CHIRP_RATE     8000
 #define CHIRP_F0       300.0     /* sweep start, Hz  */
 #define CHIRP_F1       3400.0    /* sweep end, Hz    */
-#define CHIRP_MAXTAP   1024      /* 128 ms of recovered response */
+/*
+ * 512 ms of recovered response.
+ *
+ * This was 1024 (128 ms), sized for a local hybrid, and it made the probe blind
+ * to the echo that is actually here. D-modem measured this bench's echo at
+ * 205.6 ms -- a round trip through both jitter buffers, packetisation and the
+ * VG204, not a 2-wire reflection -- which fell outside the window twice over,
+ * since chirp_fit also clamps the fit to the inter-sweep gap and that was
+ * 150 ms. "No credible echo" meant "we did not look far enough out".
+ *
+ * A packet path puts its echo hundreds of milliseconds away, not tens. Size for
+ * that and let the caller ask for less.
+ */
+#define CHIRP_MAXTAP   4096
 
 struct chirp_cfg {
     double sweep_s;     /* one sweep                                        */
