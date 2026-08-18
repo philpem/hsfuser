@@ -68,25 +68,40 @@
  * ATH, and the modem child dies with SIGSEGV. So the line is released by
  * restarting the modem child instead; see sipmode.c.
  *
- * WHERE it faults says what is missing. Three reproductions all fault on a NULL
- * WRITE (`segfault at 0`, error 6) inside the vendor OSAL:
+ * WHY, as far as it is now understood. An earlier version of this comment named
+ * three vendor functions (Osatoi, LL_DestroyNode, PlaceInt) and concluded the
+ * fault was spread across the OSAL. That was wrong: those were
+ * nearest-preceding-GLOBAL-symbol artefacts of objcopy --localize-symbols, and
+ * they meant nothing. Reading the faulting instruction out of dmesg's `Code:`
+ * bytes, and then off a core, gave one call chain:
  *
- *     Osatoi +0x3          (fsks/v34/v90/... -- every module carries a copy)
- *     LL_DestroyNode +0x5  (mod_octopus, the linked-list manager)
- *     PlaceInt +0x87
+ *     LL_SearchNode <- MemMgr_Alloc <- operator new <- RingDetCreate
+ *       <- DevMgr_SetRingDetect <- StartRingDetector <- CallProgressControl
+ *       <- SessionMgrControl <- AtKeyAbort
  *
- * All three are VENDOR code, not our stubs, so the fault is the vendor OSAL
- * being handed state we never set up -- almost certainly around allocation and
- * object teardown. ATH is the first thing that has ever asked this driver to
- * tear a session DOWN: every call until now ended by killing the process, so
- * the destroy paths have never run. The driver has been reporting allocator
- * inconsistency all along ("MemMgr_Free - failed to find pMem in AllocList"),
- * which is consistent with a list that only faults once something walks it.
+ * ATH takes the session back to idle, which restarts the ring detector, which
+ * news a CRingDetector. Two separate faults sat on that path:
  *
- * So this is very likely a gap in our OSAL/HAL emulation rather than a vendor
- * bug -- kstubs.c maps kmalloc/kfree straight onto malloc/free and models
- * nothing the vendor MemMgr expects of them. Worth fixing properly, because
- * teardown is also what a long-running answerer needs. See task #49.
+ *   1. LL_SearchNode's not-found exit wrote its answer through an unchecked
+ *      pointer while its found exit tested the same pointer. A vendor bug, and
+ *      FIXED -- tools/depriv.py patches it in place, six bytes for six.
+ *
+ *   2. Still open. With (1) fixed the allocation reaches the vendor's own error
+ *      path and says what is actually wrong:
+ *
+ *          MemMgr_Alloc:: failed, cann't find hMemClient in ClientsList
+ *
+ *      operator new passes the global ghMemMgrClient, which by then holds a
+ *      handle no longer in the list. new returns NULL, GCC 2.x runs the
+ *      constructor anyway, and CModem::CModem writes its vtable through it.
+ *
+ * The suspected root of (2) is ours, not the vendor's: twelve COMMON globals --
+ * the MemMgr/RTMgr/StatMgr/DbgMgr instance, client and interface pointers, plus
+ * AsyncCallInfo -- are defined once per module and MERGED into one by our link,
+ * because objcopy --localize-symbols silently does nothing to a COMMON symbol.
+ * Under 2.2 each module had its own. So one module's teardown unregisters the
+ * client every module is using. Splitting them back out was tried and stops the
+ * modem training at all; build.sh records what was measured. See task #49.
  */
 
 /* Read/write exactly n bytes, restarting on partial transfers and EINTR.

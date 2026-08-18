@@ -108,13 +108,74 @@ for m in $MODULES; do
     if [ "$m" = "dbgscr_mod" ]; then
         extra=(--globalize-symbol=scr_file_name --globalize-symbol=scr_active)
     fi
-    objcopy "${extra[@]}" "${weaken[@]}" --localize-symbols="$OBJ/$m.local" \
+
+    # ------------------------------------------------------------------
+    # COMMON symbols have to be RENAMED, because localising them does
+    # nothing at all.
+    #
+    # objcopy --localize-symbols silently ignores a COMMON symbol -- there is
+    # no section to localise it into, it is a request for space that the
+    # linker satisfies at link time. So the twelve per-module service globals
+    # below stayed global however many times they appeared in $m.local, and
+    # the linker merged all eight copies of each into ONE:
+    #
+    #   AsyncCallInfo (24 bytes!)   ghMemMgrClient / Instance / gpMemMgrIf
+    #   ghRTMgrClient / Instance    ghStatMgrClient / Instance
+    #   ghDbgMgrInstance / gpIDbgMgr  gpRTMgrIf / gpStatMgrIf
+    #
+    # Under Linux 2.2 each module had its own copy and registered its own
+    # client with each service; none is exported through any __ksymtab, so
+    # sharing them was not merely unintended but impossible. Merged, the last
+    # module to register wins and every other module's handle is lost --
+    # which is why the driver has always complained "MemMgr_Free - failed to
+    # find pMem in AllocList", and why ATH crashed: operator new passes the
+    # shared ghMemMgrClient, and after a teardown unregistered it the handle
+    # was stale, so MemMgr_Alloc could not find it, returned NULL, and GCC
+    # 2.x ran the constructor on it anyway. Task #49.
+    #
+    # DO NOT TURN THIS ON WITHOUT READING THIS. Both obvious scopes were tried
+    # and BOTH STOP THE MODEM TRAINING AT ALL -- 180 s, no CONNECT:
+    #
+    #   all twelve            no train
+    #   the three gh*Client   no train
+    #
+    # So the modules do NOT each register their own client here, whatever the
+    # 2.2 loader did: one of them registers and the rest reach it through the
+    # merged global. Splitting the handle leaves those modules with a zero one.
+    # (MemMgr_Alloc does treat zero as "use the default client", so the failure
+    # is not simply a null handle -- something else in the chain needs the real
+    # one. RTMgr and StatMgr have no such fallback and are the likelier cause.)
+    #
+    # The merge is still wrong and is still the root of task #49's remaining
+    # crash: one module's teardown unregisters the client every module is using,
+    # after which operator new passes a handle MemMgr_Alloc cannot find. Fixing
+    # it properly means understanding which module registers what, and when --
+    # not renaming symbols and hoping.
+    #
+    # Left as a list so the experiment is one word away, and empty so nobody
+    # runs it by accident.
+    # ------------------------------------------------------------------
+    PRIVATE_COMMON=""
+    nm -f sysv --defined-only "$src" \
+        | awk -F'|' 'NR>6 && NF>6 {
+              name=$1; cls=$3; gsub(/ /,"",name); gsub(/ /,"",cls);
+              if (cls == "C") print name;
+          }' | sort -u > "$OBJ/$m.common"
+
+    privatise=()
+    for sym in $PRIVATE_COMMON; do
+        grep -qx "$sym" "$OBJ/$m.common" || continue
+        privatise+=(--redefine-sym "$sym=${sym}__$m")
+    done
+    objcopy "${extra[@]}" "${weaken[@]}" "${privatise[@]}" \
+            --localize-symbols="$OBJ/$m.local" \
             --redefine-sym "init_module=hsf_init_$m" \
             --redefine-sym "cleanup_module=hsf_cleanup_$m" \
             "$src" "$dst"
 
-    printf "   %-18s %4d localised, %d exported\n" \
-        "$m" "$(wc -l < "$OBJ/$m.local")" "$(( $(wc -l < "$OBJ/$m.keep") - 2 ))"
+    printf "   %-18s %4d localised, %d exported, %d common privatised\n" \
+        "$m" "$(wc -l < "$OBJ/$m.local")" "$(( $(wc -l < "$OBJ/$m.keep") - 2 ))" \
+        "$(( ${#privatise[@]} / 2 ))"
 done
 
 echo "== neutralising privileged instructions =="
