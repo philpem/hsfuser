@@ -347,9 +347,32 @@ where before it answered once and died.
 The line is **released with ATH** rather than by replacing the modem child.
 `HSF_RESTART_ON_HANGUP=1` restores the old respawn.
 
-**Live, 18 Aug: two consecutive calls on one answerer, both `33600, 33600`,**
-`offhook 0->1->0->1->0`, child alive throughout. That is the first time this
-has worked live.
+**Live, 18 Aug: six consecutive calls on one answerer, all `33600, 33600`.**
+Six MA, six ATH releases, six on-hooks, no spurious dial, no crash, no
+allocation failure. That is the first time re-arming has worked live at all.
+
+An earlier run of the same six got **4 of 6**, failing every third call, and the
+answerer was healthy throughout it — the failures were a *later* call being torn
+down by an *earlier* one:
+
+```
+12:37:14  call 0 answered, trains, 33600
+12:38:38  call 1 answered, trains, 33600
+12:39:08  call 1 disconnects -> ATH, on-hook.  Correct.
+12:39:38  call 0 FINALLY disconnects -> ATH
+12:40:02  call 2 answered ... into an ATH meant for a call that ended
+          two and a half minutes earlier.  No CONNECT.
+```
+
+`hsfsip` had **no signal handling**, so `timeout` killed it outright and no BYE
+was ever sent; the dialogue stayed up on the PBX until it timed out. Handling
+SIGTERM so the existing `pjsua_call_hangup_all()` is reached is what fixed this
+— on the passing run the stale-call guard added alongside it never fired once,
+because there were no longer any stale calls to ignore. Worth knowing when
+reading the two changes: one did the work, the other is defence in depth.
+
+Leaving dialogues up for minutes after every killed call was poor bench hygiene
+independently of this bug.
 
 Three separate faults had to be fixed to get there, and they only became visible
 one at a time — each was hidden behind the one before it:
@@ -393,7 +416,8 @@ how this bug was first misattributed to `Osatoi`, `LL_DestroyNode` and
   outbound call that `sipmode` no longer makes, so it may be unreachable now.
   `OSSemaphoreDestroy` is also just `kfree`, so the same containment would apply
   if it recurs.
-- Longer soaks. Two calls is two calls; nothing here has run for an hour.
+- Longer soaks. Six calls over thirteen minutes is not an hour, and nothing
+  here has run overnight.
 
 Before attributing any live failure to the channel, check the answerer is still
 alive:
