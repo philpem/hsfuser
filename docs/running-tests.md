@@ -342,40 +342,58 @@ window is missed entirely.
 Measured effect: the answerer now survives across calls and answers repeatedly,
 where before it answered once and died.
 
-### What is still broken
+### Re-arming, and what it took
 
-The line is now **released with ATH** rather than by replacing the modem child.
-That was impossible until the two faults in §49 were fixed (`src/memguard.c`,
-`tools/depriv.py`), and it removes the respawn's ~1.4 s unanswerable window, the
-repeated init sequence, and the respawn path's own crash. `HSF_RESTART_ON_HANGUP=1`
-restores the old behaviour.
+The line is **released with ATH** rather than by replacing the modem child.
+`HSF_RESTART_ON_HANGUP=1` restores the old respawn.
 
-Measured offline: two calls answered and released on ONE child,
-`offhook 0->1->0->1->0`. `t_sipmode` asserts three.
+**Live, 18 Aug: two consecutive calls on one answerer, both `33600, 33600`,**
+`offhook 0->1->0->1->0`, child alive throughout. That is the first time this
+has worked live.
 
-**Live, it gets one call.** 18 Aug, 4242 → 4343: call 1 connected `33600, 33600`
-both ways and ran for 100 s; the answerer's modem child then died at carrier
-loss with
+Three separate faults had to be fixed to get there, and they only became visible
+one at a time — each was hidden behind the one before it:
 
+1. **`LL_SearchNode` wrote its "not found" answer through an unchecked pointer**
+   (vendor bug; `tools/depriv.py` patches it). Any failed free-list search
+   faulted, and ATH is the first thing in this project that ever made a search
+   fail.
+2. **A MemMgr client handle cached in a global that nothing cleared on
+   unregister** (`src/memguard.c`). ATH unregisters and then immediately
+   allocates.
+3. **The Automode element's critical section used after it was destroyed.**
+   Created by `Element_AutomodeInit` when training starts, destroyed by
+   `Element_AutomodeClose` at carrier loss, then still acquired — and
+   `OSCriticalSectionAcquire` is `pushfd; pop [p]`, so the acquire wrote EFLAGS
+   into freed memory. glibc keeps its tcache forward pointer in those same
+   bytes, so it surfaced as `malloc(): unaligned tcache chunk detected` at some
+   later, unrelated allocation. Contained by leaking the four bytes.
+
+Finding (3) is what `HSF_MEMTRACK` is for:
+
+```sh
+HSF_MEMTRACK=1 ...     # check every free against what kmalloc returned
+HSF_MEMTRACK=2 ...     # the above, plus quarantine freed blocks and watch them
+tools/symbolise.py build/hsfuser 0x811b9a8 ...   # resolve the addresses
 ```
-malloc(): unaligned tcache chunk detected
-```
 
-which is glibc's heap-corruption detector, not a fault in the driver's own
-logic. So the remaining blocker is **heap corruption**, surfacing about 103 s
-in, at the moment the far end goes away.
+Mode 1 reported **nothing** on the failing call — which was itself the result,
+because it ruled out a bad pointer being passed to `free()`. Mode 2 named the
+block, its size, and both backtraces. Use `symbolise.py` and not `addr2line`:
+almost every vendor symbol is local after `objcopy --localize-symbols`, and the
+usual resolvers report the nearest *exported* symbol instead. That is exactly
+how this bug was first misattributed to `Osatoi`, `LL_DestroyNode` and
+`PlaceInt`, none of which were involved.
 
-What is known about it, all of which narrows where to look:
+### What is still open
 
-- it does **not** reproduce in the exchange — `tools/t_teardown.py lost` trains,
-  drops carrier and hangs up, and survived 4 of 4;
-- it does **not** reproduce against `fake-dmodem`, including a 138 s call with a
-  full release — so it needs a **trained** session, not merely a torn-down one;
-- it therefore needs a trained V.34 session **over real SIP**, which is also the
-  most expensive place to debug it;
-- the driver has printed `MemMgr_Free - failed to find pMem in AllocList` for
-  the whole life of this project, which is the same allocator in its non-fatal
-  form.
+- **A semaphore used after free**, same shape as (3) and in the same
+  `Element_AutomodeClose` path: `LL_RemoveNode -> OSSemaphoreWait`, which does
+  `decl (%ecx)` through the pointer. Seen **once**, and only on a spurious
+  outbound call that `sipmode` no longer makes, so it may be unreachable now.
+  `OSSemaphoreDestroy` is also just `kfree`, so the same containment would apply
+  if it recurs.
+- Longer soaks. Two calls is two calls; nothing here has run for an hour.
 
 Before attributing any live failure to the channel, check the answerer is still
 alive:
