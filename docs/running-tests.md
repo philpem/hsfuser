@@ -349,6 +349,13 @@ dies mid-batch with the modem child aborting (**SIGABRT**) on a call *after* a
 successful restart. That is a second, separate driver fault — a freshly spawned
 child answering and then aborting — and it is not the hook-state bug.
 
+**That 1–2 in 4 is no longer a like-for-like baseline.** It was measured before
+§15 of `channel-results.md`, when the answerer's ASRC carried its wound-up state
+from one call into the next (`−152.0` at hangup reappearing on the following
+call, visible in the `rearm4` logs). The endpoint now resets per call and gives
+the socket a reader during ringing, so a batch needs re-measuring before any
+figure is attributed to the remaining SIGABRT.
+
 So: **restart the answering side between calls**, and check it is alive before
 attributing any failure to the channel:
 
