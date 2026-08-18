@@ -93,6 +93,10 @@ static pjsua_conf_port_id g_slot    = PJSUA_INVALID_ID;
 static pjsua_acc_id       g_acc     = PJSUA_INVALID_ID;
 static pjsua_transport_id g_tp      = PJSUA_INVALID_ID;
 static volatile int       g_running = 1;
+/* Set when pjmedia is pulling our port, cleared when it stops. This -- not
+ * g_call -- is what says whether get_frame is the socket's reader. */
+static volatile int       g_media_active = 0;
+static unsigned long      g_bursts_logged = 0;
 static int                g_hook    = 0;
 
 /* Effective media configuration, as requested. Read back in --selfcheck. */
@@ -181,6 +185,23 @@ static pj_status_t hsfsip_get_frame(pjmedia_port *port, pjmedia_frame *frame)
     frame->timestamp = p->ts;
     p->ts.u64       += SIP_FRAME;
     p->flow.to_pjmedia++;
+
+    /*
+     * A multi-frame read is the whole story of section 15 in one number: the
+     * socket had a backlog, and every frame beyond the first goes into the
+     * elastic store where the loop cannot get it back out. Aggregate counters
+     * could only say a backlog existed by the end; this says WHEN it arrived
+     * and how big each burst was, which is what distinguishes "the flush missed
+     * some" from "something is still bursting after it".
+     *
+     * Capped, because after the first few seconds of a call this should never
+     * fire again and an uncapped log line in the media path is its own problem.
+     */
+    if (n > 1 && g_bursts_logged < 40) {
+        g_bursts_logged++;
+        PJ_LOG(3, (THIS_FILE, "burst: read %d frames at once, held %.0f",
+                   n, drift_buffered(&p->asrc.d) - (double)p->asrc.d.prime));
+    }
     return PJ_SUCCESS;
 }
 
@@ -337,6 +358,7 @@ static void on_call_state(pjsua_call_id call, pjsip_event *e)
                call, (int)ci.state_text.slen, ci.state_text.ptr));
 
     if (ci.state == PJSIP_INV_STATE_DISCONNECTED) {
+        g_media_active = 0;    /* the main loop is the reader again */
         report_stats("hangup");
         /*
          * Tell the modem the far end went away, but do NOT synthesise a result
@@ -380,6 +402,7 @@ static void on_call_media_state(pjsua_call_id call)
     pjsua_conf_connect(ci.conf_slot, g_slot);
     pjsua_conf_connect(g_slot, ci.conf_slot);
     g_call = call;
+    g_media_active = 1;
     PJ_LOG(3, (THIS_FILE, "media active, bridged"));
 }
 
@@ -774,15 +797,26 @@ int main(int argc, char *argv[])
         }
 
         /*
-         * DRAIN THE MODEM EVEN WITH NO CALL UP.
+         * DRAIN THE MODEM UNTIL PJMEDIA STARTS PULLING.
          *
-         * pjmedia only pulls our port while a call's media is active, so
-         * between calls nothing consumes what the modem sends -- and the modem
+         * pjmedia only pulls our port while a call's media is active, so at any
+         * other time nothing consumes what the modem sends -- and the modem
          * sends regardless, because its DSP clock does not stop. The socketpair
          * would fill and the modem would block on write, which looks like the
          * modem hanging rather than like a missing reader.
+         *
+         * The condition is MEDIA, not `g_call`. pjsua_call_make_call() sets
+         * g_call the moment it is dialled, but get_frame does not run until the
+         * call's media goes active -- so keying on g_call left the socket with
+         * no reader at all for the whole of ringing. MEASURED at 168 frames,
+         * 3.36 s, which went straight into the elastic store when media finally
+         * came up. Section 15 of docs/channel-results.md is what that cost.
+         *
+         * It also has to be exactly one reader at a time: this and get_frame
+         * are different threads sharing g_port.st, and a torn frame boundary
+         * would be far harder to find than a backlog.
          */
-        if (g_call == PJSUA_INVALID_ID) {
+        if (!g_media_active) {
             uint8_t junk[SIPRING_FRAMES][DMF_FRAME_BYTES];
             (void)dmf_stream_read(g_port.audio_fd, &g_port.st, junk,
                                   SIPRING_FRAMES);

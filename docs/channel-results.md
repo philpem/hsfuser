@@ -1014,10 +1014,19 @@ completely each time, so a `get_frame` that reads the full 8 frames overruns the
 therefore arrived as a burst over ~13 frames (260 ms), which is what it looks
 like when a media session starts and the socket already has audio in it.
 
-**Why it was there.** The originator is off-hook for the whole of dial tone,
-DTMF and ringing, emitting a frame every 20 ms. `hsfsip_get_frame` only runs
-once a call has media, so nothing consumes them and they queue in the socket.
-When media came up they were raked into the elastic store in a few frames.
+**Why it was there — the root cause.** hsfsip's main loop drains the modem's
+socket whenever pjmedia is not doing it, precisely so the socket cannot fill.
+It keyed that on `g_call == PJSUA_INVALID_ID`. But `pjsua_call_make_call()`
+sets `g_call` the moment the call is **dialled**, while `get_frame` does not
+start until its **media** goes active — so for the whole of ringing the socket
+had *no reader at all*. 168 frames, 3.36 s, which is exactly the ring-and-answer
+delay. The drain now keys on a `g_media_active` flag instead, which is the
+thing it was always trying to ask.
+
+That also removes a second hazard that had not yet bitten: the main loop and
+`get_frame` are different threads, and keying on `g_call` let both of them call
+`dmf_stream_read` on the same `g_port.st` during the handover. A torn frame
+boundary would have been far harder to find than a backlog.
 
 **Why the loop could not recover.** At `ASRC_LIMIT_PPM` = 1000 the correction
 removes 8 samples per second, so 1.84 s of backlog needs half an hour to drain
@@ -1036,31 +1045,49 @@ the railed correction and the lapping buffer are. The answerer's transmit is
 clean — 1 frame of gap, no overruns, −154 ppm — and the originator receives it
 at 33600.
 
-**The fix** is one change plus two that stop it recurring quietly. They are not
-interchangeable, and it is worth being exact about which does the work:
+**The fix**, in four parts, of which only the first addresses the cause:
 
-1. **Discard the pre-call backlog** when media comes up, before bridging
-   (`sipflush.h`). This is the fix. It is also the wrong audio — dial tone and
-   DTMF for a call that has since connected — so nothing argues for keeping it.
-2. `asrc_reset()` per call. Per-call hygiene, **not sufficient alone**: the
-   backlog is in the *socket*, so a freshly zeroed store is refilled from it
+1. **Key the drain on media, not on `g_call`.** This is the fix — nothing
+   accumulates, so there is nothing to recover from.
+2. Discard whatever is queued when media comes up, before bridging
+   (`sipflush.h`). With (1) in place this finds one frame instead of 168, but
+   it is what makes the invariant true rather than merely likely, and it is
+   also the wrong audio — dial tone and DTMF for a call that has since
+   connected.
+3. `asrc_reset()` per call. Per-call hygiene, **not sufficient alone**: the
+   backlog was in the *socket*, so a freshly zeroed store refills from it
    within a few frames and rails exactly as before.
-3. `ASRC_MAX_HELD` plus reporting `held`, `shed` and `lapped`. A backstop,
-   **also not sufficient alone**: it would let the store climb to its ceiling
-   and then shed ~450 ms in one step, and §4 measured that a single slip during
-   training is the one impairment V.34 does not survive. Its real value is the
-   reporting — an invisible splice every second for a whole call is worse than
-   a slip, because nothing says it happened.
+4. `ASRC_MAX_HELD` plus reporting `held`, `shed` and `lapped`. A backstop,
+   **also not sufficient alone**: it lets the store climb to its ceiling and
+   then sheds ~450 ms in one step, and §4 measured that a single slip during
+   training is the one impairment V.34 does not survive. Measured: with (2)–(4)
+   but not (1), the store still took a burst, shed 8319 samples, and the call
+   still came out `4800, 33600`. Its real value is the reporting.
+
+**Confirmed live**, 18 Aug, 4242 → 4343:
+
+```
++MRR: 33600, 33600      both ends
+discarded 1 pre-call frame(s)          (was 168)
+overruns 0                             (was 11–13)
+asrc mean -215 ppm, clamped 0, shed 0, lapped 0
+modem->us 4912, us->pjmedia 4913       gap of -1 frame (was 92)
+```
+
+Both endpoints now read −215 ppm, which is the sanity check that matters: two
+endpoints on one host against one Asterisk must see the *same* offset, and the
+old +1000 / −150 disagreement could not have been a clock difference at all.
 
 `t_hsfsip.c` §6 covers the flush, `t_asrc.c` §6 and §7 the other two.
 `t_asrc.c`'s earlier sections deliberately started the ring at target depth —
 "the loop's job is to TRACK an offset, not to fill from empty" — which was a
 reasonable scope and is precisely the gap the live call fell through.
 
-**Still to confirm on a live call**: that the rate returns to 33600 both ways.
-The diagnosis above is measured, but the last link — that this defect and not
-something else on the path is what cost the rate — is inference until a call
-says so.
+**A diagnostic worth keeping.** `get_frame` now logs any multi-frame read
+(`burst: read N frames at once, held H`), capped. A backlog can only ever enter
+the elastic store through one of those, so their absence is a positive
+statement that the path is clean — the confirming call logged none. Aggregate
+counters could say a backlog existed by the end; only this says when it arrived.
 
 ## What is not modelled
 
