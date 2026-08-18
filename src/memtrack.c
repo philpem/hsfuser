@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <execinfo.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +16,7 @@
  * under 50% load, where linear probing is still short. If it ever fills, say so
  * and stop tracking rather than spin.
  */
+#define QBT 12          /* backtrace depth kept per block */
 #define CAP_BITS 17
 #define CAP      (1u << CAP_BITS)
 
@@ -22,6 +24,8 @@ struct ent {
     void       *p;
     size_t      size;
     const char *what;
+    void       *bt[QBT];
+    int         nbt;
 };
 
 /*
@@ -33,10 +37,24 @@ struct ent {
 #define QCAP  4096
 #define QPAT  0xDF
 
+/*
+ * Where it was allocated and where it was freed. The WRITE cannot be caught
+ * this way -- that needs a watchpoint on an address we only learn afterwards --
+ * but between them these two say which object it is, and the code that uses
+ * that object is then findable by reading it.
+ *
+ * Raw addresses, not backtrace_symbols(): nearly every vendor symbol is local
+ * after objcopy --localize-symbols, so the resolver would print the wrong
+ * neighbouring name. tools/symbolise.py maps them properly.
+ */
 struct qent {
     void       *p;
     size_t      size;
     const char *what;
+    void       *bt_alloc[QBT];
+    int         nbt_alloc;
+    void       *bt_free[QBT];
+    int         nbt_free;
 };
 
 static struct qent      g_q[QCAP];
@@ -78,6 +96,7 @@ void memtrack_alloc(void *p, size_t size, const char *what)
     for (unsigned n = 0; n < CAP; n++, i = (i + 1) & (CAP - 1)) {
         if (g_tab[i].p == NULL) {
             g_tab[i].p = p; g_tab[i].size = size; g_tab[i].what = what;
+            g_tab[i].nbt = (g_on >= 2) ? backtrace(g_tab[i].bt, QBT) : 0;
             g_blocks++; g_bytes += size;
             pthread_mutex_unlock(&g_lock);
             return;
@@ -99,6 +118,13 @@ void memtrack_alloc(void *p, size_t size, const char *what)
 }
 
 /* Check one held block. Caller holds the lock. Returns 1 if it was written. */
+static void print_bt(const char *label, void *const *bt, int n)
+{
+    fprintf(stderr, "[memtrack]   %s:", label);
+    for (int i = 0; i < n; i++) fprintf(stderr, " %p", bt[i]);
+    fprintf(stderr, "\n");
+}
+
 static int q_check(const struct qent *q)
 {
     const unsigned char *b = (const unsigned char *)q->p;
@@ -107,6 +133,8 @@ static int q_check(const struct qent *q)
             fprintf(stderr, "[memtrack] *** WRITE AFTER FREE: %zu-byte block "
                             "from %s at %p, first change at +%zu (0x%02x)\n",
                     q->size, q->what, q->p, i, b[i]);
+            print_bt("allocated at", q->bt_alloc, q->nbt_alloc);
+            print_bt("freed at    ", q->bt_free,  q->nbt_free);
             fflush(stderr);
             return 1;
         }
@@ -137,6 +165,7 @@ static void *quarantine(void *p, size_t size, const char *what)
     }
     memset(p, QPAT, size);
     q->p = p; q->size = size; q->what = what;
+    q->nbt_free = backtrace(q->bt_free, QBT);
     g_qhead = (g_qhead + 1) % QCAP;
     g_quarantined++;
     return evict;
@@ -150,6 +179,9 @@ int memtrack_free(void *p, const char *what)
     for (unsigned n = 0; n < CAP; n++, i = (i + 1) & (CAP - 1)) {
         if (g_tab[i].p == p) {
             size_t freed_size = g_tab[i].size;
+            void  *alloc_bt[QBT];
+            int    alloc_nbt = g_tab[i].nbt;
+            memcpy(alloc_bt, g_tab[i].bt, sizeof(alloc_bt));
             g_blocks--; g_bytes -= g_tab[i].size;
             g_tab[i].p = NULL;         /* tombstone-free: see the note below */
             /*
@@ -167,7 +199,11 @@ int memtrack_free(void *p, const char *what)
                 j = (j + 1) & (CAP - 1);
             }
             if (g_on >= 2 && freed_size) {
-                void *evict = quarantine(p, freed_size, what);
+                void *evict;
+                unsigned qh = g_qhead;
+                evict = quarantine(p, freed_size, what);
+                memcpy(g_q[qh].bt_alloc, alloc_bt, sizeof(alloc_bt));
+                g_q[qh].nbt_alloc = alloc_nbt;
                 pthread_mutex_unlock(&g_lock);
                 if (evict) free(evict);
                 return 1;          /* caller must NOT free p */
