@@ -277,8 +277,18 @@ static int service_dm_ctl(struct sipcall *c)
              * rather than hoping one survived a torn-down call.
              */
             if (c->answer_mode) {
-                c->want_restart = 1;
-                printf("[sip] far end gone; restarting the modem for the next call\n");
+                /*
+                 * HSF_ATH_ON_HANGUP=1 takes the crashing route on purpose, so
+                 * the fault can be reproduced and worked on. Off by default and
+                 * never used by any test that is measuring something else.
+                 */
+                if (getenv("HSF_ATH_ON_HANGUP")) {
+                    link_send_ctl(c->modem_ctl, LINK_MSG_HANGUP);
+                    printf("[sip] far end gone; sending ATH (HSF_ATH_ON_HANGUP)\n");
+                } else {
+                    c->want_restart = 1;
+                    printf("[sip] far end gone; restarting the modem for the next call\n");
+                }
                 fflush(stdout);
             }
         }

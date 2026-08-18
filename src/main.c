@@ -399,6 +399,17 @@ int main(int argc, char **argv)
                 printf("modem[%s] >> ATA (answer requested)\n", role);
                 fflush(stdout);
             }
+            /*
+             * ATH, which CRASHES the driver -- that is the point. Reached only
+             * under HSF_ATH_ON_HANGUP=1 so the fault can be reproduced on
+             * demand while it is being fixed. See link.h and task #49.
+             */
+            if (modemlink_hangup_req) {
+                modemlink_hangup_req = 0;
+                ccWrite(h[0], (void *)"ATH\r", 4);
+                printf("modem[%s] >> ATH (hangup requested)\n", role);
+                fflush(stdout);
+            }
             if (dial_at > 0 && (long)n == dial_at &&
                 strcmp(role, "originate") == 0) {
                 const char *cmd = dial ? dial : "ATDT5551234\r";

@@ -47,7 +47,17 @@
 #define LINK_MSG_ANSWER    "ANSWER"
 
 /*
- * THERE IS DELIBERATELY NO HANGUP VERB.
+ * NOT ON THE PRODUCTION PATH -- a way back into the ATH crash, for fixing it.
+ *
+ * sipmode.c sends this only under HSF_ATH_ON_HANGUP=1, and the modem child
+ * turns it into an ATH. It exists because the fault below is worth fixing and
+ * cannot be worked on without a way to trigger it on demand; tools/t_teardown.py
+ * uses it. Leave it off unless that is what you are doing.
+ */
+#define LINK_MSG_HANGUP    "HANGUP"
+
+/*
+ * THERE IS DELIBERATELY NO HANGUP VERB ON THE NORMAL PATH.
  *
  * The far end going away does not put our modem back on-hook: it loses carrier
  * and reports NO CARRIER, but the line stays seized, so it can never be rung

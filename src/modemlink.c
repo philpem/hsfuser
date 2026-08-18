@@ -58,6 +58,7 @@ static int     g_part_n;
 unsigned long modemlink_blocks;
 unsigned long modemlink_rings;
 int modemlink_answer_req;   /* ANSWER seen; main.c issues the ATA */
+int modemlink_hangup_req;   /* HANGUP seen; main.c issues the ATH */
 unsigned long modemlink_tx_nz, modemlink_rx_nz;
 unsigned long modemlink_frames_in, modemlink_frames_out;
 
@@ -167,6 +168,9 @@ void modemlink_service(void)
             /* The AT layer owns the DTE, not us -- flag it and let main.c
              * write the ATA on its next pass. */
             modemlink_answer_req = 1;
+        } else if (strcmp(msg, LINK_MSG_HANGUP) == 0) {
+            /* Same reason as ANSWER: the AT layer owns the DTE. */
+            modemlink_hangup_req = 1;
         } else if (strcmp(msg, LINK_MSG_RING) == 0) {
             modemlink_rings++;
             hwloop_send_ring(0);

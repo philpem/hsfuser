@@ -356,6 +356,77 @@ def patch_singleton(path):
     return name
 
 
+#
+# LL_SearchNode writes its "not found" answer through an unchecked pointer.
+#
+# The function is LL_SearchNode(list, key, void **out) and it has two exits:
+#
+#     found:      cmpl $0x0,0x10(%ebp)      <- tests out
+#                 je   skip
+#                 mov  node->x,(%edx)
+#     not found:  mov  0x10(%ebp),%edx
+#                 xor  %eax,%eax
+#                 movl $0x0,(%edx)          <- no test. NULL out -> SIGSEGV
+#
+# The found path proves callers are allowed to pass NULL; the not-found path
+# forgot to ask. MemMgr_Alloc is one such caller -- `push $0x0` for the third
+# argument -- so any allocation whose free-list search comes up empty faults.
+#
+# WHERE IT BITES. ATH is what surfaced it: AtKeyAbort -> SessionMgrControl ->
+# CallProgressControl -> StartRingDetector -> RingDetCreate -> operator new ->
+# MemMgr_Alloc -> LL_SearchNode, with the search failing. Backtrace in task #49.
+# So this is not a teardown-specific fault at all -- teardown is simply the
+# first thing in this project that ever made a search fail.
+#
+# THE PATCH FITS EXACTLY, which is why it is done this way rather than by
+# trampolining out to a stub. `xor %eax,%eax` immediately precedes, so eax is
+# already zero and the store can be re-encoded from the 6-byte immediate form
+# to a 2-byte register form, leaving room for the test and branch:
+#
+#     85 d2       test %edx,%edx
+#     74 02       je   +2            (lands exactly on the following insn)
+#     89 02       mov  %eax,(%edx)   (eax == 0)
+#
+# Six bytes for six. No relocation, no size change, nothing else moves.
+#
+# Matched with enough context to be unique in the object -- the bare store
+# appears three times in mod_octopus.o and only one of them is this one.
+#
+NULLDEREF_PATCH = {
+    'mod_octopus.o': {
+        'context': bytes.fromhex('8b5510' '31c0' 'c70200000000' '8d65ec'),
+        'at':      5,      # offset of the store within the context
+        'expect':  bytes.fromhex('c70200000000'),
+        'replace': bytes.fromhex('85d2' '7402' '8902'),
+        'what':    'LL_SearchNode not-found path (NULL out)',
+    },
+}
+
+
+def patch_nullderef(path):
+    """Guard LL_SearchNode's unchecked store. See the note above."""
+    import os.path
+    spec = NULLDEREF_PATCH.get(os.path.basename(path))
+    if not spec:
+        return None
+    with open(path, 'r+b') as f:
+        blob = bytearray(f.read())
+        n = blob.count(spec['context'])
+        if n != 1:
+            # Louder than a silent skip: a vendor object that no longer matches
+            # means the patch is either unnecessary or being applied blind.
+            print(f"   ! {os.path.basename(path)}: expected 1 site for "
+                  f"{spec['what']}, found {n} -- NOT patched", file=sys.stderr)
+            return None
+        off = blob.find(spec['context']) + spec['at']
+        if bytes(blob[off:off + len(spec['expect'])]) != spec['expect']:
+            return None
+        blob[off:off + len(spec['replace'])] = spec['replace']
+        f.seek(0)
+        f.write(blob)
+    return spec['what']
+
+
 if __name__ == '__main__':
     if FPU_STUB + '_prefix' not in STUB_CODE:
         sys.exit(f"depriv.py: HSF_FPU_STUB={FPU_STUB!r} is not one of "
@@ -380,4 +451,7 @@ if __name__ == '__main__':
         g = patch_singleton(p)
         if g:
             print(f"   {p.split('/')[-1]:<20} de-singletoned {g} (per-instance V.32)")
+        d = patch_nullderef(p)
+        if d:
+            print(f"   {p.split('/')[-1]:<20} guarded {d}")
     print(f"   total: {total} privileged instruction(s) neutralised")
