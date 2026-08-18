@@ -18,6 +18,7 @@
 #include "modemlink.h"
 #include "exchange.h"
 #include "sipmode.h"
+#include "memguard.h"
 #include "probemode.h"
 
 /* Per-module init entry points, renamed by build.sh from init_module. */
@@ -226,6 +227,17 @@ int main(int argc, char **argv)
         hsf_run_task_queues();
         hsf_run_timers();
     }
+
+    /*
+     * Now that mod_octopus has run, guard the driver's cached MemMgr client
+     * handle. It has to be after module init -- the interface table does not
+     * exist before then -- and before anything tears a session down. See
+     * memguard.c: without it, ATH allocates against a client it has just
+     * unregistered and dies in the constructor of the result.
+     */
+    if (memguard_install() != 0)
+        printf("*** memguard: could not reach the MemMgr interface; "
+               "session teardown may crash (task #49)\n");
 
     printf("\n=== interface probe ===\n");
     void *cc = ComCtrlGetInterface();

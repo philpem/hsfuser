@@ -208,11 +208,12 @@ gcc $CFLAGS -c "$TOP/src/impair.c"  -o "$OBJ/impair.o"
 gcc $CFLAGS -c "$TOP/src/echo.c"      -o "$OBJ/echo.o"
 gcc $CFLAGS -c "$TOP/src/linemodel.c" -o "$OBJ/linemodel.o"
 gcc $CFLAGS -c "$TOP/src/drift.c"   -o "$OBJ/drift.o"
+gcc $CFLAGS -c "$TOP/src/memguard.c" -o "$OBJ/memguard.o"
 gcc $CFLAGS -c "$TOP/src/main.c"   -o "$OBJ/main.o"
 
 echo "== linking =="
 gcc -m32 -g -no-pie -o "$TOP/build/hsfuser" \
-    "$OBJ/main.o" "$OBJ/kstubs.o" "$OBJ/hwloop.o" "$OBJ/dbgscr_format.o" "$OBJ/pair.o" "$OBJ/pty.o" "$OBJ/link.o" "$OBJ/modemlink.o" "$OBJ/exchange.o" "$OBJ/sipmode.o" "$OBJ/probe.o" "$OBJ/chirp.o" "$OBJ/probemode.o" "$OBJ/wavio.o" "$OBJ/dmframe.o" "$OBJ/resample.o" "$OBJ/g711.o" "$OBJ/impair.o" "$OBJ/linemodel.o" "$OBJ/drift.o" "$OBJ/echo.o" \
+    "$OBJ/main.o" "$OBJ/kstubs.o" "$OBJ/hwloop.o" "$OBJ/dbgscr_format.o" "$OBJ/pair.o" "$OBJ/pty.o" "$OBJ/link.o" "$OBJ/modemlink.o" "$OBJ/exchange.o" "$OBJ/sipmode.o" "$OBJ/probe.o" "$OBJ/chirp.o" "$OBJ/probemode.o" "$OBJ/wavio.o" "$OBJ/dmframe.o" "$OBJ/resample.o" "$OBJ/g711.o" "$OBJ/impair.o" "$OBJ/linemodel.o" "$OBJ/drift.o" "$OBJ/echo.o" "$OBJ/memguard.o" \
     $(for m in $MODULES; do echo "$OBJ/$m.o"; done) \
     -Wl,--no-as-needed -lm -lpthread
 

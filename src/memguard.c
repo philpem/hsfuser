@@ -1,0 +1,94 @@
+/*
+ * memguard.c - stop the driver allocating against a client it has just
+ * unregistered.
+ *
+ * THE BUG. Every module caches "the" MemMgr client handle in a global,
+ * ghMemMgrClient, and operator new passes that cached handle to MemMgr_Alloc.
+ * Nothing clears the cache when the client is unregistered, so between a
+ * teardown and the next registration the global names a client that no longer
+ * exists. MemMgr_Alloc then cannot find it, returns NULL, GCC 2.x runs the
+ * constructor on NULL anyway, and the driver dies writing a vtable through it.
+ *
+ * OBSERVED, under gdb on a live ATH (task #49):
+ *
+ *     UNREGISTER client=0x9296810  ghMemMgrClient=0x9296810   <- the cached one
+ *     ...
+ *     MemMgr_Alloc:: failed, cann't find hMemClient in ClientsList
+ *
+ * This happens constantly in normal operation and is normally survivable,
+ * because a new session registers and refreshes the global before anything
+ * allocates. ATH is fatal because it unregisters and then IMMEDIATELY allocates
+ * -- AtKeyAbort takes the session back to idle, which restarts the ring
+ * detector, which news a CRingDetector.
+ *
+ * WHY THIS IS THE FIX AND NOT A WORKAROUND. MemMgr_Alloc already handles a zero
+ * handle: it falls back to the MemMgr's own default client, created in
+ * MemMgr_Init and never unregistered. Zero is a value the allocator is built to
+ * accept. So clearing the cache when it goes stale hands the driver a case it
+ * already knows how to serve, rather than a dangling one it does not.
+ *
+ * WHY IT IS DONE HERE RATHER THAN IN build.sh. The globals are COMMON symbols
+ * defined once per module and merged into one by our link -- objcopy
+ * --localize-symbols silently ignores COMMON, so the privatisation the build
+ * claims never applied to them. Splitting them back out is the tempting fix and
+ * it does not work: measured, at two scopes, it stops the modem training at all
+ * (build.sh records this beside PRIVATE_COMMON). The modules do not each set
+ * their own handle in practice. Interposing on the interface leaves the sharing
+ * alone and fixes the staleness, which is the part that actually bites.
+ */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "memguard.h"
+
+/*
+ * Slot 9 of the vendor's MemMgr interface table. Verified against the table's
+ * own contents rather than assumed: +0x20 RegisterClient, +0x24
+ * UnregisterClient, +0x28 Alloc, +0x2c Free -- and +0x28 agrees with the
+ * `call *0x28(%edx)` that operator new compiles to.
+ */
+#define MEMMGR_SLOT_UNREGISTER  9
+
+/* Exported by mod_octopus through its __ksymtab; returns &MemMgrInterface,
+ * which is itself local and so cannot be named directly. */
+extern void *MemMgrGetInterface(void);
+
+/* The cached handle, merged across every module by the link. */
+extern void *ghMemMgrClient;
+
+typedef int (*unregister_fn)(void *inst, void *client);
+
+static unregister_fn g_real_unregister;
+static unsigned long g_cleared;
+
+static int guarded_unregister(void *inst, void *client)
+{
+    /*
+     * Only when it is the cached one. Clearing unconditionally would throw away
+     * a handle that is still live and push every later allocation onto the
+     * default client for no reason.
+     */
+    if (client && client == ghMemMgrClient) {
+        ghMemMgrClient = NULL;
+        g_cleared++;
+    }
+    return g_real_unregister(inst, client);
+}
+
+int memguard_install(void)
+{
+    void **iface = (void **)MemMgrGetInterface();
+
+    if (!iface || !iface[MEMMGR_SLOT_UNREGISTER]) return -1;
+    if (g_real_unregister) return 0;               /* already installed */
+
+    g_real_unregister = (unregister_fn)iface[MEMMGR_SLOT_UNREGISTER];
+    iface[MEMMGR_SLOT_UNREGISTER] = (void *)guarded_unregister;
+    return 0;
+}
+
+unsigned long memguard_cleared(void)
+{
+    return g_cleared;
+}
