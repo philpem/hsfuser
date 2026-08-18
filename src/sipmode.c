@@ -248,6 +248,28 @@ static int service_dm_ctl(struct sipcall *c)
         printf("[sip] <- d-modem \"%s\"\n", msg);
         fflush(stdout);
 
+        if (strcmp(msg, "SU") == 0) {
+            /*
+             * The call has media. Pass it to the probe as a SIP_INFO frame on
+             * the AUDIO socket, because the probe is spawned without a control
+             * channel -- and its receive loop already ignores anything that is
+             * not DMF_TYPE_AUDIO, so this is invisible to every other reader.
+             *
+             * Without it the probe starts its stimulus at process start and
+             * throws the alignment marker away into a call that does not exist
+             * yet. Measured: both ends of a paired run reported "nothing
+             * recognisable came back" for exactly that reason.
+             */
+            if (c->probe_mode) {
+                uint8_t go[DMF_FRAME_BYTES];
+                dmf_make_sipinfo(go, "GO");
+                if (link_write_all(c->modem_audio, go, DMF_FRAME_BYTES) < 0) {
+                    c->last_err = "probe go (probe gone)"; return -1; }
+                printf("[sip] media up; releasing the probe stimulus\n");
+                fflush(stdout);
+            }
+            continue;
+        }
         if (strcmp(msg, "SR") == 0) {
             /*
              * Incoming call.

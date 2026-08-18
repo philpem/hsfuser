@@ -204,6 +204,117 @@ def parse_modem(out, capture):
     return r
 
 
+def probe_cfg_of(capture):
+    """Recover the stimulus geometry from what the probe printed at capture
+    time. conditions.txt records the environment, and the probe itself prints
+    the clock-section length, so the run is self-describing rather than
+    depending on the caller remembering what it set."""
+    bits = []
+    try:
+        log = open(os.path.join(capture, "call.log"), errors="replace").read()
+    except OSError:
+        return ""
+    m = re.search(r"clock section (\d+(?:\.\d+)?) s", log)
+    if m:
+        bits.append(f"PROBE_CLOCK_S={m.group(1)}")
+    try:
+        cond = open(os.path.join(capture, "conditions.txt")).read()
+        for k in ("PROBE_LEVEL", "PROBE_ECHO_TAPS"):
+            mm = re.search(rf"^{k}=(\S+)", cond, re.M)
+            if mm:
+                bits.append(f"{k}={mm.group(1)}")
+    except OSError:
+        pass
+    return " ".join(bits)
+
+
+RTCP_RX = re.compile(r"pkt loss=(\d+) \(([\d.]+)%\), discrd=(\d+) \([\d.]+%\), "
+                     r"dup=(\d+) \([\d.]+%\), reord=(\d+)")
+RTCP_JIT = re.compile(r"jitter\s+:\s+[\d.]+\s+([\d.]+)\s+([\d.]+)")
+RTCP_RTT = re.compile(r"RTT msec\s+:\s+[\d.]+\s+([\d.]+)\s+([\d.]+)")
+
+
+def parse_rtcp(capture):
+    """Loss, jitter and RTT from RTCP -- the authority for the PACKET layer.
+
+    The probe cannot be trusted for these in a PAIRED run and the report must
+    not pretend otherwise. It recovers frame sequence by matching content
+    against its deterministic stimulus; when the far end is sending the SAME
+    stimulus, and much of it is steady tone, that matching is ambiguous.
+    Measured on this bench: the probe reported 36.6% loss, 1206 reordered and
+    760 ms of jitter on a call where RTCP simultaneously reported loss=0, dup=0,
+    reord=0 and 0.41 ms. RTCP counts packets and does not care what is in them.
+    """
+    if not capture:
+        return {}
+    try:
+        log = open(os.path.join(capture, "call.log"), errors="replace").read()
+    except OSError:
+        return {}
+    out = {}
+    m = None
+    for m in RTCP_RX.finditer(log):      # the last block is the whole call
+        pass
+    if m:
+        out["rtcp_loss_pct"] = float(m.group(2))
+        out["rtcp_dup"] = int(m.group(4))
+        out["rtcp_reord"] = int(m.group(5))
+    j = None
+    for j in RTCP_JIT.finditer(log):
+        pass
+    if j:
+        out["rtcp_jitter_ms"] = float(j.group(1))
+        out["rtcp_jitter_max_ms"] = float(j.group(2))
+    r = None
+    for r in RTCP_RTT.finditer(log):
+        pass
+    if r:
+        out["rtt_ms"] = float(r.group(1))
+    return out
+
+
+PROBE_NUM = {
+    "codec":     re.compile(r"detected\s+G\.711 (\S+)"),
+    "level_db":  re.compile(r"level\s+([+-][\d.]+) dB against what was sent"),
+    "flat_db":   re.compile(r"worst departure\s+([+-][\d.]+) dB"),
+    "delay_ms":  re.compile(r"delay\s+[\d.]+ samples \(([\d.]+) ms\)"),
+    "clock_ppm": re.compile(r"offset\s+([+-][\d.]+) ppm"),
+    "echo_db":   re.compile(r"return loss\s+([+-][\d.]+) dB"),
+}
+PROBE_RESP = re.compile(r"^\s+(\d+) Hz\s+([+-][\d.]+)$", re.M)
+
+
+def parse_probe_text(capture):
+    """Pull the probe's report out of the call log.
+
+    The probe prints to stdout, which livecall.sh captures -- so the numbers are
+    in call.log whether or not a JSON file was asked for. Reading them here
+    means a run that forgot PROBE_JSON is still usable, which matters when the
+    call cannot be repeated.
+    """
+    if not capture:
+        return {}
+    try:
+        log = open(os.path.join(capture, "call.log"), errors="replace").read()
+    except OSError:
+        return {}
+    out = {}
+    for k, rx in PROBE_NUM.items():
+        m = rx.search(log)
+        if m:
+            v = m.group(1)
+            out[k] = v if k == "codec" else float(v)
+    resp = {int(f): float(d) for f, d in PROBE_RESP.findall(log)}
+    if resp:
+        out["resp_3400"] = resp.get(3400)
+        out["resp_worst"] = max(abs(v) for v in resp.values())
+    if "could not align" in log:
+        out["aligned"] = False
+    elif resp:
+        out["aligned"] = True
+    return out
+
+
 def parse_probe(capture):
     """The probe's own JSON report, which is why it emits one."""
     if not capture:
@@ -219,7 +330,12 @@ def parse_probe(capture):
     wav = os.path.join(capture, "audio.wav")
     if not os.path.exists(wav):
         return {}
-    rc, _ = sh(f"PROBE_JSON={js} ./build/hsfuser probe-file {wav} "
+    # The offline report must be given the SAME stimulus geometry the capture
+    # used, or it looks for sections that are not where it expects and reports
+    # nothing. probe.h's promise is that the offline report is identical to the
+    # live one, and that only holds if the configuration matches.
+    cfg = probe_cfg_of(capture)
+    rc, _ = sh(f"{cfg} PROBE_JSON={js} ./build/hsfuser probe-file {wav} "
                f"> {capture}/probe.txt 2>&1", timeout=180)
     if os.path.exists(js):
         try:
@@ -230,34 +346,33 @@ def parse_probe(capture):
 
 
 def chan_line(p):
-    """The CHAN_* that reproduces this path in impair.c. The whole point of
-    measuring a real path -- see probe.h."""
+    """The CHAN_* that reproduces this path in impair.c.
+
+    The whole point of measuring a real path -- see probe.h. Packet-layer terms
+    come from RTCP and audio-layer terms from the probe, because each is
+    authoritative for one and not the other.
+    """
     pr = p.probe
-    if not pr:
-        return "(no probe report -- nothing to reproduce)"
+    if not pr.get("aligned"):
+        return "(the probe did not align -- nothing measured to reproduce)"
     bits = ["HSF_WIRE=dmframe"]
-    snr = pr.get("snr_db")
-    if isinstance(snr, (int, float)):
-        bits.append(f"CHAN_SNR={snr:.0f}")
-    d = pr.get("delay_ms")
-    if isinstance(d, (int, float)):
-        bits.append(f"CHAN_DELAY_MS={d:.0f}")
-    j = pr.get("jitter_ms")
-    if isinstance(j, (int, float)) and j > 0:
-        bits.append(f"CHAN_JITTER_MS={j:.0f}")
-    loss = pr.get("loss")
-    if isinstance(loss, (int, float)) and loss > 0:
-        bits.append(f"CHAN_LOSS={loss:.4f}")
+    if isinstance(pr.get("delay_ms"), float):
+        bits.append(f"CHAN_DELAY_MS={pr['delay_ms']:.0f}")
+    if pr.get("rtcp_loss_pct"):
+        bits.append(f"CHAN_LOSS={pr['rtcp_loss_pct'] / 100.0:.4f}")
+    jm = pr.get("rtcp_jitter_max_ms")
+    if isinstance(jm, float) and jm >= 1.0:
+        bits.append(f"CHAN_JITTER_MS={jm:.0f}")
     ppm = pr.get("clock_ppm")
-    if isinstance(ppm, (int, float)) and abs(ppm) >= 1:
+    if isinstance(ppm, float) and abs(ppm) >= 1:
+        # SMOOTH, not DRIFT: two endpoints with their own crystals differ
+        # continuously, and section 5 measured that the same offset costs
+        # nothing resampled and breaks V.34 at 10 ppm slipped.
         bits.append(f"CHAN_SMOOTH_PPM={ppm:.0f}")
-    em = pr.get("echo_ms")
-    ed = pr.get("echo_db")
-    if isinstance(em, (int, float)) and isinstance(ed, (int, float)):
-        bits.append(f"CHAN_ECHO_MS={em:.0f} CHAN_ECHO_DB={ed:.0f}")
     if pr.get("codec"):
-        bits.append(f"HSF_COMPAND={pr['codec']}")
-    return " ".join(bits) if len(bits) > 1 else "(probe found nothing to model)"
+        bits.append("HSF_COMPAND=" +
+                    ("alaw" if "A" in pr["codec"] else "ulaw"))
+    return " ".join(bits)
 
 
 def fmt(v, unit="", nd=1):
@@ -271,41 +386,70 @@ def report(paths, out):
     w("# Bench path characterisation\n\n")
     w("Generated by `tools/characterise.py`. Each path is measured twice: once\n")
     w("with the line probe, whose answers are known, and once with the modem.\n")
-    w("The probe says what the path is; the modem result checks a prediction.\n\n")
+    w("The probe says what the path **is**; the modem result then checks a\n")
+    w("prediction rather than being an anecdote.\n\n")
     w("`+MRR` is `<transmit>, <receive>` and `CONNECT` reports the **receive**\n")
     w("rate — see §15 of channel-results.md.\n\n")
+    w("**This is not a trunk measurement.** Every path here is inside one PBX.\n")
+    w("The cross-operator trunk needs a destination outside the authorised\n")
+    w("list, so it is not covered — see the note at the end.\n\n")
 
     w("## Rates\n\n")
-    w("| path | ends | modulation | tx | rx | note |\n|---|---|---|---|---|---|\n")
+    w("| path | ends | modulation | tx | rx |\n|---|---|---|---|---|\n")
     for p in paths:
         m = p.modem
         w(f"| {p.label} ({p.number}) | {'paired' if p.paired else 'single-ended'} "
-          f"| {m.get('modulation','-')} | {m.get('tx','-')} | {m.get('rx','-')} "
-          f"| {p.note} |\n")
+          f"| {m.get('modulation','-')} | {m.get('tx','-')} | {m.get('rx','-')} |\n")
 
-    w("\n## What the probe measured\n\n")
-    w("| path | delay | jitter | loss | clock | SNR | echo | codec |\n")
-    w("|---|---|---|---|---|---|---|---|\n")
+    w("\n## The audio path, from the probe\n\n")
+    w("| path | codec | flat to 3400 Hz | worst departure | level | delay | clock |\n")
+    w("|---|---|---|---|---|---|---|\n")
     for p in paths:
         pr = p.probe
-        echo = "-"
-        if isinstance(pr.get("echo_ms"), (int, float)):
-            echo = f"{pr['echo_ms']:.0f} ms @ {fmt(pr.get('echo_db'),' dB',0)}"
-        w(f"| {p.label} | {fmt(pr.get('delay_ms'),' ms',0)} "
-          f"| {fmt(pr.get('jitter_ms'),' ms')} "
-          f"| {fmt(pr.get('loss'),'',4)} "
-          f"| {fmt(pr.get('clock_ppm'),' ppm',0)} "
-          f"| {fmt(pr.get('snr_db'),' dB',0)} | {echo} "
-          f"| {pr.get('codec','-')} |\n")
+        if not pr.get("aligned"):
+            w(f"| {p.label} | (probe did not align) | - | - | - | - | - |\n")
+            continue
+        w(f"| {p.label} | {pr.get('codec','-')} "
+          f"| {fmt(pr.get('resp_3400'),' dB',2)} "
+          f"| {fmt(pr.get('resp_worst'),' dB',2)} "
+          f"| {fmt(pr.get('level_db'),' dB',2)} "
+          f"| {fmt(pr.get('delay_ms'),' ms',0)} "
+          f"| {fmt(pr.get('clock_ppm'),' ppm',0)} |\n")
+
+    w("\n## The packet path, from RTCP\n\n")
+    w("The probe's own transport figures are **not** used here. It recovers\n")
+    w("frame sequence by matching content against its deterministic stimulus,\n")
+    w("and in a paired run the far end is sending the same stimulus — much of\n")
+    w("it steady tone — so the matching is ambiguous. Measured on this bench:\n")
+    w("the probe reported 36.6 % loss, 1206 reordered and 760 ms of jitter on a\n")
+    w("call where RTCP simultaneously reported 0, 0, 0 and 0.41 ms. RTCP counts\n")
+    w("packets and does not care what is in them.\n\n")
+    w("| path | loss | jitter (mean/max) | reordered | duplicated | RTT |\n")
+    w("|---|---|---|---|---|---|\n")
+    for p in paths:
+        pr = p.probe
+        w(f"| {p.label} | {fmt(pr.get('rtcp_loss_pct'),' %',2)} "
+          f"| {fmt(pr.get('rtcp_jitter_ms'),'',2)} / "
+          f"{fmt(pr.get('rtcp_jitter_max_ms'),' ms',2)} "
+          f"| {pr.get('rtcp_reord','-')} | {pr.get('rtcp_dup','-')} "
+          f"| {fmt(pr.get('rtt_ms'),' ms',2)} |\n")
 
     w("\n## Reproducing each path in the model\n\n")
     for p in paths:
-        w(f"**{p.label}**\n\n```sh\n{chan_line(p)} python3 tools/exchangetest.py\n```\n\n")
+        w(f"**{p.label}** — {p.note}\n\n```sh\n{chan_line(p)} \\\n")
+        w("    python3 tools/exchangetest.py\n```\n\n")
 
     w("## Captures\n\n")
     for p in paths:
-        w(f"- **{p.label}**: probe `{p.probe.get('capture','-')}`, "
-          f"modem `{p.modem.get('capture','-')}`\n")
+        w(f"- **{p.label}**: probe `{os.path.basename(str(p.probe.get('capture','-')))}`, "
+          f"modem `{os.path.basename(str(p.modem.get('capture','-')))}`\n")
+
+    w("\n## What is not here\n\n")
+    w("The **cross-operator trunk** — the path that actually leaves this\n")
+    w("building and the one #41 is named for. Reaching it means dialling a\n")
+    w("number outside the authorised set (`1901`, `1902`, `1903`, `4242`,\n")
+    w("`4343`), so this tool refuses it. The tool takes a destination and needs\n")
+    w("no changes to cover it; it needs authorisation.\n")
 
 
 def main():
@@ -342,11 +486,15 @@ def main():
         print(f"\n===== {p.label} ({p.number}) -- {p.note} =====")
 
         if not a.modem_only:
-            wav = f"/tmp/.char-{p.label}-probe.wav"
+            # A path per END. Both ends were handed the same name and wrote
+            # over each other, which cost nothing here only because the
+            # capture that matters is sipmode's own stereo TX/RX file.
+            wav = f"/tmp/.char-{p.label}-orig.wav"
+            answav = f"/tmp/.char-{p.label}-ans.wav"
             ans_ok = True
             if p.paired:
                 print("   starting the probe answerer (both ends ours)")
-                ans_ok = start_answerer(f"char-{p.label}-ans", a.secs + 60, wav)
+                ans_ok = start_answerer(f"char-{p.label}-ans", a.secs + 60, answav)
                 if not ans_ok:
                     print("   ! answerer did not register; skipping the probe")
             armed = arm(p.tty, a.secs + 30) if p.tty else None
@@ -357,6 +505,8 @@ def main():
                 place(p.number, f"char-{p.label}-probe", a.secs, wav)
                 cap = newest(f"char-{p.label}-probe")
                 p.probe = parse_probe(cap)
+                p.probe.update(parse_probe_text(cap))
+                p.probe.update(parse_rtcp(cap))
                 p.probe["capture"] = cap
                 print(f"   probe: { {k: v for k, v in p.probe.items() if k != 'capture'} }")
             disarm(armed)

@@ -435,6 +435,14 @@ static void on_call_media_state(pjsua_call_id call)
     pjsua_conf_connect(g_slot, ci.conf_slot);
     g_call = call;
     g_media_active = 1;
+    /*
+     * Tell the relay the call is UP. It had no way to know: SR announces an
+     * inbound ring and SH announces the end, but nothing announced the middle,
+     * so an OUTBOUND call being answered was invisible upstream. The line probe
+     * needs exactly that moment -- its stimulus opens with an alignment marker,
+     * and anything sent before media exists is discarded.
+     */
+    send_verb("SU");
     PJ_LOG(3, (THIS_FILE, "media active, bridged"));
 }
 

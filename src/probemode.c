@@ -205,6 +205,56 @@ int probemode_run(int audio_fd, const char *wavpath)
         return 1;
     }
 
+    /*
+     * WAIT FOR THE PATH TO BE LIVE BEFORE TRANSMITTING ANYTHING.
+     *
+     * The stimulus opens with a marker the analysis aligns on. Sending it
+     * before the call has media throws it away -- sipmode has nowhere to put it
+     * and hsfsip drains it -- and every later section then arrives unanchored.
+     * MEASURED: a paired probe where both ends started at process start reported
+     * "could not align: nothing recognisable came back" at BOTH ends, having
+     * lost 0.6 s and 2.8 s of stimulus respectively to the call setup.
+     *
+     * The first inbound frame is the trigger, and it needs no control channel:
+     * hsfsip writes one frame every 20 ms once the call is bridged, INCLUDING
+     * silence, so a frame arrives whether or not the far end is transmitting.
+     * That also means two probes facing each other cannot deadlock waiting for
+     * one another -- neither is waiting on the other's stimulus, only on the
+     * path itself.
+     */
+    {
+        const char *wv = getenv("PROBE_WAIT_S");
+        double waited = 0.0, limit = 1000.0 * (wv ? atof(wv) : 90.0);
+        struct pollfd pw = { .fd = audio_fd, .events = POLLIN };
+        struct dmf_stream gst;
+        int go = 0;
+
+        memset(&gst, 0, sizeof(gst));
+        while (waited < limit && !go) {
+            uint8_t in[8][DMF_FRAME_BYTES];
+            int k, nf;
+            if (poll(&pw, 1, 100) <= 0) { waited += 100.0; continue; }
+            nf = dmf_stream_read(audio_fd, &gst, in, 8);
+            if (nf < 0) break;
+            /* Anything that is not audio is the relay talking to us, and the
+             * only thing it says here is "the call is up". Frames that arrive
+             * before it are pre-call and deliberately dropped. */
+            for (k = 0; k < nf; k++)
+                if (dmf_frame_type(in[k]) != DMF_TYPE_AUDIO) go = 1;
+        }
+        if (!go) waited = limit;
+        if (waited >= limit) {
+            fprintf(stderr, "[probe] no audio arrived in %.0f s; the path never "
+                            "came up, so there is nothing to characterise\n",
+                    limit / 1000.0);
+            if (rec) wav_close(&w);
+            return 1;
+        }
+        printf("[probe] path is live after %.1f s; starting the stimulus\n",
+               waited / 1000.0);
+        fflush(stdout);
+    }
+
     t0 = now_ms();
     {
         struct timespec next;
