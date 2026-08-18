@@ -56,8 +56,27 @@
  * The obvious fix -- have the relay ask the modem to hang up, and issue ATH --
  * CRASHES THE DRIVER. Measured with no network in the path at all: SR, MA, SH,
  * ATH, and the modem child dies with SIGSEGV. So the line is released by
- * restarting the modem child instead; see sipmode.c. Do not reintroduce an ATH
- * path without establishing why the vendor code faults on it.
+ * restarting the modem child instead; see sipmode.c.
+ *
+ * WHERE it faults says what is missing. Three reproductions all fault on a NULL
+ * WRITE (`segfault at 0`, error 6) inside the vendor OSAL:
+ *
+ *     Osatoi +0x3          (fsks/v34/v90/... -- every module carries a copy)
+ *     LL_DestroyNode +0x5  (mod_octopus, the linked-list manager)
+ *     PlaceInt +0x87
+ *
+ * All three are VENDOR code, not our stubs, so the fault is the vendor OSAL
+ * being handed state we never set up -- almost certainly around allocation and
+ * object teardown. ATH is the first thing that has ever asked this driver to
+ * tear a session DOWN: every call until now ended by killing the process, so
+ * the destroy paths have never run. The driver has been reporting allocator
+ * inconsistency all along ("MemMgr_Free - failed to find pMem in AllocList"),
+ * which is consistent with a list that only faults once something walks it.
+ *
+ * So this is very likely a gap in our OSAL/HAL emulation rather than a vendor
+ * bug -- kstubs.c maps kmalloc/kfree straight onto malloc/free and models
+ * nothing the vendor MemMgr expects of them. Worth fixing properly, because
+ * teardown is also what a long-running answerer needs. See task #49.
  */
 
 /* Read/write exactly n bytes, restarting on partial transfers and EINTR.
