@@ -138,6 +138,11 @@ for m in $MODULES; do
     #
     #   all twelve            no train
     #   the three gh*Client   no train
+    #   ghMemMgrClient alone  no train  (re-measured on an idle machine, and
+    #                                    with the per-module symbols verified
+    #                                    correct: seven separate BSS objects,
+    #                                    one store each, all 279 loads resolving
+    #                                    to the storing module's own copy)
     #
     # So the modules do NOT each register their own client here, whatever the
     # 2.2 loader did: one of them registers and the rest reach it through the

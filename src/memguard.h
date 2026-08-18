@@ -8,8 +8,13 @@
  * place. Call once, AFTER the modules have initialised -- the interface table
  * does not exist until mod_octopus has run.
  *
- * Returns 0 on success, -1 if the interface could not be reached.
+ * Returns 0 on success, or one of the codes below. They are distinguished
+ * because they mean opposite things: NO_CACHE is a deliberate build
+ * configuration, NO_IFACE is something being wrong.
  */
+#define MEMGUARD_NO_IFACE  (-1)   /* the MemMgr interface was not reachable  */
+#define MEMGUARD_NO_CACHE  (-2)   /* build.sh split the globals per module   */
+
 int memguard_install(void);
 
 /* How many times a stale cache was cleared. Zero on a run that never tore a

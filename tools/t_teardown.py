@@ -33,6 +33,18 @@ BIN = os.path.join(HERE, os.pardir, "build", "hsfuser")
 RUNGS = ["idle", "offhook", "trained", "lost"]
 
 
+def kill_group(proc):
+    """Kill the exchange AND its modem children."""
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        proc.kill()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def drain(fd, timeout=0.3):
     out = b""
     end = time.time() + timeout
@@ -61,8 +73,11 @@ def how_it_died(proc):
 
 def start_exchange():
     """Two modems, their own processes, training over the channel."""
+    # Own process group: proc.kill() would leave the two modem children
+    # spinning a core each. See the same note in exchangetest.py.
     proc = subprocess.Popen([BIN, "exchange", "0"], stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, text=True)
+                            stderr=subprocess.DEVNULL, text=True,
+                            start_new_session=True)
     ptys = {}
     end = time.time() + 40
     while time.time() < end and len(ptys) < 2:
@@ -73,7 +88,7 @@ def start_exchange():
         if m:
             ptys[m.group(1)] = m.group(2)
     if len(ptys) < 2:
-        proc.kill()
+        kill_group(proc)
         raise RuntimeError(f"found {len(ptys)} PTYs, expected 2")
     return proc, ptys
 
@@ -130,7 +145,7 @@ def rung_trained(trainwait=90):
     proc, ptys = start_exchange()
     a, b, ok = _trained(proc, ptys, trainwait)
     if not ok:
-        proc.kill()
+        kill_group(proc)
         return proc, "NO TRAIN (inconclusive)"
     time.sleep(2.0)
     os.write(b, b"ATH\r")
@@ -144,7 +159,7 @@ def rung_lost(trainwait=90):
     proc, ptys = start_exchange()
     a, b, ok = _trained(proc, ptys, trainwait)
     if not ok:
-        proc.kill()
+        kill_group(proc)
         return proc, "NO TRAIN (inconclusive)"
     time.sleep(2.0)
     os.write(a, b"ATH\r")                      # far end goes away
@@ -166,17 +181,12 @@ def main():
         proc, died = fn()
         if died is None:
             print(f"  {name:9s} SURVIVED")
-            proc.send_signal(signal.SIGTERM)
-            time.sleep(0.5)
-            proc.kill()
+            kill_group(proc)
         else:
             print(f"  {name:9s} DIED: {died}")
             if "signal" in died:
                 worst = 1
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        kill_group(proc)
     return worst
 
 

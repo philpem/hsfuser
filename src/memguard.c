@@ -54,8 +54,17 @@
  * which is itself local and so cannot be named directly. */
 extern void *MemMgrGetInterface(void);
 
-/* The cached handle, merged across every module by the link. */
-extern void *ghMemMgrClient;
+/*
+ * The cached handle, merged across every module by the link.
+ *
+ * WEAK on purpose. build.sh's PRIVATE_COMMON can rename this per module, which
+ * is the other candidate fix for the same bug; if anyone turns that on, the
+ * merged symbol stops existing and a strong reference would fail the LINK. The
+ * two approaches are mutually exclusive, and the honest way to express that is
+ * to notice at run time and say so, rather than to break the build of a
+ * configuration someone deliberately selected.
+ */
+extern void *ghMemMgrClient __attribute__((weak));
 
 typedef int (*unregister_fn)(void *inst, void *client);
 
@@ -80,7 +89,10 @@ int memguard_install(void)
 {
     void **iface = (void **)MemMgrGetInterface();
 
-    if (!iface || !iface[MEMMGR_SLOT_UNREGISTER]) return -1;
+    /* Renamed per module by PRIVATE_COMMON: there is no shared cache to guard,
+     * and whatever protects that build is not this. */
+    if (&ghMemMgrClient == NULL) return MEMGUARD_NO_CACHE;
+    if (!iface || !iface[MEMMGR_SLOT_UNREGISTER]) return MEMGUARD_NO_IFACE;
     if (g_real_unregister) return 0;               /* already installed */
 
     g_real_unregister = (unregister_fn)iface[MEMMGR_SLOT_UNREGISTER];

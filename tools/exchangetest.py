@@ -12,6 +12,7 @@ would otherwise look identical to a working link.
 """
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -37,9 +38,30 @@ def drain(fd, timeout=0.3):
     return out
 
 
+def kill_group(proc):
+    """Kill the exchange AND its modem children. See the note in main()."""
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        proc.kill()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def main():
+    # Own process GROUP, so the modem children die with the exchange.
+    #
+    # proc.kill() reaches only the exchange itself; its two modem children
+    # survive and keep spinning a core each on the driver's real-time loop.
+    # Found the hard way -- a pair leaked from a timed-out run sat at 99% CPU
+    # for nearly eight hours and quietly loaded the machine for every
+    # measurement taken after it, which is precisely the condition this bench
+    # cannot tolerate.
     proc = subprocess.Popen([BIN, "exchange", "0"], stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, text=True)
+                            stderr=subprocess.DEVNULL, text=True,
+                            start_new_session=True)
 
     ptys = {}
     end = time.time() + 40
@@ -59,7 +81,7 @@ def main():
             ptys[m.group(1)] = m.group(2)
     if len(ptys) < 2:
         print(f"FAIL: found {len(ptys)} PTYs, expected 2")
-        proc.kill()
+        kill_group(proc)
         return 1
     print(f"originate on {ptys['originate']}, answer on {ptys['answer']}")
 
@@ -146,8 +168,7 @@ def main():
     finally:
         os.close(a)
         os.close(b)
-        proc.kill()
-        proc.wait()
+        kill_group(proc)
     return rc
 
 

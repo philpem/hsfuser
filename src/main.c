@@ -235,9 +235,19 @@ int main(int argc, char **argv)
      * memguard.c: without it, ATH allocates against a client it has just
      * unregistered and dies in the constructor of the result.
      */
-    if (memguard_install() != 0)
+    switch (memguard_install()) {
+    case 0:
+        break;
+    case MEMGUARD_NO_CACHE:
+        printf("*** memguard: the MemMgr client globals are split per module "
+               "(build.sh PRIVATE_COMMON), so there is no shared cache to "
+               "guard\n");
+        break;
+    default:
         printf("*** memguard: could not reach the MemMgr interface; "
                "session teardown may crash (task #49)\n");
+        break;
+    }
 
     printf("\n=== interface probe ===\n");
     void *cc = ComCtrlGetInterface();

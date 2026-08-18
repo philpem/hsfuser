@@ -78,6 +78,16 @@ static int drain_frames(struct peer *p, uint8_t out[][DMF_FRAME_BYTES], int maxn
 }
 
 /* Count RING lines the relay sent to the "modem" over a span of virtual time. */
+/* Did the relay send this CTL message to the modem? Drains everything queued. */
+static int saw_ctl(int fd, const char *want)
+{
+    char msg[64];
+    int n = 0;
+    while (link_poll_ctl(fd, msg, sizeof(msg)))
+        if (strcmp(msg, want) == 0) n++;
+    return n;
+}
+
 static int count_rings(int fd)
 {
     char msg[64];
@@ -512,7 +522,7 @@ int main(void)
     {
         struct rig r;
         uint8_t sr[DMF_FRAME_BYTES], sh[DMF_FRAME_BYTES];
-        int call, ok_ma = 1, ok_ring = 1, ok_state = 1;
+        int call, ok_ma = 1, ok_ring = 1, ok_state = 1, ok_restart = 1;
 
         dmf_make_sipinfo(sr, "SR");
         dmf_make_sipinfo(sh, "SH");
@@ -538,28 +548,26 @@ int main(void)
                   n == 1 && strcmp(verbs[0], "MA") == 0, buf);
 
             /*
-             * Far end hangs up. The relay cannot simply tell the modem to hang
-             * up -- ATH segfaults the driver (see link.h) -- so it asks for the
-             * child to be REPLACED, and the run loop does that. Here we play
-             * the run loop: assert the request, then rebind to a fresh pair.
+             * Far end hangs up. Losing carrier does NOT put the modem back on
+             * hook -- on a real line replacing the handset is the human's job
+             * and on SIP nobody does it -- so the relay has to release the line
+             * itself, with HANGUP (an ATH at the modem child). That used to
+             * crash the driver, which is why this once asserted a request to
+             * REPLACE the child instead; src/memguard.c is what made releasing
+             * it possible. Here we play the modem: assert the release, then
+             * report the on-hook that a real modem would.
              */
             link_write_all(r.dm_ctl.fd, sh, DMF_FRAME_BYTES);
             rig_run(&r, &clk, 20);
-            snprintf(buf, sizeof(buf), "(call %d: want_restart=%d)",
-                     call, r.c.want_restart);
-            check("the far end going away asks for a fresh modem child",
-                  r.c.want_restart, buf);
+            int rel = saw_ctl(r.mod_ctl, LINK_MSG_HANGUP);
+            snprintf(buf, sizeof(buf), "(call %d: %d HANGUP, want_restart=%d)",
+                     call, rel, r.c.want_restart);
+            if (rel != 1 || r.c.want_restart) ok_restart = 0;
+            check("the far end going away releases the line, not the child",
+                  rel == 1 && !r.c.want_restart, buf);
 
-            /* The run loop's half: new child, new sockets, rebind. */
-            {
-                int na_us, na_them, nc_us, nc_them;
-                close(r.mod_audio); close(r.mod_ctl);
-                make_pair(&na_them, &na_us);
-                make_pair(&nc_them, &nc_us);
-                r.mod_audio = na_us;
-                r.mod_ctl   = nc_us;
-                sip_rebind_modem(&r.c, na_them, nc_them);
-            }
+            /* The modem's half: it obeys the ATH and reports on-hook. */
+            link_send_ctl(r.mod_ctl, "ONHOOK");
             rig_run(&r, &clk, 5);
             drain_verbs(&r.dm_ctl, verbs, 16);
 
@@ -567,25 +575,27 @@ int main(void)
              * Every field the next call keys off must be back where it started.
              * ring_pending especially: an SR arriving while it is still set
              * from the previous call is silently dropped.
+             *
+             * offhook is 0 here, not -1. The -1 is "we have never heard from
+             * this child"; the same child has now told us it is on hook, and
+             * that is a stronger statement than not knowing.
              */
             if (r.c.ring_pending || r.c.call_up || r.c.remote_hung ||
-                r.c.offhook != -1 || r.c.dt_active)
+                r.c.offhook != 0 || r.c.dt_active)
                 ok_state = 0;
             snprintf(buf, sizeof(buf),
                      "(call %d: ring_pending=%d call_up=%d remote_hung=%d "
                      "offhook=%d dt=%d)", call, r.c.ring_pending, r.c.call_up,
                      r.c.remote_hung, r.c.offhook, r.c.dt_active);
-            /* offhook is -1, not 0: a fresh child has not reported its hook
-             * state yet, and pretending we know it is how a stray MH0 gets sent
-             * before any call exists. */
             check("state returns to idle after the call",
                   !r.c.ring_pending && !r.c.call_up && !r.c.remote_hung &&
-                  r.c.offhook == -1 && !r.c.dt_active, buf);
+                  r.c.offhook == 0 && !r.c.dt_active, buf);
         }
 
         check("three consecutive calls all answered", ok_ma, "");
         check("three consecutive calls all rang", ok_ring, "");
         check("state is reusable across all three", ok_state, "");
+        check("and the line is released each time, on one child", ok_restart, "");
     }
 
     printf("\n%s\n", fail ? "FAILED" : "all checks passed");
