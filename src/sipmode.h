@@ -57,6 +57,7 @@ struct sipcall {
     unsigned long frames_to_dm, frames_to_modem;
     unsigned long verbs_sent;
     unsigned long dials;      /* outbound MD attempts this process             */
+    unsigned long spurious_offhook; /* off-hook with nothing ringing (answer mode) */
 
     /*
      * RECORDING. A live call is the only place some of these measurements can

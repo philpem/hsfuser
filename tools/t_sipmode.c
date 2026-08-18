@@ -598,6 +598,45 @@ int main(void)
         check("and the line is released each time, on one child", ok_restart, "");
     }
 
+    /* ------------------------------------------------------------------
+     * 9. AN ANSWERER NEVER ORIGINATES.
+     *
+     * Not a hypothetical. Releasing the line with ATH re-arms the ring
+     * detector, a ring still in flight from the cadence got auto-answered, and
+     * the relay read that off-hook as an outbound call -- it dialled the
+     * literal string "answer" as a destination, LIVE, on a bench whose PBX
+     * reaches the PSTN. It failed on an unsupported transport rather than
+     * reaching anyone, and the dial cap would not have stopped it: each
+     * spurious answer is attempt 1 of a fresh count.
+     * ------------------------------------------------------------------ */
+    printf("\n9. AN ANSWERER NEVER ORIGINATES\n");
+    {
+        struct rig r;
+        rig_init(&r, "answer", 1);              /* answer_mode = 1 */
+        clk = 0;
+        drain_verbs(&r.dm_ctl, verbs, 16);
+
+        /* Off-hook with nothing ringing at us -- the spurious answer. */
+        link_send_ctl(r.mod_ctl, "OFFHOOK");
+        rig_run(&r, &clk, 10);
+
+        int n = drain_verbs(&r.dm_ctl, verbs, 16);
+        int dialled = 0;
+        for (int i = 0; i < n; i++)
+            if (strncmp(verbs[i], "MD", 2) == 0) dialled = 1;
+        snprintf(buf, sizeof(buf), "(%d verbs, %.12s, dials=%lu)",
+                 n, n ? verbs[0] : "-", r.c.dials);
+        check("a spurious off-hook does not place a call",
+              !dialled && r.c.dials == 0, buf);
+
+        /* And the line is released, so the next real ring can be answered. */
+        int rel = saw_ctl(r.mod_ctl, LINK_MSG_HANGUP);
+        snprintf(buf, sizeof(buf), "(%d HANGUP, spurious=%lu)",
+                 rel, r.c.spurious_offhook);
+        check("and the line is released instead",
+              rel == 1 && r.c.spurious_offhook == 1, buf);
+    }
+
     printf("\n%s\n", fail ? "FAILED" : "all checks passed");
     return fail;
 }

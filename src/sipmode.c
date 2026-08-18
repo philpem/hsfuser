@@ -131,6 +131,31 @@ static int on_modem_offhook(struct sipcall *c)
     }
 
     /*
+     * AN ANSWERER NEVER ORIGINATES.
+     *
+     * Reaching here means the modem went off-hook with no call ringing at us.
+     * In answer mode that is not an outbound call, it is a spurious answer --
+     * and MEASURED live: releasing the line with ATH re-arms the ring detector,
+     * a ring still in flight from the cadence gets auto-answered, and this path
+     * then dialled the literal string "answer" as a destination.
+     *
+     * It failed on an unsupported transport rather than reaching anyone, but a
+     * bench whose PBX reaches the PSTN must not have a route from "the modem
+     * twitched" to "place a call" at all. The dial cap would not have helped:
+     * each spurious answer is attempt 1 of a fresh count.
+     *
+     * So: say what happened and release the line again, which is what the modem
+     * would eventually do itself after its no-carrier timeout, only sooner.
+     */
+    if (c->answer_mode) {
+        printf("[sip] modem off-hook with nothing ringing; releasing "
+               "(an answerer never dials)\n");
+        fflush(stdout);
+        c->spurious_offhook++;
+        return link_send_ctl(c->modem_ctl, LINK_MSG_HANGUP) < 0 ? -1 : 0;
+    }
+
+    /*
      * Outbound. The digits the modem dialled are irrelevant -- they went into a
      * loopback, not a network -- so the number that matters is the one we were
      * started with. MD places the call, MH1 then tells d-modem the line is off
