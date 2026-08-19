@@ -263,7 +263,11 @@ void modemlink_service(void)
 {
     if (g_dead || g_noctl) return;
 
-    if (g_mode == MODEMLINK_DMFRAME) {
+    /* hsfshim.py uses dmframe audio but its own line-oriented local control
+     * socket to model a real ring cadence.  Direct slmodemd exec uses framed
+     * SIP_INFO on both fds.  Keep the distinction explicit: inferring it from
+     * the first bytes would race the first ring and lose auto-answer. */
+    if (g_mode == MODEMLINK_DMFRAME && !getenv("HSF_RAWCTL")) {
         int off = hwloop_is_offhook(0);
 
         if (off != g_offhook) {
