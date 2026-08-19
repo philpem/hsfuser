@@ -28,11 +28,13 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <math.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "hwloop.h"
@@ -47,6 +49,9 @@ static int g_dead;
 static int g_mode = MODEMLINK_RAW;
 /* HSF_NOCTL: peer's control channel speaks a format we do not, so ignore it. */
 static int g_noctl;
+static int g_originator;
+static int g_dialled;
+static double g_dial_phase[2];
 
 static struct dmframe g_dm;
 /* Partial-frame accumulator: a stream socket may split a 324-byte frame, and
@@ -61,6 +66,27 @@ int modemlink_answer_req;   /* ANSWER seen; main.c issues the ATA */
 int modemlink_hangup_req;   /* HANGUP seen; main.c issues the ATH */
 unsigned long modemlink_tx_nz, modemlink_rx_nz;
 unsigned long modemlink_frames_in, modemlink_frames_out;
+
+/* The direct Smart Link adapter is an exchange as well as a wire converter:
+ * the HSF dialler refuses to send its digits into silence. Its native
+ * exchange supplies 350 + 440 Hz from off-hook until the first transmit
+ * block; provide the identical local condition here, then get out of the
+ * way before modem audio begins. */
+static void dmf_dialtone(int16_t *rx, unsigned n)
+{
+    const double s1 = 2.0 * M_PI * 350.0 / 16000.0;
+    const double s2 = 2.0 * M_PI * 440.0 / 16000.0;
+    unsigned i;
+
+    for (i = 0; i < n; i++) {
+        double v = 5000.0 * (sin(g_dial_phase[0]) + sin(g_dial_phase[1]));
+        rx[i] = (int16_t)v;
+        g_dial_phase[0] += s1;
+        g_dial_phase[1] += s2;
+        if (g_dial_phase[0] > 2.0 * M_PI) g_dial_phase[0] -= 2.0 * M_PI;
+        if (g_dial_phase[1] > 2.0 * M_PI) g_dial_phase[1] -= 2.0 * M_PI;
+    }
+}
 
 /* Drain whatever complete frames are available, without blocking. */
 static void read_frames(void)
@@ -87,6 +113,74 @@ static void read_frames(void)
     }
 }
 
+/* The Smart Link exec interface's second fd is a SOCK_DGRAM transport of
+ * socket_frame/SIP_INFO packets, not our normal newline-delimited control
+ * protocol.  Keep this translation here, beside the audio-frame adapter: the
+ * modem side must see an ordinary ring/answer request, while slmodemd must see
+ * the two SIP verbs it actually implements. */
+static int dmf_send_sipinfo(const char *msg)
+{
+    uint8_t fr[DMF_FRAME_BYTES];
+    ssize_t n;
+
+    dmf_make_sipinfo(fr, msg);
+    do {
+        n = send(g_ctl_fd, fr, sizeof(fr), MSG_NOSIGNAL);
+    } while (n < 0 && errno == EINTR);
+    return n == (ssize_t)sizeof(fr) ? 0 : -1;
+}
+
+static void dmf_read_sipinfo(void)
+{
+    for (;;) {
+        struct pollfd p = { .fd = g_ctl_fd, .events = POLLIN };
+        uint8_t fr[DMF_FRAME_BYTES];
+        char msg[DMF_SIP_INFO_MAX + 1];
+        ssize_t n;
+
+        if (poll(&p, 1, 0) <= 0 || !(p.revents & POLLIN)) return;
+        do {
+            n = recv(g_ctl_fd, fr, sizeof(fr), 0);
+        } while (n < 0 && errno == EINTR);
+        if (n <= 0) {
+            if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+                g_dead = 1;
+            return;
+        }
+        if (n != (ssize_t)sizeof(fr)
+            || !dmf_get_sipinfo(fr, msg, sizeof(msg)))
+            continue;
+        if (getenv("HSF_CTLDBG"))
+            fprintf(stderr, "[modemlink] sip <- \"%s\"\n", msg);
+
+        /* slmodemd -> hsfuser: MD means an outgoing Smart Link call has
+         * arrived.  Avoid an artificial 3-4 s ring-detector cadence: this is
+         * the SIP call notification, so main.c can issue exactly one ATA. */
+        if (strncmp(msg, "MD", 2) == 0) {
+            modemlink_rings++;
+            /* ATA still passes through the driver's line-state machinery.
+             * Present one ring edge as well as the immediate answer request;
+             * otherwise the HSF AT parser acknowledges ATA but never seizes
+             * the simulated line. */
+            hwloop_send_ring(0);
+            modemlink_answer_req = 1;
+        } else if (strcmp(msg, "SH") == 0) {
+            modemlink_hangup_req = 1;
+        } else if (strcmp(msg, "MH0") == 0) {
+            /* socket_start always announces the parent's initial on-hook
+             * state. It is state publication, not a hangup request; acting
+             * on it here injects ATH before our seven-command AT setup has
+             * completed. Once this modem has seized the line, a later MH0 is
+             * the real remote release and must still propagate. */
+            if (g_offhook > 0)
+                modemlink_hangup_req = 1;
+        }
+        /* MA acknowledges the other direction's answer.  The HSF driver has
+         * already dialled and carries audio independently, so it needs no
+         * synthetic local AT command here. */
+    }
+}
+
 static void transport(void *ctx, int idx, const uint16_t *txu, uint16_t *rxu,
                       unsigned n)
 {
@@ -110,6 +204,7 @@ static void transport(void *ctx, int idx, const uint16_t *txu, uint16_t *rxu,
         }
     } else {
         uint8_t fr[DMF_FRAME_BYTES];
+        unsigned tx_nonzero = 0;
 
         dmf_push_block(&g_dm, tx, (int)n);
         while (dmf_take_frame(&g_dm, fr)) {
@@ -123,6 +218,19 @@ static void transport(void *ctx, int idx, const uint16_t *txu, uint16_t *rxu,
         read_frames();
 
         dmf_pull_block(&g_dm, rx, (int)n);
+
+        for (unsigned i = 0; i < n; i++)
+            if (tx[i]) tx_nonzero++;
+        if (g_originator && hwloop_is_offhook(0) && !g_dialled) {
+            if (tx_nonzero)
+                g_dialled = 1;
+            else
+                dmf_dialtone(rx, n);
+        }
+        if (!hwloop_is_offhook(0)) {
+            g_dialled = 0;
+            g_dial_phase[0] = g_dial_phase[1] = 0.0;
+        }
     }
 
     for (unsigned i = 0; i < n; i++) {
@@ -140,6 +248,10 @@ void modemlink_init(int audio_fd, int ctl_fd, int mode)
     g_dead     = 0;
     g_part_n   = 0;
     g_noctl    = getenv("HSF_NOCTL") ? 1 : 0;
+    g_originator = getenv("HSF_ROLE")
+                && strcmp(getenv("HSF_ROLE"), "originate") == 0;
+    g_dialled = 0;
+    g_dial_phase[0] = g_dial_phase[1] = 0.0;
     dmf_init(&g_dm);
     hwloop_set_transport(transport, NULL);
 }
@@ -150,6 +262,20 @@ int modemlink_self_paced(void) { return g_mode == MODEMLINK_DMFRAME; }
 void modemlink_service(void)
 {
     if (g_dead || g_noctl) return;
+
+    if (g_mode == MODEMLINK_DMFRAME) {
+        int off = hwloop_is_offhook(0);
+
+        if (off != g_offhook) {
+            g_offhook = off;
+            /* These are the only child->parent verbs modem_main.c consumes:
+             * SR presents an incoming call; SH releases it. */
+            if (dmf_send_sipinfo(off ? "SR" : "SH") < 0)
+                g_dead = 1;
+        }
+        dmf_read_sipinfo();
+        return;
+    }
 
     /* Report hook transitions: the exchange decides dial tone / ring / connect
      * from them, so it cannot infer them from the audio alone. */

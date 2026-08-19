@@ -9,14 +9,13 @@
 #
 # hsfuser wants:  modem <audio_fd> <ctl_fd> <role> [dmframe]
 #
-# The control fd is deliberately NOT wired through. slmodemd sends 324-byte
-# socket_frames of type SIP_INFO on it, whereas our control channel speaks
-# newline-terminated text -- so passing it would just feed each side noise.
-# HSF_NOCTL makes the modem ignore it, and the call is driven with ATA/ATD from
-# the DTE instead. Wiring a proper SIP_INFO codec is a separate job.
+# The control fd carries 324-byte SIP_INFO socket frames. modemlink.c translates
+# their MD/MA/SR/SH call-control verbs to and from hsfuser's local state, so it
+# is intentionally live; setting HSF_NOCTL would prevent either endpoint from
+# entering the transmit state.
 #
 # HSF_ROLE selects originate/answer; default answer, since slmodemd is usually
 # the one being told to dial.
 set -e
 HSFUSER="${HSFUSER:-$(dirname "$0")/../build/hsfuser}"
-exec env HSF_NOCTL=1 "$HSFUSER" modem "$2" "$3" "${HSF_ROLE:-answer}" dmframe
+exec "$HSFUSER" modem "$2" "$3" "${HSF_ROLE:-answer}" dmframe
