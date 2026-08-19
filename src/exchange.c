@@ -36,6 +36,7 @@
 #include "linemodel.h"
 #include "echo.h"
 #include "drift.h"
+#include "vbt/profile.h"
 #include "exchange.h"
 
 #define NLINES 2
@@ -136,6 +137,7 @@ static struct linemodel *lmod[NLINES];
  * like is the question that decides whether V.34 can cross it.
  */
 static struct drift *dr[NLINES];
+static struct vbt_path *pstn_path[NLINES];
 
 /*
  * Echo is per-LINE, not per-direction, because it is a line's own transmit
@@ -271,6 +273,8 @@ static int fr_drain(int fd, struct fr_state *st,
 static int exchange_run_frames(void)
 {
     struct fr_state st[NLINES];
+    const struct vbt_profile *selected_profile =
+        vbt_profile_find(getenv("VBT_PROFILE"));
     memset(st, 0, sizeof(st));
 
     struct timespec t0, now;
@@ -279,6 +283,14 @@ static int exchange_run_frames(void)
     unsigned long frames = 0;
 
     for (int i = 0; i < NLINES; i++) {
+        if (selected_profile) {
+            pstn_path[i] = calloc(1, sizeof(*pstn_path[i]));
+            if (!pstn_path[i]) { fprintf(stderr, "[exchange] out of memory\n"); return 1; }
+            vbt_path_init(pstn_path[i], selected_profile, DMF_RATE_8K);
+            if (i == 0)
+                printf("[exchange] PSTN profile: %s (ETSI loops + A-law)\n",
+                       selected_profile->name);
+        }
         /* Heap: the delay/jitter ring makes this ~64 KB, too big for stack. */
         imp[i] = calloc(1, sizeof(struct impair));
         if (!imp[i]) { fprintf(stderr, "[exchange] out of memory\n"); return 1; }
@@ -426,7 +438,9 @@ static int exchange_run_frames(void)
                     /* Skip entirely when nothing is configured: the model
                      * always runs the delay/jitter ring, so leaving it in the
                      * path costs latency even with every impairment off. */
-                    if (lmod[peer])
+                    if (pstn_path[peer])
+                        vbt_path_process(pstn_path[peer], rxp, DMF_FRAME_8K);
+                    else if (lmod[peer])
                         linemodel_process(lmod[peer], rxp, DMF_FRAME_8K);
                     if (dr[peer]) {
                         drift_push(dr[peer], rxp, DMF_FRAME_8K);
@@ -434,7 +448,7 @@ static int exchange_run_frames(void)
                     }
                     if (impair_active(imp[peer]))
                         impair_process(imp[peer], rxp, DMF_FRAME_8K);
-                    if (compand)
+                    if (compand && !pstn_path[peer])
                         g711_roundtrip(rxp, DMF_FRAME_8K, compand);
                     /*
                      * Echo last, so it is a reflection of what actually went

@@ -204,7 +204,7 @@ echo "== neutralising privileged instructions =="
 python3 "$TOP/tools/depriv.py" $(for m in $MODULES; do echo "$OBJ/$m.o"; done)
 
 echo "== compiling support code =="
-CFLAGS="-m32 -g -O1 -fno-strict-aliasing -Wall -Wno-unused-parameter -Wno-builtin-declaration-mismatch"
+CFLAGS="-m32 -g -O1 -fno-strict-aliasing -Wall -Wno-unused-parameter -Wno-builtin-declaration-mismatch -I$TOP/third_party/slopmodem-pstn-model/include"
 gcc $CFLAGS -c "$TOP/src/kstubs.c" -o "$OBJ/kstubs.o"
 gcc $CFLAGS -c "$TOP/src/hwloop.c" -o "$OBJ/hwloop.o"
 if [ -n "${HSF_FORMAT_SHIM:-}" ]; then
@@ -226,6 +226,9 @@ gcc $CFLAGS -c "$TOP/src/probemode.c"   -o "$OBJ/probemode.o"
 gcc $CFLAGS -c "$TOP/src/wavio.c"   -o "$OBJ/wavio.o"
 gcc $CFLAGS -c "$TOP/src/dmframe.c"  -o "$OBJ/dmframe.o"
 gcc $CFLAGS -c "$TOP/src/g711.c"    -o "$OBJ/g711.o"
+gcc $CFLAGS -c "$TOP/third_party/slopmodem-pstn-model/src/g711.c" -o "$OBJ/vbt_g711.o"
+gcc $CFLAGS -c "$TOP/third_party/slopmodem-pstn-model/src/loop.c" -o "$OBJ/vbt_loop.o"
+gcc $CFLAGS -c "$TOP/third_party/slopmodem-pstn-model/src/profile.c" -o "$OBJ/vbt_profile.o"
 gcc $CFLAGS -c "$TOP/src/impair.c"  -o "$OBJ/impair.o"
 gcc $CFLAGS -c "$TOP/src/echo.c"      -o "$OBJ/echo.o"
 gcc $CFLAGS -c "$TOP/src/linemodel.c" -o "$OBJ/linemodel.o"
@@ -236,7 +239,7 @@ gcc $CFLAGS -c "$TOP/src/main.c"   -o "$OBJ/main.o"
 
 echo "== linking =="
 gcc -m32 -g -no-pie -o "$TOP/build/hsfuser" \
-    "$OBJ/main.o" "$OBJ/kstubs.o" "$OBJ/hwloop.o" "$OBJ/dbgscr_format.o" "$OBJ/pair.o" "$OBJ/pty.o" "$OBJ/link.o" "$OBJ/modemlink.o" "$OBJ/exchange.o" "$OBJ/sipmode.o" "$OBJ/probe.o" "$OBJ/chirp.o" "$OBJ/probemode.o" "$OBJ/wavio.o" "$OBJ/dmframe.o" "$OBJ/resample.o" "$OBJ/g711.o" "$OBJ/impair.o" "$OBJ/linemodel.o" "$OBJ/drift.o" "$OBJ/echo.o" "$OBJ/memguard.o" "$OBJ/memtrack.o" \
+    "$OBJ/main.o" "$OBJ/kstubs.o" "$OBJ/hwloop.o" "$OBJ/dbgscr_format.o" "$OBJ/pair.o" "$OBJ/pty.o" "$OBJ/link.o" "$OBJ/modemlink.o" "$OBJ/exchange.o" "$OBJ/sipmode.o" "$OBJ/probe.o" "$OBJ/chirp.o" "$OBJ/probemode.o" "$OBJ/wavio.o" "$OBJ/dmframe.o" "$OBJ/resample.o" "$OBJ/g711.o" "$OBJ/vbt_g711.o" "$OBJ/vbt_loop.o" "$OBJ/vbt_profile.o" "$OBJ/impair.o" "$OBJ/linemodel.o" "$OBJ/drift.o" "$OBJ/echo.o" "$OBJ/memguard.o" "$OBJ/memtrack.o" \
     $(for m in $MODULES; do echo "$OBJ/$m.o"; done) \
     -Wl,--no-as-needed -lm -lpthread
 

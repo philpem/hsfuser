@@ -1,3 +1,6 @@
 [submodule "third_party/pjproject"]
 	path = third_party/pjproject
 	url = https://github.com/pjsip/pjproject
+[submodule "third_party/slopmodem-pstn-model"]
+	path = third_party/slopmodem-pstn-model
+	url = git@github.com:philpem/slopmodem-pstn-model.git
