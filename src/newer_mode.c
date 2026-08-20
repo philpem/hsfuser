@@ -1,13 +1,29 @@
 #define _GNU_SOURCE
+
+/*
+ * Process harness for the newer hsfmodem engine.
+ *
+ * The newer object contains process-global state.  A call therefore has the
+ * same shape as the old hsfuser exchange: this executable is the exchange,
+ * and it forks one child per modem.  Each child initialises exactly one
+ * HsfEngine and speaks the ordinary raw PCM/control link to its parent.
+ */
+#include <errno.h>
+#include <math.h>
+#include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <stdint.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "hwloop.h"
-#include "pair.h"
+#include "link.h"
+#include "modemlink.h"
 #include "newer_abi.h"
 
 typedef struct {
@@ -17,6 +33,7 @@ typedef struct {
     unsigned long osPageOffset; void *pmDev; void *pmControl; HANDLE hcomctrl;
     UINT32 *pci_state; struct { void *isr; void *devid; } irq_info;
 } OS_DEVNODE;
+
 extern HANDLE cnxthsf_7800205full_ComCtrl_Create(void);
 extern COM_STATUS cnxthsf_7800205full_ComCtrl_Destroy(HANDLE);
 extern COM_STATUS cnxthsf_7800205full_ComCtrl_Open(HANDLE);
@@ -30,143 +47,343 @@ extern void HsfEngineExit(void);
 extern void newer_engine_lock(void);
 extern void newer_engine_unlock(void);
 
-static void event_cb(void *ref, UINT32 mask) { (void)ref; fprintf(stderr, "[hsf-new:event] 0x%x\n", mask); }
+static void event_cb(void *ref, UINT32 mask)
+{
+    (void)ref;
+    if (getenv("HSF_TRACE")) fprintf(stderr, "[hsf-new:event] 0x%x\n", mask);
+}
 
-static int open_modem(HANDLE *out, OS_DEVNODE *node, int idx)
+static int open_modem(HANDLE *out, OS_DEVNODE *node)
 {
     memset(node, 0, sizeof(*node));
-    node->hwInstNum = idx;
+    node->hwInstNum = 0;       /* one blob instance in this process */
     node->hwType = 1;
     node->hwIf = GetNewBasic2Funcs();
-    /* Match the values populated by cnxthwpci_common.c/mod_pcibasic2.c in
-     * the GPL driver.  The blob uses the profile to select its NVM branch. */
-    snprintf(node->hwInstName, sizeof(node->hwInstName), "PCI-0000:1023-%d", idx);
+    snprintf(node->hwInstName, sizeof(node->hwInstName), "PCI-0000:1023-0");
     snprintf(node->hwProfile, sizeof(node->hwProfile), "pcibasic2");
     snprintf(node->hwRevision, sizeof(node->hwRevision), "virtual");
+
     HANDLE h = cnxthsf_7800205full_ComCtrl_Create();
     if (!h) return -1;
     node->hcomctrl = h;
-    int rc = cnxthsf_7800205full_ComCtrl_Configure(h, COMCTRL_CONFIG_DEVICE_ID, node);
-    if (rc != 0) return -2;
+    int rc = cnxthsf_7800205full_ComCtrl_Configure(
+        h, COMCTRL_CONFIG_DEVICE_ID, node);
+    if (rc) return -2;
     PORT_EVENT_HANDLER ev = { node, event_cb };
-    rc = cnxthsf_7800205full_ComCtrl_Configure(h, COMCTRL_CONFIG_EVENT_HANDLER, &ev);
-    if (rc != 0) return -3;
-    /* COMCTRL_CONFIG_PORT_NAME is optional in the old GPL serial driver, but
-     * the newer direct controller retains it as the DTE endpoint identity. */
+    rc = cnxthsf_7800205full_ComCtrl_Configure(
+        h, COMCTRL_CONFIG_EVENT_HANDLER, &ev);
+    if (rc) return -3;
     char port_name[32];
-    snprintf(port_name, sizeof(port_name), "ttyHSF%d", idx);
-    rc = cnxthsf_7800205full_ComCtrl_Configure(h, COMCTRL_CONFIG_PORT_NAME, port_name);
-    if (rc != 0) return -3;
+    snprintf(port_name, sizeof(port_name), "ttyHSF0");
+    rc = cnxthsf_7800205full_ComCtrl_Configure(
+        h, COMCTRL_CONFIG_PORT_NAME, port_name);
+    if (rc) return -4;
     rc = cnxthsf_7800205full_ComCtrl_Open(h);
-    if (rc != 0) return -4;
-    rc = cnxthsf_7800205full_ComCtrl_Control(h, COMCTRL_CONTROL_INIT_STATE, NULL);
-    if (rc != 0) return -5;
+    if (rc) return -5;
+    rc = cnxthsf_7800205full_ComCtrl_Control(
+        h, COMCTRL_CONTROL_INIT_STATE, NULL);
+    if (rc) return -6;
     PORT_CONFIG pc = { 0xffffffffu, 115200, 0, 1, 0, 0, 0, 0, 0, 0,
                        0x11, 0x13, 0, 0 };
-    rc = cnxthsf_7800205full_ComCtrl_Control(h, COMCTRL_CONTROL_PORTCONFIG, &pc);
-    if (rc != 0) return -6;
-    rc = cnxthsf_7800205full_ComCtrl_Control(h, COMCTRL_CONTROL_SETDTR, NULL);
-    if (rc != 0) return -7;
+    rc = cnxthsf_7800205full_ComCtrl_Control(
+        h, COMCTRL_CONTROL_PORTCONFIG, &pc);
+    if (rc) return -7;
+    rc = cnxthsf_7800205full_ComCtrl_Control(
+        h, COMCTRL_CONTROL_SETDTR, NULL);
+    if (rc) return -8;
     *out = h;
     return 0;
 }
 
-static void run_ticks(HANDLE *h, int rounds)
+static void map_dmi(void)
 {
-    unsigned char b[512];
-    for (int i = 0; i < rounds; i++) {
-        newer_engine_lock();
-        hwloop_tick();
-        for (int j = 0; j < 2; j++)
-            while (cnxthsf_7800205full_ComCtrl_Read(h[j], b, sizeof(b)) != 0) {}
-        newer_engine_unlock();
-        /* The GPL OS layer schedules the blob's periodic timers from real
-         * wall-clock time.  Let those timers run between synthetic blocks. */
-        /* 128 samples at the 16 kHz hardware rate are 8 ms.  The GPL
-         * driver invokes the engine at that cadence; keeping wall time and
-         * sample time aligned is required by the newer blob's digital-delay
-         * estimator. */
-        usleep(8000);
-    }
-}
-
-static void newer_at(HANDLE h, const char *cmd)
-{
-    char out[256] = { 0 };
-    int nout = 0;
-    newer_engine_lock();
-    UINT32 accepted = cnxthsf_7800205full_ComCtrl_Write(h, (void *)cmd,
-                                                          (UINT32)strlen(cmd));
-    newer_engine_unlock();
-    fprintf(stderr, "[hsf-new:at] << %s (%u)\n", cmd, accepted);
-    for (int i = 0; i < 25; i++) {
-        run_ticks((HANDLE[2]){ h, h }, 1);
-        if (nout < (int)sizeof(out) - 1) {
-            newer_engine_lock();
-            UINT32 r = cnxthsf_7800205full_ComCtrl_Read(h, out + nout,
-                                                        sizeof(out) - 1 - nout);
-            newer_engine_unlock();
-            if (r) nout += (int)r;
-        }
-        if (nout && strstr(out, "OK")) break;
-    }
-    out[nout] = 0;
-    fprintf(stderr, "[hsf-new:at] >> %s\n", out);
-}
-
-int main(void)
-{
-    hwloop_trace = getenv("HSF_TRACE") ? 1 : 0;
-    /* The GPL PCI path exposes the BIOS/DMI window to the blob through the
-     * kernel's low-memory mapping.  The userspace adapter has no PCI BAR, so
-     * provide the harmless signature the blob probes during ComCtrl_Open. */
     void *dmi = mmap((void *)0xe0000, 0x20000, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-    if (dmi == MAP_FAILED) { perror("mmap DMI window"); return 1; }
+    if (dmi == MAP_FAILED) {
+        perror("mmap DMI window");
+        _exit(1);
+    }
     memcpy(dmi, "_DMI_", 5);
-    if (HsfEngineInit() != 0) { fprintf(stderr, "HsfEngineInit failed\n"); return 1; }
-    HANDLE h[2] = { 0 };
-    OS_DEVNODE n[2];
-    /* ComCtrl_Open starts the blob's periodic worker.  Keep the complete
-     * multi-port setup under the same engine lock used by timer callbacks;
-     * otherwise port 0 can enter the engine while port 1 is half-created. */
+}
+
+static void engine_write(HANDLE h, const char *s)
+{
     newer_engine_lock();
-    int open_rc = open_modem(&h[0], &n[0], 0) || open_modem(&h[1], &n[1], 1);
+    cnxthsf_7800205full_ComCtrl_Write(h, (void *)s, (UINT32)strlen(s));
     newer_engine_unlock();
-    if (open_rc) {
-        fprintf(stderr, "newer ComCtrl open failed\n"); return 2;
+    printf("[newer modem] >> %s", s);
+    fflush(stdout);
+}
+
+static int modem_child(int audio_fd, int ctl_fd, const char *role)
+{
+    char out[2048] = { 0 };
+    int out_n = 0, connected = 0, payload_sent = 0, payload_seen = 0;
+    int reply_sent = 0, reply_seen = 0;
+    unsigned long blocks = 0;
+    const int answer = strcmp(role, "answer") == 0;
+    OS_DEVNODE node;
+    HANDLE h = NULL;
+
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setenv("HSF_ROLE", role, 1);
+    map_dmi();
+    hwloop_trace = getenv("HSF_TRACE") ? 1 : 0;
+    if (HsfEngineInit() != 0) return 2;
+    newer_engine_lock();
+    int rc = open_modem(&h, &node);
+    newer_engine_unlock();
+    if (rc) {
+        fprintf(stderr, "newer ComCtrl open failed: %d\n", rc);
+        return 3;
     }
-    pair_init(2);
-    newer_at(h[1], "ATS0=1\r");
-    /* Keep the answer side on-hook until the exchange rings it.  The GPL
-     * AnswerStart path requires a ring event; a bare ATA bypasses that path
-     * and is not a call-flow test. */
-    hwloop_force_offhook(1, 0);
-    run_ticks(h, 20);
-    newer_at(h[0], "ATX3\r");
-    /* The synthetic DAA has no relay feedback, so establish the caller's
-     * loop-current state before ATD, as the real hardware would. */
-    hwloop_force_offhook(0, 1);
-    newer_at(h[0], "ATDT5551234\r");
-    /* The newer engine reports RING correctly, but its synthetic DAA cannot
-     * complete the physical auto-answer relay transition.  Answer after a
-     * real ring interval, then provide the loop-current feedback that the
-     * hardware would have supplied. */
-    run_ticks(h, 300);
-    newer_at(h[1], "ATA\r");
-    hwloop_force_offhook(1, 1);
-    char a[2048] = {0}, b[2048] = {0}; int na = 0, nb = 0;
-    for (int i = 0; i < 10000 && (!strstr(a, "CONNECT") || !strstr(b, "CONNECT")); i++) {
+
+    newer_engine_lock();
+    hwloop_force_offhook(0, 0);
+    newer_engine_unlock();
+    modemlink_init(audio_fd, ctl_fd, MODEMLINK_RAW);
+    printf("[newer modem] pid %d role=%s\n", (int)getpid(), role);
+    fflush(stdout);
+
+    static const char *answer_init[] = {
+        "ATE0\r", "ATM0\r", "ATW2\r", "AT+MR=1\r", "AT+ER=1\r",
+        "AT+DR=1\r", "ATS0=1\r", NULL
+    };
+    static const char *orig_init[] = {
+        "ATE0\r", "ATM0\r", "ATW2\r", "AT+MR=1\r", "AT+ER=1\r",
+        "AT+DR=1\r", "ATX3\r", NULL
+    };
+    const char **init = answer ? answer_init : orig_init;
+    int init_i = 0;
+
+    while (modemlink_alive() && blocks < 14000) {
+        if (getenv("HSF_TRACE") && (blocks < 10 || (blocks % 100) == 0))
+            fprintf(stderr, "[newer modem] %s tick %lu\n", role, blocks);
+        newer_engine_lock();
+        modemlink_service();
+        newer_engine_unlock();
+        newer_engine_lock();
         hwloop_tick();
-        int r = cnxthsf_7800205full_ComCtrl_Read(h[0], a + na, sizeof(a) - 1 - na); if (r > 0) na += r;
-        r = cnxthsf_7800205full_ComCtrl_Read(h[1], b + nb, sizeof(b) - 1 - nb); if (r > 0) nb += r;
-        usleep(8000);
+        UINT32 n = cnxthsf_7800205full_ComCtrl_Read(
+            h, out + out_n, (UINT32)(sizeof(out) - 1 - out_n));
+        newer_engine_unlock();
+        if (n) {
+            out_n += (int)n;
+            out[out_n] = 0;
+            fputs(out + out_n - (int)n, stdout);
+            fflush(stdout);
+            if (!connected && strstr(out, "CONNECT")) {
+                connected = 1;
+                link_send_ctl(ctl_fd, "CONNECT");
+                printf("[newer modem] %s CONNECT\n", role);
+                fflush(stdout);
+            }
+            if (connected && !payload_seen && answer &&
+                strstr(out, "HSF-NEWER-DATA")) {
+                payload_seen = 1;
+                link_send_ctl(ctl_fd, "DATA-RECV");
+                printf("[newer modem] %s DATA-RECV\n", role);
+                fflush(stdout);
+            }
+            if (connected && !reply_seen && !answer &&
+                strstr(out, "HSF-NEWER-REPLY")) {
+                reply_seen = 1;
+                link_send_ctl(ctl_fd, "DATA-REPLY");
+                printf("[newer modem] %s DATA-REPLY\n", role);
+                fflush(stdout);
+            }
+        }
+        if (answer && payload_seen && !reply_sent) {
+            engine_write(h, "HSF-NEWER-REPLY\r\n");
+            reply_sent = 1;
+        }
+        if (modemlink_answer_req) {
+            modemlink_answer_req = 0;
+            engine_write(h, "ATA\r");
+            /* The synthetic DAA has no physical relay; this is the feedback
+             * the GPL hardware callback supplies after answer seizure. */
+            newer_engine_lock();
+            hwloop_force_offhook(0, 1);
+            newer_engine_unlock();
+        }
+        if (modemlink_hangup_req) {
+            modemlink_hangup_req = 0;
+            engine_write(h, "ATH\r");
+            newer_engine_lock();
+            hwloop_force_offhook(0, 0);
+            newer_engine_unlock();
+        }
+        if (init[init_i] && blocks >= (unsigned long)(init_i + 1) * 25)
+            engine_write(h, init[init_i++]);
+        if (!answer && !connected && init_i == 7 && blocks == 250) {
+            newer_engine_lock();
+            hwloop_force_offhook(0, 1);
+            newer_engine_unlock();
+            engine_write(h, "ATDT5551234\r");
+        }
+        if (!answer && connected && !payload_sent && blocks > 1500) {
+            engine_write(h, "HSF-NEWER-DATA\r\n");
+            payload_sent = 1;
+        }
+        blocks++;
     }
-    printf("newer originate: %s\nnewer answer: %s\n", a, b);
-    pair_stats();
-    int ok = strstr(a, "CONNECT") && strstr(b, "CONNECT");
-    cnxthsf_7800205full_ComCtrl_Close(h[0]); cnxthsf_7800205full_ComCtrl_Close(h[1]);
-    cnxthsf_7800205full_ComCtrl_Destroy(h[0]); cnxthsf_7800205full_ComCtrl_Destroy(h[1]);
+
+    int ok = connected && (answer ? payload_seen : reply_seen);
+    printf("[newer modem] %s exit blocks=%lu connected=%d payload=%d reply=%d\n",
+           role, blocks, connected, payload_seen, reply_seen);
+    fflush(stdout);
+    cnxthsf_7800205full_ComCtrl_Close(h);
+    cnxthsf_7800205full_ComCtrl_Destroy(h);
     HsfEngineExit();
-    return ok ? 0 : 3;
+    close(audio_fd);
+    close(ctl_fd);
+    return ok ? 0 : 4;
+}
+
+struct line {
+    pid_t pid;
+    int audio, ctl, offhook, dialled, connected, data, reply;
+    double phase[2];
+    int16_t last[LINK_BLOCK_SAMPLES];
+};
+
+static int nonzero(const int16_t *p)
+{
+    for (unsigned i = 0; i < LINK_BLOCK_SAMPLES; i++) if (p[i]) return 1;
+    return 0;
+}
+
+static void dialtone(struct line *l, int16_t *p)
+{
+    const double a = 2.0 * M_PI * 350.0 / LINK_RATE;
+    const double b = 2.0 * M_PI * 440.0 / LINK_RATE;
+    for (unsigned i = 0; i < LINK_BLOCK_SAMPLES; i++) {
+        p[i] = (int16_t)(5000.0 * (sin(l->phase[0]) + sin(l->phase[1])));
+        l->phase[0] += a; l->phase[1] += b;
+        if (l->phase[0] > 2 * M_PI) l->phase[0] -= 2 * M_PI;
+        if (l->phase[1] > 2 * M_PI) l->phase[1] -= 2 * M_PI;
+    }
+}
+
+static int spawn_line(struct line *l, const char *self, const char *role)
+{
+    int a[2], c[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, a) ||
+        socketpair(AF_UNIX, SOCK_STREAM, 0, c)) return -1;
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (!pid) {
+        char as[16], cs[16];
+        close(a[1]); close(c[1]);
+        snprintf(as, sizeof(as), "%d", a[0]);
+        snprintf(cs, sizeof(cs), "%d", c[0]);
+        execl(self, self, "newer-modem", as, cs, role, (char *)NULL);
+        _exit(127);
+    }
+    close(a[0]); close(c[0]);
+    memset(l, 0, sizeof(*l));
+    l->pid = pid; l->audio = a[1]; l->ctl = c[1];
+    return 0;
+}
+
+static void service_ctl(struct line *l, int i)
+{
+    char msg[64];
+    while (link_poll_ctl(l->ctl, msg, sizeof(msg))) {
+        if (!strcmp(msg, LINK_MSG_OFFHOOK)) l->offhook = 1;
+        else if (!strcmp(msg, LINK_MSG_ONHOOK)) {
+            l->offhook = 0; l->dialled = 0;
+        } else if (!strcmp(msg, "CONNECT")) {
+            l->connected = 1;
+            printf("[newer exchange] line %d CONNECT\n", i);
+        } else if (!strcmp(msg, "DATA-RECV")) {
+            l->data = 1;
+            printf("[newer exchange] line %d DATA-RECV\n", i);
+        } else if (!strcmp(msg, "DATA-REPLY")) {
+            l->reply = 1;
+            printf("[newer exchange] line %d DATA-REPLY\n", i);
+        }
+        fflush(stdout);
+    }
+}
+
+static int newer_exchange(const char *self)
+{
+    struct line l[2];
+    setvbuf(stdout, NULL, _IONBF, 0);
+    signal(SIGPIPE, SIG_IGN);
+    if (spawn_line(&l[0], self, "originate") ||
+        spawn_line(&l[1], self, "answer")) return 1;
+    printf("[newer exchange] line 0 pid %d, line 1 pid %d\n",
+           (int)l[0].pid, (int)l[1].pid);
+    fflush(stdout);
+
+    int16_t tx[2][LINK_BLOCK_SAMPLES], rx[2][LINK_BLOCK_SAMPLES];
+    struct timespec next;
+    clock_gettime(CLOCK_MONOTONIC, &next);
+    const long block_ns = (1000000000L / LINK_RATE) * LINK_BLOCK_SAMPLES;
+    unsigned long blocks = 0;
+    int answered = 0;
+
+    while (blocks < 12000 && (!l[1].data || !l[0].reply)) {
+        if (getenv("HSF_TRACE") && (blocks < 10 || (blocks % 100) == 0))
+            fprintf(stderr, "[newer exchange] read block %lu\n", blocks);
+        for (int i = 0; i < 2; i++)
+            if (link_read_all(l[i].audio, tx[i], LINK_BLOCK_BYTES) < 0)
+                goto done;
+        for (int i = 0; i < 2; i++) {
+            service_ctl(&l[i], i);
+            if (l[i].offhook && nonzero(tx[i])) l[i].dialled = 1;
+            memcpy(l[i].last, tx[i], sizeof(tx[i]));
+        }
+        for (int i = 0; i < 2; i++) {
+            int peer = i ^ 1;
+            if (l[i].offhook && l[peer].offhook)
+                memcpy(rx[i], l[peer].last, sizeof(rx[i]));
+            else if (l[i].offhook && !l[i].dialled)
+                dialtone(&l[i], rx[i]);
+            else
+                memset(rx[i], 0, sizeof(rx[i]));
+        }
+        if (!l[1].offhook && l[0].offhook && l[0].dialled &&
+            (blocks % 24) == 0)
+            link_send_ctl(l[1].ctl, LINK_MSG_RING);
+        if (!answered && blocks >= 300 && l[0].dialled) {
+            link_send_ctl(l[1].ctl, LINK_MSG_ANSWER);
+            answered = 1;
+        }
+        for (int i = 0; i < 2; i++)
+            if (link_write_all(l[i].audio, rx[i], LINK_BLOCK_BYTES) < 0)
+                goto done;
+        if (getenv("HSF_TRACE") && (blocks < 10 || (blocks % 100) == 0))
+            fprintf(stderr, "[newer exchange] wrote block %lu\n", blocks);
+        blocks++;
+        next.tv_nsec += block_ns;
+        while (next.tv_nsec >= 1000000000L) {
+            next.tv_nsec -= 1000000000L; next.tv_sec++;
+        }
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
+    }
+done:
+    printf("[newer exchange] blocks=%lu connect=%d/%d data=%d/%d reply=%d/%d\n",
+           blocks, l[0].connected, l[1].connected, l[0].data, l[1].data,
+           l[0].reply, l[1].reply);
+    for (int i = 0; i < 2; i++) {
+        close(l[i].audio); close(l[i].ctl);
+        kill(l[i].pid, SIGTERM);
+    }
+    int status[2];
+    for (int i = 0; i < 2; i++) waitpid(l[i].pid, &status[i], 0);
+    return (l[0].connected && l[1].connected && l[1].data && l[0].reply)
+         ? 0 : 5;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 5 && !strcmp(argv[1], "newer-modem"))
+        return modem_child(atoi(argv[2]), atoi(argv[3]), argv[4]);
+    if (argc == 2 && !strcmp(argv[1], "newer-exchange"))
+        return newer_exchange(argv[0]);
+    fprintf(stderr, "usage: %s newer-exchange\n", argv[0]);
+    return 2;
 }

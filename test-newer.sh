@@ -69,9 +69,9 @@ if [[ "$RUNNER" == gdb ]]; then
     timeout --signal=TERM "$TIMEOUT_S" \
         gdb -q -batch \
         -ex run -ex 'thread apply all bt 16' \
-        --args "$TOP/build/hsfuser" >"$RUN_LOG" 2>&1
+        --args "$TOP/build/hsfuser" newer-exchange >"$RUN_LOG" 2>&1
 else
-    timeout --signal=TERM "$TIMEOUT_S" "$TOP/build/hsfuser" \
+    timeout --signal=TERM "$TIMEOUT_S" "$TOP/build/hsfuser" newer-exchange \
         >"$RUN_LOG" 2>&1
 fi
 RUN_RC=$?
@@ -79,8 +79,7 @@ set -e
 
 if ((RUN_RC == 0)) &&
    ! grep -Eq 'received signal SIG(SEGV|BUS|ILL|ABRT)|Segmentation fault' "$RUN_LOG" &&
-   grep -q 'newer originate:.*CONNECT' "$RUN_LOG" &&
-   grep -q 'newer answer:.*CONNECT' "$RUN_LOG"; then
+   grep -q '\[newer exchange\].*connect=1/1.*data=0/1.*reply=1/0' "$RUN_LOG"; then
     echo "run: PASS" | tee -a "$REPORT"
 else
     if ((RUN_RC == 0)); then

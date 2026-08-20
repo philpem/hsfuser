@@ -48,15 +48,17 @@ i386 engine object. It uses its own copy at
 
 ```sh
 HSF_BLOB=newer ./build.sh
-HSF_BLOB=newer ./build/hsfuser
+HSF_BLOB=newer ./build/hsfuser newer-exchange
 ```
 
 `src/newer_services.c` follows the GPL-visible OS/NVM contracts in the
 `hsfmodem` tree, and `src/hwloop.c` supplies the newer PCI hardware-table
 shape. The adapter vendors the unchanged GPL `comtypes.h` and `comctrl_ex.h`
-headers used for the API constants and structures. It currently proves engine
-initialisation, two ComCtrl opens, DMA-ring setup, DTE command responses, and
-ring delivery; CONNECT remains the active integration test.
+headers used for the API constants and structures. Because the newer blob has
+process-global state, `newer-exchange` forks one `newer-modem` child per
+endpoint and relays raw PCM plus line control over the same IPC shape as the
+original exchange. The integration test places a call, reaches CONNECT at
+both ends, and sends a payload through it.
 
 For the SIP endpoint (64-bit, needs the submodule):
 

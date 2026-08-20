@@ -58,16 +58,41 @@ The newer blob calls the hardware monitor with codes 2012, 2013, 2015, and
   optional-result behavior used for 2012.  Code 27 is reported successful with
   a zero result, matching the old monitor's generic-success behavior.
 
-The diagnostic now reaches the synthetic ring path: the answer side receives
-RING events, then is answered explicitly after a real ring interval because
-the synthetic DAA cannot provide physical relay feedback.  It still does not
-complete training.  Answer-side DSP reaches `hsfengine3552_` with a null
-coefficient/table entry, pointing to missing hardware configuration or sample
-queue setup rather than a timer failure.
+The adapter reaches the synthetic ring path: the answer side receives RING
+events, then is answered explicitly after a real ring interval because the
+synthetic DAA cannot provide physical relay feedback.  With one blob per
+process, both sides complete training and reach `CONNECT`; the earlier
+`hsfengine3552_` table failure was an artefact of putting two singleton
+instances in one address space, not a timer failure.
+
+## Singleton and process boundary
+
+The newer blob is not safe to instantiate twice in one process.  The earlier
+diagnostic opened two `ComCtrl` handles in one address space; that produced
+cross-instance state corruption and intermittent DSP/table failures.  The
+original hsfuser architecture already supplies the intended solution:
+`exchange.c` forks one modem process per endpoint and uses separate audio and
+control `socketpair()`s.
+
+The newer adapter now follows that contract independently of the legacy build:
+
+* `newer-exchange` is the parent/channel process;
+* each `newer-modem` child maps the DMI window, calls `HsfEngineInit`, and opens
+  exactly one `ComCtrl` instance;
+* `modemlink.c` carries one 128-sample, 16 kHz PCM block in each direction per
+  tick, while `link.c` carries OFFHOOK/ONHOOK/RING/ANSWER and test status;
+* the parent supplies dial tone, ring cadence, and connected audio by relaying
+  the two child links.
+
+This is the same process/IPC boundary used by the original source, and keeps
+the newer blob's singleton state private to each modem process.
 
 ## Current success criterion
 
-The integration test is two newer ComCtrl instances completing a synthetic
-`ATDT`/`ATA` call and both reporting `CONNECT`.  Until that happens, changes
-should preserve the build and the earliest failure signature in the saved test
-logs.
+`./test-newer.sh --gdb` now verifies the complete local call: two separate
+newer-blob child processes receive the setup commands, both report `CONNECT`,
+the originating child sends `HSF-NEWER-DATA` which the answering child
+receives, and the answer child returns `HSF-NEWER-REPLY` which the originator
+receives. A passing run is recorded in the timestamped directory under
+`build/test-results/`; the verified run on 2026-08-20 is
+`newer-20260820T165842Z`.

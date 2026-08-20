@@ -21,12 +21,16 @@ CFLAGS="-m32 -g -O1 -fno-strict-aliasing -Wall -Wextra -Wno-unused-parameter -I$
 echo "== compiling newer HSF userspace adapter =="
 gcc $CFLAGS -c "$TOP/src/newer_services.c" -o "$OBJ/newer_services.o"
 gcc $CFLAGS -c "$TOP/src/hwloop.c" -o "$OBJ/hwloop.o"
-gcc $CFLAGS -c "$TOP/src/pair.c" -o "$OBJ/pair.o"
+gcc $CFLAGS -c "$TOP/src/link.c" -o "$OBJ/link.o"
+gcc $CFLAGS -c "$TOP/src/resample.c" -o "$OBJ/resample.o"
+gcc $CFLAGS -c "$TOP/src/dmframe.c" -o "$OBJ/dmframe.o"
+gcc $CFLAGS -c "$TOP/src/modemlink.c" -o "$OBJ/modemlink.o"
 gcc $CFLAGS -c "$TOP/src/newer_mode.c" -o "$OBJ/newer_mode.o"
 
 echo "== linking local hsfengine-i386.O =="
 gcc -m32 -g -no-pie -o "$TOP/build/hsfuser" \
-    "$OBJ/newer_mode.o" "$OBJ/newer_services.o" "$OBJ/hwloop.o" "$OBJ/pair.o" \
+    "$OBJ/newer_mode.o" "$OBJ/newer_services.o" "$OBJ/hwloop.o" \
+    "$OBJ/link.o" "$OBJ/resample.o" "$OBJ/dmframe.o" "$OBJ/modemlink.o" \
     "$LINK_BLOB" -lpthread -lm
 
 echo "== newer blob link complete: $TOP/build/hsfuser =="
