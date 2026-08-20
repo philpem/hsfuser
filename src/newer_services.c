@@ -88,8 +88,6 @@ UINT32 F(OsGetSystemTime)(void) { return (UINT32)now_ms(); }
 HANDLE F(OsGetCurrentThread)(void) { return (HANDLE)(uintptr_t)pthread_self(); }
 /* GPL OsGetProcessorFreq returns the CPU rate in MHz (cpu_khz / 1000). */
 UINT32 F(OsGetProcessorFreq)(void) { return 3000; }
-BOOL F(OsImmediateTimeOut)(void) { return 0; }
-
 void *F(OsMemSet)(void *d, int c, size_t n) { return memset(d, c, n); }
 void *F(OsMemCpy)(void *d, void *s, size_t n) { return memcpy(d, s, n); }
 void *F(OsMemMove)(void *d, void *s, size_t n) { return memmove(d, s, n); }
@@ -139,22 +137,38 @@ int F(OsDiagMgrNotify)(HANDLE h, int code, void *data, UINT32 size)
 
 typedef struct timer {
     pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t wake;
     UINT32 delay;
     timer_cb cb;
     void *ref;
-    volatile int stop;
+    int stop;
+    int immediate;
     unsigned long callbacks;
 } timer_t_new;
 
 static void *timer_main(void *arg)
 {
     timer_t_new *t = arg;
-    int first = 1;
+    pthread_mutex_lock(&t->lock);
     while (!t->stop) {
-        if (!first)
-            usleep((useconds_t)(t->delay ? t->delay : 1) * 1000);
-        first = 0;
-        if (!t->stop && t->cb) {
+        if (!t->immediate && t->delay) {
+            struct timespec deadline;
+            clock_gettime(CLOCK_MONOTONIC, &deadline);
+            deadline.tv_sec += t->delay / 1000;
+            deadline.tv_nsec += (long)(t->delay % 1000) * 1000000L;
+            if (deadline.tv_nsec >= 1000000000L) {
+                deadline.tv_sec++;
+                deadline.tv_nsec -= 1000000000L;
+            }
+            int rc = pthread_cond_timedwait(&t->wake, &t->lock, &deadline);
+            if (rc == ETIMEDOUT) t->immediate = 1;
+            continue;
+        }
+        t->immediate = 0;
+        if (!t->cb) continue;
+        pthread_mutex_unlock(&t->lock);
+        {
             t->callbacks++;
             if (getenv("HSF_TRACE") && t->callbacks <= 3)
                 fprintf(stderr, "[hsf-new:timer] callback %lu delay=%u\n",
@@ -163,7 +177,9 @@ static void *timer_main(void *arg)
             t->cb(t->ref);
             newer_engine_unlock();
         }
+        pthread_mutex_lock(&t->lock);
     }
+    pthread_mutex_unlock(&t->lock);
     return NULL;
 }
 HANDLE F(OsCreatePeriodicTimer)(UINT32 delay, timer_cb cb, timer_alloc a,
@@ -172,16 +188,60 @@ HANDLE F(OsCreatePeriodicTimer)(UINT32 delay, timer_cb cb, timer_alloc a,
     (void)a; (void)f;
     timer_t_new *t = calloc(1, sizeof(*t));
     if (!t) return NULL;
+    pthread_mutex_init(&t->lock, NULL);
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    pthread_cond_init(&t->wake, &ca);
+    pthread_condattr_destroy(&ca);
     t->delay = delay; t->cb = cb; t->ref = ref;
+    /* GPL OsCreatePeriodicTimer queues the first expiry immediately. */
+    t->immediate = 1;
     if (getenv("HSF_TRACE"))
         fprintf(stderr, "[hsf-new:timer] create delay=%u cb=%p ref=%p\n",
                 delay, (void *)cb, ref);
-    if (pthread_create(&t->thread, NULL, timer_main, t) != 0) { free(t); return NULL; }
+    if (pthread_create(&t->thread, NULL, timer_main, t) != 0) {
+        pthread_cond_destroy(&t->wake);
+        pthread_mutex_destroy(&t->lock);
+        free(t);
+        return NULL;
+    }
     if (thread) *thread = (HANDLE)(uintptr_t)t->thread;
     return t;
 }
-void F(OsDestroyPeriodicTimer)(HANDLE h) { timer_t_new *t = h; if (!t) return; t->stop = 1; pthread_join(t->thread, NULL); free(t); }
-BOOL F(OsSetPeriodicTimer)(HANDLE h, UINT32 delay) { timer_t_new *t = h; if (!t) return 0; t->delay = delay; return 1; }
+void F(OsDestroyPeriodicTimer)(HANDLE h)
+{
+    timer_t_new *t = h;
+    if (!t) return;
+    pthread_mutex_lock(&t->lock);
+    t->stop = 1;
+    pthread_cond_signal(&t->wake);
+    pthread_mutex_unlock(&t->lock);
+    pthread_join(t->thread, NULL);
+    pthread_cond_destroy(&t->wake);
+    pthread_mutex_destroy(&t->lock);
+    free(t);
+}
+BOOL F(OsSetPeriodicTimer)(HANDLE h, UINT32 delay)
+{
+    timer_t_new *t = h;
+    if (!t) return 0;
+    pthread_mutex_lock(&t->lock);
+    t->delay = delay;
+    t->immediate = 0;
+    pthread_cond_signal(&t->wake);
+    pthread_mutex_unlock(&t->lock);
+    return delay != 0;
+}
+void F(OsImmediateTimeOut)(HANDLE h)
+{
+    timer_t_new *t = h;
+    if (!t) return;
+    pthread_mutex_lock(&t->lock);
+    t->immediate = 1;
+    pthread_cond_signal(&t->wake);
+    pthread_mutex_unlock(&t->lock);
+}
 
 /* NVM is deliberately conservative during bring-up: the engine has compiled
  * defaults for most controls.  The handle is the configured device node and
