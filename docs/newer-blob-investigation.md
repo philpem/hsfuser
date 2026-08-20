@@ -9,15 +9,15 @@ outlives the current chat context.
 Build and run the newer engine:
 
 ```sh
-./test-newer.sh --gdb
+make test-newer NEWER_RUNNER=gdb
 ```
 
-The script writes `build/test-results/newer-<UTC timestamp>/`, containing the
+The Makefile writes `build/test-results/newer-<UTC timestamp>/`, containing the
 build log, run log, and a small report with the tested commit and exit status.
-Use `./test-newer.sh --build-only` for a compile/link check.  A direct run is
-also available with `./test-newer.sh`, although restricted environments may
-trap the old blob's privileged-instruction probe; `--gdb` is the preferred
-diagnostic runner in that case.
+Use `make newer` for a compile/link check. The historical
+`./test-newer.sh --gdb` and `--build-only` forms remain compatibility wrappers;
+restricted environments may trap the old blob's privileged-instruction probe,
+so `NEWER_RUNNER=gdb` is the preferred diagnostic mode.
 
 ## Scope and provenance
 

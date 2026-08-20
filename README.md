@@ -34,6 +34,7 @@ git clone --recursive git@github.com:philpem/hsfuser.git
 cd hsfuser
 make                    # build both legacy and newer wrappers
 make check              # build both, then run the portable self-tests
+make test-newer NEWER_RUNNER=gdb
 python3 tools/exchangetest.py
 ```
 
@@ -45,6 +46,8 @@ The Makefile writes `build/hsfuser-legacy` and `build/hsfuser-newer`, so the
 two blob generations can be built together. The historical shell entry point
 remains available: `./build.sh` builds the legacy wrapper as
 `build/hsfuser`, while `HSF_BLOB=newer ./build.sh` selects the newer wrapper.
+`build-newer.sh` and `test-newer.sh` are compatibility wrappers around the
+corresponding Makefile targets.
 
 ### Newer `hsfmodem` engine
 
