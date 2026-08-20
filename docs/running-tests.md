@@ -11,10 +11,10 @@ live calls cost a PBX and possibly money.
 ```sh
 git clone --recursive git@github.com:philpem/hsfuser.git
 cd hsfuser
-./build.sh        # 32-bit modem, channel models, self-tests. Seconds.
+make check        # both 32-bit wrappers and the portable self-tests. Seconds.
 ```
 
-`build.sh` unpacks the vendor driver from `third_party/olitec/` on first run.
+`make legacy` unpacks the vendor driver from `third_party/olitec/` on first run.
 Needs `gcc-multilib` — the vendor objects are x86-32.
 
 For SIP work only:
@@ -33,7 +33,7 @@ to discard, which are the two settings that quietly break V.34.
 ## 1. Self-tests — free, run them always
 
 ```sh
-./build.sh                     # runs them as part of the build
+make check                     # builds and runs them
 for t in build/t_*; do "$t" || echo "FAILED: $t"; done
 ```
 

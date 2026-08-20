@@ -2,7 +2,7 @@
 
 Findings from getting the year-2000 Conexant HSF softmodem driver
 (`PCI_56K_V2`, an Olitec-OEM build for Linux 2.2.14, carried in
-`third_party/olitec/` and unpacked by `build.sh` on first use) to run in userspace with a
+`third_party/olitec/` and unpacked by `make legacy` on first use) to run in userspace with a
 synthetic hardware backend, to the point where two instances train against each
 other and report `CONNECT 115200`.
 
@@ -133,7 +133,7 @@ Open:
 ## Reproducing
 
 ```sh
-./build.sh
+make legacy
 perl tools/mknvm.pl ../PCI_56K_V2/lin_hsf.inf ../PCI_56K_V2/inf2bin \
      build/root/root/test.dat
 ./build/hsfuser        # single modem, AT prompt

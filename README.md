@@ -39,15 +39,13 @@ python3 tools/exchangetest.py
 ```
 
 Needs a 32-bit toolchain (`gcc-multilib` on Debian/Ubuntu) — the vendor objects
-are x86-32. `build.sh` unpacks the vendor driver from `third_party/olitec/` on
-first use; `DRV=/path/to/PCI_56K_V2` overrides it.
+are x86-32. `make legacy` unpacks the vendor driver from `third_party/olitec/`
+on first use; `DRV=/path/to/PCI_56K_V2 make legacy` overrides it.
 
 The Makefile writes `build/hsfuser-legacy` and `build/hsfuser-newer`, so the
-two blob generations can be built together. The historical shell entry point
-remains available: `./build.sh` builds the legacy wrapper as
-`build/hsfuser`, while `HSF_BLOB=newer ./build.sh` selects the newer wrapper.
-`build-newer.sh` and `test-newer.sh` are compatibility wrappers around the
-corresponding Makefile targets.
+two blob generations can be built together. `LEGACY_BIN=...` and
+`NEWER_BIN=...` override the output paths. `build-newer.sh` and `test-newer.sh`
+remain compatibility wrappers around the corresponding Makefile targets.
 
 ### Newer `hsfmodem` engine
 
@@ -56,7 +54,7 @@ i386 engine object. It uses its own copy at
 `third_party/hsfmodem/hsfengine-i386.O`, not the sibling checkout:
 
 ```sh
-HSF_BLOB=newer ./build.sh
+make newer
 build/hsfuser-newer newer-exchange
 ```
 
@@ -99,7 +97,7 @@ hardware module with the same 24-entry `HW_*` vtable backed by memory, and the
 ## Layout
 
 ```
-build.sh              module privatisation, patching, link, self-tests
+Makefile              both builds, module privatisation, linking, self-tests
 build-sip.sh          64-bit SIP endpoint (pjproject submodule)
 src/kstubs.c          Linux 2.2 kernel symbol stubs
 src/hwloop.c          synthetic hardware backend

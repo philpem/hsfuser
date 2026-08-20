@@ -5,7 +5,8 @@ ordinary 32-bit userspace program and have them run. These findings were all
 discovered by running and debugging, not by reading headers, and several are
 non-obvious enough to be worth recording before they are forgotten.
 
-Implemented by `build.sh`, `tools/depriv.py` and `src/kstubs.c`.
+Implemented by the `legacy` target in `Makefile`, `tools/depriv.py` and
+`src/kstubs.c`.
 
 ---
 
