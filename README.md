@@ -34,7 +34,8 @@ git clone --recursive git@github.com:philpem/hsfuser.git
 cd hsfuser
 make                    # build both legacy and newer wrappers
 make check              # build both, then run the portable self-tests
-make test-newer NEWER_RUNNER=gdb
+make test-newer         # build and run the newer two-process call test
+make test-newer NEWER_RUNNER=gdb  # run it under GDB
 python3 tools/exchangetest.py
 ```
 
@@ -79,9 +80,10 @@ git submodule update --init      # if you did not clone --recursive
 
 The 2.2 kernel gave each module a private symbol namespace, exporting only what
 its `__ksymtab` listed. `v34module` and `v90_mod` share hundreds of identical
-C++ symbols, so linking them naively collides. `build.sh` reproduces that
-privacy with `objcopy --localize-symbols`, keeping global only each module's
-`__ksymtab_*` exports and its renamed init entry points — with one exception:
+C++ symbols, so linking them naively collides. The `legacy` target in the
+Makefile reproduces that privacy with `objcopy --localize-symbols`, keeping
+global only each module's `__ksymtab_*` exports and its renamed init entry
+points — with one exception:
 symbols in `.gnu.linkonce.*` stay global, because GCC 2.x emits C++ template
 instantiations and vtables there, and localising them makes the linker discard
 the section while references to it remain.
@@ -108,6 +110,7 @@ src/{impair,linemodel,drift,g711,resample}.c    the channel model
 src/probe.c           characterise a real line from known signals
 tools/                self-tests, sweep harness, helper scripts
 third_party/olitec/   the vendor driver archive, unpacked at build time
+third_party/hsfmodem/ the newer GPL headers and copied binary blob
 docs/                 reverse-engineering notes and measurements
 ```
 
