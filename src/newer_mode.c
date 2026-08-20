@@ -82,7 +82,11 @@ static void run_ticks(HANDLE *h, int rounds)
         newer_engine_unlock();
         /* The GPL OS layer schedules the blob's periodic timers from real
          * wall-clock time.  Let those timers run between synthetic blocks. */
-        usleep(1000);
+        /* 128 samples at the 16 kHz hardware rate are 8 ms.  The GPL
+         * driver invokes the engine at that cadence; keeping wall time and
+         * sample time aligned is required by the newer blob's digital-delay
+         * estimator. */
+        usleep(8000);
     }
 }
 
@@ -142,7 +146,7 @@ int main(void)
         hwloop_tick();
         int r = cnxthsf_7800205full_ComCtrl_Read(h[0], a + na, sizeof(a) - 1 - na); if (r > 0) na += r;
         r = cnxthsf_7800205full_ComCtrl_Read(h[1], b + nb, sizeof(b) - 1 - nb); if (r > 0) nb += r;
-        usleep(1000);
+        usleep(8000);
     }
     printf("newer originate: %s\nnewer answer: %s\n", a, b);
     pair_stats();
