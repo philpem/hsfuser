@@ -127,7 +127,13 @@ int main(void)
     if (HsfEngineInit() != 0) { fprintf(stderr, "HsfEngineInit failed\n"); return 1; }
     HANDLE h[2] = { 0 };
     OS_DEVNODE n[2];
-    if (open_modem(&h[0], &n[0], 0) || open_modem(&h[1], &n[1], 1)) {
+    /* ComCtrl_Open starts the blob's periodic worker.  Keep the complete
+     * multi-port setup under the same engine lock used by timer callbacks;
+     * otherwise port 0 can enter the engine while port 1 is half-created. */
+    newer_engine_lock();
+    int open_rc = open_modem(&h[0], &n[0], 0) || open_modem(&h[1], &n[1], 1);
+    newer_engine_unlock();
+    if (open_rc) {
         fprintf(stderr, "newer ComCtrl open failed\n"); return 2;
     }
     pair_init(2);

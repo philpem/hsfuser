@@ -41,6 +41,10 @@ static uint64_t now_ms(void)
     return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+static pthread_once_t time_once = PTHREAD_ONCE_INIT;
+static uint64_t time_epoch_ms;
+static void init_time_epoch(void) { time_epoch_ms = now_ms(); }
+
 void *F(OsAllocate)(UINT32 n) { return calloc(1, n); }
 void F(OsFree)(void *p) { free(p); }
 
@@ -84,7 +88,11 @@ BOOL F(OsLockTry)(HANDLE h) { return h && pthread_mutex_trylock(&((mutex_t *)h)-
 BOOL F(OsLockTryUnlock)(HANDLE h) { if (!h) return 0; pthread_mutex_unlock(&((mutex_t *)h)->m); return 1; }
 
 void F(OsSleep)(UINT32 ms) { usleep((useconds_t)ms * 1000); }
-UINT32 F(OsGetSystemTime)(void) { return (UINT32)now_ms(); }
+UINT32 F(OsGetSystemTime)(void)
+{
+    pthread_once(&time_once, init_time_epoch);
+    return (UINT32)(now_ms() - time_epoch_ms);
+}
 HANDLE F(OsGetCurrentThread)(void) { return (HANDLE)(uintptr_t)pthread_self(); }
 /* GPL OsGetProcessorFreq returns the CPU rate in MHz (cpu_khz / 1000). */
 UINT32 F(OsGetProcessorFreq)(void) { return 3000; }
