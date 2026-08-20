@@ -16,18 +16,23 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "newer_abi.h"
+
 #define P cnxthsf_7800205full_
 #define CAT(a, b) CAT1(a, b)
 #define CAT1(a, b) a##b
 #define F(x) CAT(P, x)
 
 typedef void *HANDLE;
-typedef unsigned int UINT32;
 typedef int INT32;
-typedef int BOOL;
 typedef void (*timer_cb)(void *);
 typedef void *(*timer_alloc)(unsigned, void *);
 typedef void (*timer_free)(void *, void *);
+
+static pthread_mutex_t engine_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+void newer_engine_lock(void) { pthread_mutex_lock(&engine_mutex); }
+void newer_engine_unlock(void) { pthread_mutex_unlock(&engine_mutex); }
 
 static uint64_t now_ms(void)
 {
@@ -81,7 +86,8 @@ BOOL F(OsLockTryUnlock)(HANDLE h) { if (!h) return 0; pthread_mutex_unlock(&((mu
 void F(OsSleep)(UINT32 ms) { usleep((useconds_t)ms * 1000); }
 UINT32 F(OsGetSystemTime)(void) { return (UINT32)now_ms(); }
 HANDLE F(OsGetCurrentThread)(void) { return (HANDLE)(uintptr_t)pthread_self(); }
-UINT32 F(OsGetProcessorFreq)(void) { return 1000; }
+/* GPL OsGetProcessorFreq returns the CPU rate in MHz (cpu_khz / 1000). */
+UINT32 F(OsGetProcessorFreq)(void) { return 3000; }
 BOOL F(OsImmediateTimeOut)(void) { return 0; }
 
 void *F(OsMemSet)(void *d, int c, size_t n) { return memset(d, c, n); }
@@ -153,7 +159,9 @@ static void *timer_main(void *arg)
             if (getenv("HSF_TRACE") && t->callbacks <= 3)
                 fprintf(stderr, "[hsf-new:timer] callback %lu delay=%u\n",
                         t->callbacks, t->delay);
+            newer_engine_lock();
             t->cb(t->ref);
+            newer_engine_unlock();
         }
     }
     return NULL;
@@ -187,8 +195,14 @@ int F(NVM_Read)(HANDLE h, int code, void *buf, uintptr_t size_arg)
     (void)h; (void)code;
     UINT32 size = size_arg < 0x10000 ? (UINT32)size_arg : *(UINT32 *)size_arg;
     if (!buf) return -1;
+    if (getenv("HSF_TRACE"))
+        fprintf(stderr, "[hsf-new:nvm] read code=%d size=%u\n", code, size);
     memset(buf, 0, size);
-    return 0;
+    /* GPL comtypes.h: COM_STATUS_VALUE_NOT_FOUND is 11.  Returning success
+     * for synthetic zero-filled records makes the engine treat every option
+     * as explicitly disabled; a missing NVM record must select its compiled
+     * default instead. */
+    return code == 328 ? COM_STATUS_SUCCESS : COM_STATUS_VALUE_NOT_FOUND;
 }
 int F(NVM_Write)(HANDLE h, int code, void *buf, UINT32 *size)
 { (void)h; (void)code; (void)buf; (void)size; return 0; }

@@ -446,33 +446,9 @@ void hwloop_send_ring(int idx)
     if (idx < 0 || idx >= g_ninstances || !g_instances[idx]) return;
     struct hwloop *h = g_instances[idx];
     if (!h->inited || !h->status) return;
-    /*
-     * HWEventDetected drops the ring silently unless ctx->[0x34c] -- the ring
-     * detector object -- is non-NULL (mod_dev_mgr 0x506: mov 0x34c(%eax),%edx;
-     * test %edx,%edx; je done). Report it so a dropped ring is visible.
-     */
-    void *ringdet = *(void **)((char *)h->ctx + 0x34c);
-    if (!ringdet) {
-        T("-> RING to instance %d DROPPED: ctx->[0x34c] is NULL", idx);
-        return;
-    }
-    /* CRingDetector keeps its current state as a GCC 2.x pointer-to-member at
-     * +0xb8 (delta) / +0xba (index) / +0xbc (pfn). Report it once so we can see
-     * which of SM_IDLE / SM_LOOK4RINGON / SM_LOOK4RINGOFF we are sitting in. */
-    {
-        static void *lastpfn[HWLOOP_MAX_INSTANCES];
-        static unsigned nring[HWLOOP_MAX_INSTANCES];
-        void *pfn = *(void **)((char *)ringdet + 0xbc);
-        unsigned *f = (unsigned *)((char *)ringdet + 0xc0);
-        if (hwloop_trace && (pfn != lastpfn[idx] || (nring[idx] % 100) == 0)) {
-            lastpfn[idx] = pfn;
-            fprintf(stderr, "[hw] inst %d ringdet n=%u state=%p "
-                    "start=%u acc=%u count[b4]=%u\n",
-                    idx, nring[idx], pfn, f[0], f[1],
-                    *(unsigned *)((char *)ringdet + 0xb4));
-        }
-        nring[idx]++;
-    }
+    /* The newer engine has a different context layout from the 2000 blob;
+     * ring detection is private to the status callback consumer, so do not
+     * inspect the old context offsets here. */
     /*
      * The third argument is a SAMPLE COUNT, not a flag. CRingDetector's
      * SM_LOOK4RINGON accumulates it (this->[0xc4] += arg3) and then accepts the
@@ -484,7 +460,7 @@ void hwloop_send_ring(int idx)
      */
     {
         const char *q = getenv("HSF_RINGQ");
-        int quantum = q ? atoi(q) : 1;   /* one ring cycle */
+        int quantum = q ? atoi(q) : 3;   /* 3 blocks = one 24 ms ring cycle */
         h->status(h->ctx, COMMON_STATUS_RING, quantum, 0);
     }
 }

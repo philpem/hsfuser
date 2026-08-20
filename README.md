@@ -53,9 +53,10 @@ HSF_BLOB=newer ./build/hsfuser
 
 `src/newer_services.c` follows the GPL-visible OS/NVM contracts in the
 `hsfmodem` tree, and `src/hwloop.c` supplies the newer PCI hardware-table
-shape. The adapter currently proves engine initialisation, two ComCtrl opens,
-DMA-ring setup, and accepted DTE writes; CONNECT remains the active integration
-test.
+shape. The adapter vendors the unchanged GPL `comtypes.h` and `comctrl_ex.h`
+headers used for the API constants and structures. It currently proves engine
+initialisation, two ComCtrl opens, DMA-ring setup, DTE command responses, and
+ring delivery; CONNECT remains the active integration test.
 
 For the SIP endpoint (64-bit, needs the submodule):
 

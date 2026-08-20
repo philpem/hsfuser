@@ -8,11 +8,8 @@
 
 #include "hwloop.h"
 #include "pair.h"
+#include "newer_abi.h"
 
-typedef void *HANDLE;
-typedef unsigned int UINT32;
-typedef int COM_STATUS;
-typedef struct { void *pRef; void (*pfnCallback)(void *, UINT32); } EVENT_HANDLER;
 typedef struct {
     void *hwDev; void *hwDevLink; void *hwModule; int hwInstNum;
     char hwInstName[50], hwProfile[50], hwRevision[75];
@@ -20,25 +17,18 @@ typedef struct {
     unsigned long osPageOffset; void *pmDev; void *pmControl; HANDLE hcomctrl;
     UINT32 *pci_state; struct { void *isr; void *devid; } irq_info;
 } OS_DEVNODE;
-typedef struct {
-    UINT32 valid;
-    UINT32 dte_speed;
-    int parity;
-    int data_bits;
-    int xoutput, xinput, error, skip_null, cts, rts;
-    char xon, xoff, error_char, pe_alt;
-} PORT_CONFIG;
-
 extern HANDLE cnxthsf_7800205full_ComCtrl_Create(void);
 extern COM_STATUS cnxthsf_7800205full_ComCtrl_Destroy(HANDLE);
 extern COM_STATUS cnxthsf_7800205full_ComCtrl_Open(HANDLE);
 extern COM_STATUS cnxthsf_7800205full_ComCtrl_Close(HANDLE);
-extern COM_STATUS cnxthsf_7800205full_ComCtrl_Configure(HANDLE, int, void *);
-extern COM_STATUS cnxthsf_7800205full_ComCtrl_Control(HANDLE, int, void *);
+extern COM_STATUS cnxthsf_7800205full_ComCtrl_Configure(HANDLE, COMCTRL_CONFIG_CODE, PVOID);
+extern COM_STATUS cnxthsf_7800205full_ComCtrl_Control(HANDLE, COMCTRL_CONTROL_CODE, PVOID);
 extern UINT32 cnxthsf_7800205full_ComCtrl_Read(HANDLE, void *, UINT32);
 extern UINT32 cnxthsf_7800205full_ComCtrl_Write(HANDLE, void *, UINT32);
 extern int HsfEngineInit(void);
 extern void HsfEngineExit(void);
+extern void newer_engine_lock(void);
+extern void newer_engine_unlock(void);
 
 static void event_cb(void *ref, UINT32 mask) { (void)ref; fprintf(stderr, "[hsf-new:event] 0x%x\n", mask); }
 
@@ -56,26 +46,26 @@ static int open_modem(HANDLE *out, OS_DEVNODE *node, int idx)
     HANDLE h = cnxthsf_7800205full_ComCtrl_Create();
     if (!h) return -1;
     node->hcomctrl = h;
-    int rc = cnxthsf_7800205full_ComCtrl_Configure(h, 0, node);
+    int rc = cnxthsf_7800205full_ComCtrl_Configure(h, COMCTRL_CONFIG_DEVICE_ID, node);
     if (rc != 0) return -2;
-    EVENT_HANDLER ev = { node, event_cb };
-    rc = cnxthsf_7800205full_ComCtrl_Configure(h, 1, &ev);
+    PORT_EVENT_HANDLER ev = { node, event_cb };
+    rc = cnxthsf_7800205full_ComCtrl_Configure(h, COMCTRL_CONFIG_EVENT_HANDLER, &ev);
     if (rc != 0) return -3;
     /* COMCTRL_CONFIG_PORT_NAME is optional in the old GPL serial driver, but
      * the newer direct controller retains it as the DTE endpoint identity. */
     char port_name[32];
     snprintf(port_name, sizeof(port_name), "ttyHSF%d", idx);
-    rc = cnxthsf_7800205full_ComCtrl_Configure(h, 2, port_name);
+    rc = cnxthsf_7800205full_ComCtrl_Configure(h, COMCTRL_CONFIG_PORT_NAME, port_name);
     if (rc != 0) return -3;
     rc = cnxthsf_7800205full_ComCtrl_Open(h);
     if (rc != 0) return -4;
-    rc = cnxthsf_7800205full_ComCtrl_Control(h, 12, NULL);
+    rc = cnxthsf_7800205full_ComCtrl_Control(h, COMCTRL_CONTROL_INIT_STATE, NULL);
     if (rc != 0) return -5;
     PORT_CONFIG pc = { 0xffffffffu, 115200, 0, 1, 0, 0, 0, 0, 0, 0,
                        0x11, 0x13, 0, 0 };
-    rc = cnxthsf_7800205full_ComCtrl_Control(h, 13, &pc);
+    rc = cnxthsf_7800205full_ComCtrl_Control(h, COMCTRL_CONTROL_PORTCONFIG, &pc);
     if (rc != 0) return -6;
-    rc = cnxthsf_7800205full_ComCtrl_Control(h, 2, NULL); /* SETDTR */
+    rc = cnxthsf_7800205full_ComCtrl_Control(h, COMCTRL_CONTROL_SETDTR, NULL);
     if (rc != 0) return -7;
     *out = h;
     return 0;
@@ -85,9 +75,11 @@ static void run_ticks(HANDLE *h, int rounds)
 {
     unsigned char b[512];
     for (int i = 0; i < rounds; i++) {
+        newer_engine_lock();
         hwloop_tick();
         for (int j = 0; j < 2; j++)
             while (cnxthsf_7800205full_ComCtrl_Read(h[j], b, sizeof(b)) != 0) {}
+        newer_engine_unlock();
         /* The GPL OS layer schedules the blob's periodic timers from real
          * wall-clock time.  Let those timers run between synthetic blocks. */
         usleep(1000);
@@ -98,14 +90,18 @@ static void newer_at(HANDLE h, const char *cmd)
 {
     char out[256] = { 0 };
     int nout = 0;
+    newer_engine_lock();
     UINT32 accepted = cnxthsf_7800205full_ComCtrl_Write(h, (void *)cmd,
                                                           (UINT32)strlen(cmd));
+    newer_engine_unlock();
     fprintf(stderr, "[hsf-new:at] << %s (%u)\n", cmd, accepted);
     for (int i = 0; i < 25; i++) {
         run_ticks((HANDLE[2]){ h, h }, 1);
         if (nout < (int)sizeof(out) - 1) {
+            newer_engine_lock();
             UINT32 r = cnxthsf_7800205full_ComCtrl_Read(h, out + nout,
                                                         sizeof(out) - 1 - nout);
+            newer_engine_unlock();
             if (r) nout += (int)r;
         }
         if (nout && strstr(out, "OK")) break;
@@ -132,11 +128,15 @@ int main(void)
     }
     pair_init(2);
     newer_at(h[1], "ATS0=1\r");
-    hwloop_force_offhook(1, 1);
     run_ticks(h, 20);
     newer_at(h[0], "ATX3\r");
     newer_at(h[0], "ATDT5551234\r");
     hwloop_force_offhook(0, 1);
+    run_ticks(h, 300);
+    newer_at(h[1], "ATA\r");
+    /* The newer blob emits answer training here, but this synthetic DAA has
+     * no physical relay to report loop-current state back to the exchange. */
+    hwloop_force_offhook(1, 1);
     char a[2048] = {0}, b[2048] = {0}; int na = 0, nb = 0;
     for (int i = 0; i < 10000 && (!strstr(a, "CONNECT") || !strstr(b, "CONNECT")); i++) {
         hwloop_tick();

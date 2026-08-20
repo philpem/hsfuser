@@ -16,7 +16,7 @@ cp "$BLOB" "$LINK_BLOB"
 objcopy --rename-section .ctors=.hsf_ctors \
         --rename-section .rel.ctors=.rel.hsf_ctors "$LINK_BLOB"
 
-CFLAGS="-m32 -g -O1 -fno-strict-aliasing -Wall -Wextra -Wno-unused-parameter -I$TOP/src"
+CFLAGS="-m32 -g -O1 -fno-strict-aliasing -Wall -Wextra -Wno-unused-parameter -I$TOP/src -I$TOP/third_party/hsfmodem/include"
 
 echo "== compiling newer HSF userspace adapter =="
 gcc $CFLAGS -c "$TOP/src/newer_services.c" -o "$OBJ/newer_services.o"
