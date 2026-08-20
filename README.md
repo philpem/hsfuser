@@ -40,6 +40,23 @@ Needs a 32-bit toolchain (`gcc-multilib` on Debian/Ubuntu) — the vendor object
 are x86-32. `build.sh` unpacks the vendor driver from `third_party/olitec/` on
 first use; `DRV=/path/to/PCI_56K_V2` overrides it.
 
+### Newer `hsfmodem` engine
+
+The branch also vendors a separate adapter for the local `hsfmodem` 7.80
+i386 engine object. It uses its own copy at
+`third_party/hsfmodem/hsfengine-i386.O`, not the sibling checkout:
+
+```sh
+HSF_BLOB=newer ./build.sh
+HSF_BLOB=newer ./build/hsfuser
+```
+
+`src/newer_services.c` follows the GPL-visible OS/NVM contracts in the
+`hsfmodem` tree, and `src/hwloop.c` supplies the newer PCI hardware-table
+shape. The adapter currently proves engine initialisation, two ComCtrl opens,
+DMA-ring setup, and accepted DTE writes; CONNECT remains the active integration
+test.
+
 For the SIP endpoint (64-bit, needs the submodule):
 
 ```sh

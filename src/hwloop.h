@@ -22,10 +22,12 @@ int  hwloop_instance_count(void);
 int  hwloop_is_running(int idx);
 int  hwloop_is_offhook(int idx);
 void hwloop_send_ring(int idx);
+void hwloop_force_offhook(int idx, int on);
 
 extern int hwloop_trace;
 
 /* Provided by this module in place of mod_basic2.o */
 void *GetBasic2Funcs(void);
+void *GetNewBasic2Funcs(void);
 
 #endif /* HSFUSER_HWLOOP_H */

@@ -89,7 +89,9 @@ static void HW_Destroy(void *self)
 {
     struct hwloop *h = self;
     if (!h) return;
-    free(h->rxLine); free(h->txLine); free(h->rxVoice); free(h->txVoice);
+    /* DMA rings belong to the engine/OsMemDMAAllocate caller when present;
+     * HW_Init only adopts those addresses.  Freeing them here double-frees
+     * the engine's handles (and the voice pair is optional in this ABI). */
     free(h);
 }
 
@@ -157,6 +159,8 @@ static int HW_Init(void *self,
          * Only allocate when the caller left it empty.
          */
         uint16_t *buf = map[i].pair->pBuffer;
+        if ((uintptr_t)buf < 0x10000)
+            buf = NULL; /* optional voice pair can contain an ABI status word */
         if (buf) {
             T("  %-8s ring @ %p (caller-allocated)", map[i].name, (void *)buf);
         } else {
@@ -183,7 +187,17 @@ static int HW_ModemMonitor(void *self, unsigned long code, void *a, void *b)
 { (void)self; (void)a; (void)b; T("ModemMonitor code=%lu", code); return 1; }
 
 static int HW_ModemControl(void *self, unsigned long code, void *a, void *b)
-{ (void)self; (void)a; (void)b; T("ModemControl code=%lu", code); return 1; }
+{
+    T("ModemControl code=%lu a=%p b=%p", code, a, b);
+    if (code == 2007 && a) {
+        uintptr_t v = (uintptr_t)a;
+        for (int i = 0; i < g_ninstances; i++) if (g_instances[i] == self) {
+            if (v == 3) g_instances[i]->offhook = 1;
+            if (v == 4) g_instances[i]->offhook = 0;
+        }
+    }
+    return 1;
+}
 
 static int HW_ModemConfigure(void *self, unsigned long code, void *a, void *b)
 { (void)self; (void)a; (void)b; T("ModemConfigure code=%lu", code); return 1; }
@@ -291,6 +305,67 @@ static int HW_VoiceChannelsSupported(void *self, void *a, void *b)
 static int HW_SetMemoryAllocator(void *alloc, void *self, void *freefn)
 { (void)alloc; (void)self; (void)freefn; return 1; }
 
+/*
+ * hsfpcibasic2-i386.O grew this interface to 41 slots.  The first six
+ * entries are support/create/destroy/IRQ/initialise; the modem operations
+ * then follow the old table, with two additional hardware operations before
+ * Sleep.  Keep the old table above for the 2000 blob: passing it to the new
+ * blob shifts every call after HW_Init and corrupts its dispatch arguments.
+ */
+static int HW_IsSupported(void) { return 1; }
+static int HW_NewNoop(void *self, ...)
+{
+    uintptr_t *args = (uintptr_t *)&self;
+    T("new hardware slot self=%p a1=%lu a2=%lu", self,
+      (unsigned long)args[1], (unsigned long)args[2]);
+    /* Some 7.80 builds place the relay operation in one of the newly added
+     * slots.  Preserve the synthetic exchange state when its conventional
+     * relay codes appear, regardless of which wrapper slot dispatched it. */
+    for (int i = 0; i < g_ninstances; i++) {
+        if (g_instances[i] == self) {
+            if (args[1] == DAA_RELAY_OFFHOOK) g_instances[i]->offhook = 1;
+            if (args[1] == DAA_RELAY_ONHOOK)  g_instances[i]->offhook = 0;
+        }
+    }
+    return 1;
+}
+
+static void *NewExportFunctions[41] = {
+    (void *)HW_IsSupported,             /*  0 */
+    (void *)HW_Create,                  /*  1 */
+    (void *)HW_Destroy,                 /*  2 */
+    (void *)HW_HookInterrupt,           /*  3 */
+    (void *)HW_UnhookInterrupt,         /*  4 */
+    (void *)HW_Init,                    /*  5 */
+    (void *)HW_ModemMonitor,            /*  6 */
+    (void *)HW_ModemControl,            /*  7 */
+    (void *)HW_ModemConfigure,          /*  8 */
+    (void *)HW_EnableInterrupts,        /*  9 */
+    (void *)HW_DisableInterrupts,       /* 10 */
+    (void *)HW_SetSpeakerVolume,        /* 11 */
+    (void *)HW_NewNoop,                 /* 12: newer hardware operation */
+    (void *)HW_NewNoop,                 /* 13: newer hardware operation */
+    (void *)HW_Sleep,                   /* 14 */
+    (void *)HW_Wakeup,                  /* 15 */
+    (void *)HW_SetExternalSpeaker,      /* 16 */
+    (void *)HW_SetDAARelay,             /* 17 */
+    (void *)HW_GetDAARelay,             /* 18 */
+    (void *)HW_SetD3,                   /* 19 */
+    (void *)HW_SetACPIState,            /* 20 */
+    (void *)HW_ArmWakeOnRing,           /* 21 */
+    (void *)HW_BufferSwitch,            /* 22 */
+    (void *)HW_Mute,                    /* 23 */
+    (void *)HW_ConnectHandset,          /* 24 */
+    (void *)HW_VoiceChannelsSupported,  /* 25 */
+    (void *)HW_SetMemoryAllocator,      /* 26 */
+    (void *)HW_NewNoop,                 /* 27 */
+    (void *)HW_NewNoop,                 /* 28 */
+    NULL, NULL, NULL,                   /* 29..31 */
+    (void *)HW_NewNoop, (void *)HW_NewNoop, (void *)HW_NewNoop,
+    (void *)HW_NewNoop, (void *)HW_NewNoop, (void *)HW_NewNoop,
+    (void *)HW_NewNoop, (void *)HW_NewNoop, (void *)HW_NewNoop /* 32..40 */
+};
+
 /* Order is the ExportFunctions table recovered from mod_basic2.o .data+0x20. */
 static void *ExportFunctions[24] = {
     (void *)HW_Create,                 /*  0 */
@@ -322,6 +397,11 @@ static void *ExportFunctions[24] = {
 void *GetBasic2Funcs(void)
 {
     return ExportFunctions;
+}
+
+void *GetNewBasic2Funcs(void)
+{
+    return NewExportFunctions;
 }
 
 /* ------------------------------------------------------------- the tick */
@@ -413,6 +493,12 @@ int hwloop_is_offhook(int idx)
 {
     if (idx < 0 || idx >= g_ninstances || !g_instances[idx]) return 0;
     return g_instances[idx]->offhook;
+}
+
+void hwloop_force_offhook(int idx, int on)
+{
+    if (idx >= 0 && idx < g_ninstances && g_instances[idx])
+        g_instances[idx]->offhook = on != 0;
 }
 
 int hwloop_is_running(int idx)

@@ -10,6 +10,10 @@ set -eu
 
 TOP="$(cd "$(dirname "$0")" && pwd)"
 
+if [ "${HSF_BLOB:-legacy}" = newer ]; then
+    exec "$TOP/build-newer.sh"
+fi
+
 # ---------------------------------------------------------------------------
 # The vendor driver, unpacked from the archive we carry.
 #
