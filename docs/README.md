@@ -25,6 +25,7 @@ so an orphaned driver can run without its original silicon.
 | **[nvm-format.md](nvm-format.md)** | The `inf2bin` config container: header, index table, all 18 codes, and authoring hazards. |
 | **[debug-trace.md](debug-trace.md)** | The driver's own SCR trace: how to switch it on, why there are no categories to enable, and why every float on an affected line is junk (§9). |
 | **[pure-virtual.md](pure-virtual.md)** | The V.32 singleton use-after-free that two in-process instances triggered. |
+| **[timing-investigation.md](timing-investigation.md)** | The newer-blob timer contract, timing fixes tried, and the remaining diagnosis. |
 
 ---
 
