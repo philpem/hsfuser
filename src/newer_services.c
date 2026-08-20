@@ -184,6 +184,12 @@ static void *timer_main(void *arg)
             newer_engine_lock();
             t->cb(t->ref);
             newer_engine_unlock();
+            /* GPL TimerThreadFunction always arms the normal interval after
+             * the callback returns.  An OsImmediateTimeOut request made by
+             * that callback must not cause recursive timer re-entry. */
+            pthread_mutex_lock(&t->lock);
+            t->immediate = 0;
+            pthread_mutex_unlock(&t->lock);
         }
         pthread_mutex_lock(&t->lock);
     }
@@ -247,6 +253,9 @@ void F(OsImmediateTimeOut)(HANDLE h)
     if (!t) return;
     pthread_mutex_lock(&t->lock);
     t->immediate = 1;
+    if (getenv("HSF_TRACE"))
+        fprintf(stderr, "[hsf-new:timer] immediate ref=%p callbacks=%lu\n",
+                t->ref, t->callbacks);
     pthread_cond_signal(&t->wake);
     pthread_mutex_unlock(&t->lock);
 }
