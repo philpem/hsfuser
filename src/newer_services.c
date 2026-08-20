@@ -143,8 +143,11 @@ typedef struct timer {
 static void *timer_main(void *arg)
 {
     timer_t_new *t = arg;
+    int first = 1;
     while (!t->stop) {
-        usleep((useconds_t)(t->delay ? t->delay : 1) * 1000);
+        if (!first)
+            usleep((useconds_t)(t->delay ? t->delay : 1) * 1000);
+        first = 0;
         if (!t->stop && t->cb) {
             t->callbacks++;
             if (getenv("HSF_TRACE") && t->callbacks <= 3)
