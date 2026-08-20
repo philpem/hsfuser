@@ -186,6 +186,27 @@ static int HW_Init(void *self,
 static int HW_ModemMonitor(void *self, unsigned long code, void *a, void *b)
 { (void)self; (void)a; (void)b; T("ModemMonitor code=%lu", code); return 1; }
 
+static int HW_NewModemMonitor(void *self, unsigned long code, void *a, void *b)
+{
+    (void)self; (void)a; (void)b;
+    T("New ModemMonitor code=%lu", code);
+    /* 2012 probes optional monitor data and has no payload here. */
+    if (code == 2012) return 0;
+    /* 2013 asks for the active gain-table index.  The GPL hardware path
+     * returns that value through the output pointer; leaving it untouched
+     * makes the newer blob consume stack garbage as a coefficient pointer. */
+    if (code == 2013) {
+        if (b) *(unsigned long *)b = 0;
+        return 1;
+    }
+    if (code == 2015 || code == 2017) {
+        if (b) *(unsigned long *)b = 0;
+        return 1;
+    }
+    /* Other monitor codes have no synthetic PCI status to report. */
+    return 0;
+}
+
 static int HW_ModemControl(void *self, unsigned long code, void *a, void *b)
 {
     T("ModemControl code=%lu a=%p b=%p", code, a, b);
@@ -337,7 +358,7 @@ static void *NewExportFunctions[41] = {
     (void *)HW_HookInterrupt,           /*  3 */
     (void *)HW_UnhookInterrupt,         /*  4 */
     (void *)HW_Init,                    /*  5 */
-    (void *)HW_ModemMonitor,            /*  6 */
+    (void *)HW_NewModemMonitor,         /*  6 */
     (void *)HW_ModemControl,            /*  7 */
     (void *)HW_ModemConfigure,          /*  8 */
     (void *)HW_EnableInterrupts,        /*  9 */
