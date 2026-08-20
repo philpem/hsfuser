@@ -5,6 +5,7 @@ TOP="$(cd "$(dirname "$0")" && pwd)"
 TIMEOUT_S="${HSF_NEWER_TIMEOUT:-180}"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 LOGDIR="${HSF_NEWER_LOGDIR:-$TOP/build/test-results/newer-$STAMP}"
+NEWER_BIN="${HSF_NEWER_BIN:-$TOP/build/hsfuser}"
 RUNNER="direct"
 
 usage() {
@@ -50,7 +51,7 @@ REPORT="$LOGDIR/report.txt"
 } >"$REPORT"
 
 echo "== building newer blob (log: $BUILD_LOG) =="
-if HSF_BLOB=newer "$TOP/build.sh" >"$BUILD_LOG" 2>&1; then
+if HSF_BLOB=newer HSF_OUTPUT="$NEWER_BIN" "$TOP/build.sh" >"$BUILD_LOG" 2>&1; then
     echo "build: PASS" | tee -a "$REPORT"
 else
     rc=$?
@@ -69,9 +70,9 @@ if [[ "$RUNNER" == gdb ]]; then
     timeout --signal=TERM "$TIMEOUT_S" \
         gdb -q -batch \
         -ex run -ex 'thread apply all bt 16' \
-        --args "$TOP/build/hsfuser" newer-exchange >"$RUN_LOG" 2>&1
+        --args "$NEWER_BIN" newer-exchange >"$RUN_LOG" 2>&1
 else
-    timeout --signal=TERM "$TIMEOUT_S" "$TOP/build/hsfuser" newer-exchange \
+    timeout --signal=TERM "$TIMEOUT_S" "$NEWER_BIN" newer-exchange \
         >"$RUN_LOG" 2>&1
 fi
 RUN_RC=$?

@@ -32,7 +32,8 @@ the channel is made bad.
 ```sh
 git clone --recursive git@github.com:philpem/hsfuser.git
 cd hsfuser
-./build.sh              # 32-bit modem + channel models + self-tests
+make                    # build both legacy and newer wrappers
+make check              # build both, then run the portable self-tests
 python3 tools/exchangetest.py
 ```
 
@@ -40,15 +41,20 @@ Needs a 32-bit toolchain (`gcc-multilib` on Debian/Ubuntu) — the vendor object
 are x86-32. `build.sh` unpacks the vendor driver from `third_party/olitec/` on
 first use; `DRV=/path/to/PCI_56K_V2` overrides it.
 
+The Makefile writes `build/hsfuser-legacy` and `build/hsfuser-newer`, so the
+two blob generations can be built together. The historical shell entry point
+remains available: `./build.sh` builds the legacy wrapper as
+`build/hsfuser`, while `HSF_BLOB=newer ./build.sh` selects the newer wrapper.
+
 ### Newer `hsfmodem` engine
 
-The branch also vendors a separate adapter for the local `hsfmodem` 7.80
+The repository also vendors a separate adapter for the local `hsfmodem` 7.80
 i386 engine object. It uses its own copy at
 `third_party/hsfmodem/hsfengine-i386.O`, not the sibling checkout:
 
 ```sh
 HSF_BLOB=newer ./build.sh
-HSF_BLOB=newer ./build/hsfuser newer-exchange
+build/hsfuser-newer newer-exchange
 ```
 
 `src/newer_services.c` follows the GPL-visible OS/NVM contracts in the

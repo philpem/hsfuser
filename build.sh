@@ -9,6 +9,7 @@
 set -eu
 
 TOP="$(cd "$(dirname "$0")" && pwd)"
+OUTPUT="${HSF_OUTPUT:-$TOP/build/hsfuser}"
 
 if [ "${HSF_BLOB:-legacy}" = newer ]; then
     exec "$TOP/build-newer.sh"
@@ -42,7 +43,7 @@ if [ ! -d "$DRV" ]; then
 fi
 
 OBJ="$TOP/build/obj"
-mkdir -p "$OBJ"
+mkdir -p "$OBJ" "$(dirname "$OUTPUT")"
 
 # Modules to link. mod_basic2 (PCI hardware) and myserial (TTY) are included
 # for the go/no-go link test; both get replaced by our own code later.
@@ -242,7 +243,7 @@ gcc $CFLAGS -c "$TOP/src/memguard.c" -o "$OBJ/memguard.o"
 gcc $CFLAGS -c "$TOP/src/main.c"   -o "$OBJ/main.o"
 
 echo "== linking =="
-gcc -m32 -g -no-pie -o "$TOP/build/hsfuser" \
+gcc -m32 -g -no-pie -o "$OUTPUT" \
     "$OBJ/main.o" "$OBJ/kstubs.o" "$OBJ/hwloop.o" "$OBJ/dbgscr_format.o" "$OBJ/pair.o" "$OBJ/pty.o" "$OBJ/link.o" "$OBJ/modemlink.o" "$OBJ/exchange.o" "$OBJ/sipmode.o" "$OBJ/probe.o" "$OBJ/chirp.o" "$OBJ/probemode.o" "$OBJ/wavio.o" "$OBJ/dmframe.o" "$OBJ/resample.o" "$OBJ/g711.o" "$OBJ/vbt_g711.o" "$OBJ/vbt_loop.o" "$OBJ/vbt_profile.o" "$OBJ/impair.o" "$OBJ/linemodel.o" "$OBJ/drift.o" "$OBJ/echo.o" "$OBJ/memguard.o" "$OBJ/memtrack.o" \
     $(for m in $MODULES; do echo "$OBJ/$m.o"; done) \
     -Wl,--no-as-needed -lm -lpthread
@@ -271,4 +272,4 @@ gcc -m32 -O2 -o "$TOP/build/t_probe" "$TOP/tools/t_probe.c" \
     "$TOP/src/probe.c" "$TOP/src/wavio.c" "$TOP/src/g711.c" \
     "$TOP/src/linemodel.c" "$TOP/src/impair.c" "$TOP/src/drift.c" -lm
 
-echo "== done: $TOP/build/hsfuser =="
+echo "== done: $OUTPUT =="
