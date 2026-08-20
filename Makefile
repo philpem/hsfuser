@@ -29,6 +29,7 @@ NEWER_OBJS := $(patsubst src/%.c,$(NEWER_OBJ)/%.o,$(filter %.c,$(NEWER_SRCS)))
 NEWER_RUNNER ?= direct
 NEWER_TIMEOUT ?= $(if $(HSF_NEWER_TIMEOUT),$(HSF_NEWER_TIMEOUT),180)
 NEWER_LOGDIR ?= $(if $(HSF_NEWER_LOGDIR),$(HSF_NEWER_LOGDIR),)
+NEWER_TIMER_TEST := $(BUILD_DIR)/t_newer_timer
 LEGACY_CFLAGS := -m32 -g -O1 -fno-strict-aliasing -Wall \
                  -Wno-unused-parameter -Wno-builtin-declaration-mismatch \
                  -I$(TOP)/third_party/slopmodem-pstn-model/include
@@ -175,10 +176,15 @@ test-newer: newer
 
 newer-test: test-newer
 
-check: all
+check: all $(NEWER_TIMER_TEST)
 	./build/t_resample
 	./build/t_dmframe
 	./build/t_g711
+	./$(NEWER_TIMER_TEST)
+
+$(NEWER_TIMER_TEST): Makefile tools/t_newer_timer.c src/newer_services.c
+	mkdir -p "$(dir $@)"
+	$(CC) $(NEWER_CFLAGS) tools/t_newer_timer.c src/newer_services.c -o "$@" -lpthread
 
 clean:
 	rm -rf "$(BUILD_DIR)"

@@ -87,6 +87,63 @@ current implementation clears the immediate request after the callback and
 then waits for the normal interval, matching the GPL `TimerThreadFunction`
 ordering.
 
+### Zero-delay and unchanged-interval behavior
+
+The deeper audit found two edge cases that were not covered by the original
+integration test. The first userspace timer set its immediate flag even when
+created with a zero delay. Because the worker treated that flag as runnable,
+the callback could spin continuously. The GPL code only calls `add_timer` when
+`InitialTimeOut` is non-zero, so zero-delay timers are disarmed.
+
+The first `OsSetPeriodicTimer` implementation also restarted the timer every
+time it was called, including when the requested interval was unchanged. The
+GPL implementation returns immediately when the interval is unchanged. This
+matters when the blob refreshes a timer from a control path: restarting the
+deadline can turn a fixed timeout into a sliding one.
+
+The adapter now tracks whether a timer is armed, waits without invoking the
+callback while disarmed, and preserves the existing deadline for an unchanged
+interval. `tools/t_newer_timer.c` covers zero-delay creation, arming,
+disarming, immediate first expiry, and destruction.
+
+## Sample-clock experiment
+
+The legacy harness makes the relationship explicit: `jiffies` and
+`do_gettimeofday()` are derived from the number of samples processed, and the
+timer queue is serviced from the sample pump. The newer adapter originally
+used host time for both `OsGetSystemTime()` and the timer worker. That is close
+to GPL behavior when the exchange is perfectly real-time, but it can diverge
+under scheduling load.
+
+`HSF_TIMER_CLOCK=sample` is now an experimental mode. The newer modem child
+advances a per-process clock by 128 samples per hardware tick; timer eligibility
+is determined by that clock, not by elapsed host time. A focused regression
+test covers the mode's basic scheduling behavior.
+
+The first end-to-end sample-clock run did not reach answer handling, so the
+mode is not the default and is not yet evidence of a fix. It demonstrates that
+changing the clock source alone is insufficient: the newer blob's timer worker,
+`OsSleep`, engine callbacks, and sample pump need a consistent scheduling
+contract before sample-locked timing can replace the current GPL-compatible
+wall-clock implementation.
+
+## SIP/RTP silence before media
+
+The SIP path does not currently stop the modem clock when RTP has not started.
+In DMFRAME mode the modem child advances one 128-sample tick on its own
+absolute schedule. `dmf_pull_block()` supplies zero PCM while its receive FIFO
+is priming or underruns, so the blob continues to receive sample blocks even
+when the d-modem/RTP side has supplied no audio frames. The new
+`rx_silence` counter in the modem progress log makes this explicit.
+
+Injecting additional zero socket frames at the SIP relay would therefore be
+redundant and could change FIFO priming and latency. The next useful SIP test
+is to compare `rx_silence`, modem tick progress, and the instant RTP becomes
+active. If ticks stop or the FIFO never reaches its required prefill, then
+null-frame injection belongs at that boundary; if ticks continue with silence,
+the remaining failure is in timer ordering, control signalling, or modem
+state rather than a missing audio clock.
+
 ## Current conclusion
 
 The current timer wrapper follows the observable GPL contract:

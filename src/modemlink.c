@@ -65,6 +65,7 @@ unsigned long modemlink_rings;
 int modemlink_answer_req;   /* ANSWER seen; main.c issues the ATA */
 int modemlink_hangup_req;   /* HANGUP seen; main.c issues the ATH */
 unsigned long modemlink_tx_nz, modemlink_rx_nz;
+unsigned long modemlink_rx_underruns;
 unsigned long modemlink_frames_in, modemlink_frames_out;
 
 /* The direct Smart Link adapter is an exchange as well as a wire converter:
@@ -217,7 +218,8 @@ static void transport(void *ctx, int idx, const uint16_t *txu, uint16_t *rxu,
         }
         read_frames();
 
-        dmf_pull_block(&g_dm, rx, (int)n);
+        if (!dmf_pull_block(&g_dm, rx, (int)n))
+            modemlink_rx_underruns++;
 
         for (unsigned i = 0; i < n; i++)
             if (tx[i]) tx_nonzero++;

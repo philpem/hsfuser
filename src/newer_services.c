@@ -45,6 +45,22 @@ static pthread_once_t time_once = PTHREAD_ONCE_INIT;
 static uint64_t time_epoch_ms;
 static void init_time_epoch(void) { time_epoch_ms = now_ms(); }
 
+static pthread_mutex_t sample_clock_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t sample_clock_ms;
+static int sample_timer_clock(void)
+{
+    const char *v = getenv("HSF_TIMER_CLOCK");
+    return v && !strcmp(v, "sample");
+}
+
+void newer_time_advance(UINT32 samples)
+{
+    if (!sample_timer_clock()) return;
+    pthread_mutex_lock(&sample_clock_lock);
+    sample_clock_ms += (uint64_t)samples * 1000 / 16000;
+    pthread_mutex_unlock(&sample_clock_lock);
+}
+
 void *F(OsAllocate)(UINT32 n) { return calloc(1, n); }
 void F(OsFree)(void *p) { free(p); }
 
@@ -90,6 +106,12 @@ BOOL F(OsLockTryUnlock)(HANDLE h) { if (!h) return 0; pthread_mutex_unlock(&((mu
 void F(OsSleep)(UINT32 ms) { usleep((useconds_t)ms * 1000); }
 UINT32 F(OsGetSystemTime)(void)
 {
+    if (sample_timer_clock()) {
+        pthread_mutex_lock(&sample_clock_lock);
+        uint64_t ms = sample_clock_ms;
+        pthread_mutex_unlock(&sample_clock_lock);
+        return (UINT32)ms;
+    }
     pthread_once(&time_once, init_time_epoch);
     return (UINT32)(now_ms() - time_epoch_ms);
 }
@@ -151,7 +173,9 @@ typedef struct timer {
     timer_cb cb;
     void *ref;
     int stop;
+    int armed;
     int immediate;
+    uint64_t due_ms;
     unsigned long callbacks;
 } timer_t_new;
 
@@ -160,7 +184,25 @@ static void *timer_main(void *arg)
     timer_t_new *t = arg;
     pthread_mutex_lock(&t->lock);
     while (!t->stop) {
-        if (!t->immediate && t->delay) {
+        if (!t->armed) {
+            pthread_cond_wait(&t->wake, &t->lock);
+            continue;
+        }
+        if (!t->immediate && sample_timer_clock()) {
+            /* Diagnostic/sample-clock mode deliberately does not use the
+             * host-clock deadline. Polling only controls callback latency;
+             * eligibility is determined by sample_clock_ms. */
+            pthread_mutex_unlock(&t->lock);
+            usleep(1000);
+            pthread_mutex_lock(&t->lock);
+            pthread_mutex_lock(&sample_clock_lock);
+            int due = sample_clock_ms >= t->due_ms;
+            pthread_mutex_unlock(&sample_clock_lock);
+            if (t->stop || !t->armed) continue;
+            if (due) t->immediate = 1;
+            continue;
+        }
+        if (!t->immediate) {
             struct timespec deadline;
             clock_gettime(CLOCK_MONOTONIC, &deadline);
             deadline.tv_sec += t->delay / 1000;
@@ -170,7 +212,8 @@ static void *timer_main(void *arg)
                 deadline.tv_nsec -= 1000000000L;
             }
             int rc = pthread_cond_timedwait(&t->wake, &t->lock, &deadline);
-            if (rc == ETIMEDOUT) t->immediate = 1;
+            if (rc != ETIMEDOUT) continue;
+            t->immediate = 1;
             continue;
         }
         t->immediate = 0;
@@ -189,6 +232,11 @@ static void *timer_main(void *arg)
              * that callback must not cause recursive timer re-entry. */
             pthread_mutex_lock(&t->lock);
             t->immediate = 0;
+            if (sample_timer_clock()) {
+                pthread_mutex_lock(&sample_clock_lock);
+                t->due_ms = sample_clock_ms + t->delay;
+                pthread_mutex_unlock(&sample_clock_lock);
+            }
             pthread_mutex_unlock(&t->lock);
         }
         pthread_mutex_lock(&t->lock);
@@ -210,7 +258,13 @@ HANDLE F(OsCreatePeriodicTimer)(UINT32 delay, timer_cb cb, timer_alloc a,
     pthread_condattr_destroy(&ca);
     t->delay = delay; t->cb = cb; t->ref = ref;
     /* GPL OsCreatePeriodicTimer queues the first expiry immediately. */
-    t->immediate = 1;
+    t->armed = delay != 0;
+    t->immediate = t->armed;
+    if (sample_timer_clock()) {
+        pthread_mutex_lock(&sample_clock_lock);
+        t->due_ms = sample_clock_ms + delay;
+        pthread_mutex_unlock(&sample_clock_lock);
+    }
     if (getenv("HSF_TRACE"))
         fprintf(stderr, "[hsf-new:timer] create delay=%u cb=%p ref=%p\n",
                 delay, (void *)cb, ref);
@@ -241,8 +295,18 @@ BOOL F(OsSetPeriodicTimer)(HANDLE h, UINT32 delay)
     timer_t_new *t = h;
     if (!t) return 0;
     pthread_mutex_lock(&t->lock);
+    if (delay == t->delay) {
+        pthread_mutex_unlock(&t->lock);
+        return delay != 0;
+    }
     t->delay = delay;
+    t->armed = delay != 0;
     t->immediate = 0;
+    if (sample_timer_clock()) {
+        pthread_mutex_lock(&sample_clock_lock);
+        t->due_ms = sample_clock_ms + delay;
+        pthread_mutex_unlock(&sample_clock_lock);
+    }
     pthread_cond_signal(&t->wake);
     pthread_mutex_unlock(&t->lock);
     return delay != 0;
@@ -252,7 +316,13 @@ void F(OsImmediateTimeOut)(HANDLE h)
     timer_t_new *t = h;
     if (!t) return;
     pthread_mutex_lock(&t->lock);
+    t->armed = 1;
     t->immediate = 1;
+    if (sample_timer_clock()) {
+        pthread_mutex_lock(&sample_clock_lock);
+        t->due_ms = sample_clock_ms;
+        pthread_mutex_unlock(&sample_clock_lock);
+    }
     if (getenv("HSF_TRACE"))
         fprintf(stderr, "[hsf-new:timer] immediate ref=%p callbacks=%lu\n",
                 t->ref, t->callbacks);

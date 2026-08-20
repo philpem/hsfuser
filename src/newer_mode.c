@@ -46,6 +46,7 @@ extern int HsfEngineInit(void);
 extern void HsfEngineExit(void);
 extern void newer_engine_lock(void);
 extern void newer_engine_unlock(void);
+extern void newer_time_advance(UINT32 samples);
 
 static void event_cb(void *ref, UINT32 mask)
 {
@@ -164,6 +165,7 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
         newer_engine_unlock();
         newer_engine_lock();
         hwloop_tick();
+        newer_time_advance(LINK_BLOCK_SAMPLES);
         UINT32 n = cnxthsf_7800205full_ComCtrl_Read(
             h, out + out_n, (UINT32)(sizeof(out) - 1 - out_n));
         newer_engine_unlock();

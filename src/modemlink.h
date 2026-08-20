@@ -16,5 +16,6 @@ extern int modemlink_answer_req;
 /* HANGUP seen; main.c issues the ATH. Debug only -- see link.h. */
 extern int modemlink_hangup_req;
 extern unsigned long modemlink_tx_nz, modemlink_rx_nz;
+extern unsigned long modemlink_rx_underruns;
 extern unsigned long modemlink_frames_in, modemlink_frames_out;
 #endif

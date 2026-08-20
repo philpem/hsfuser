@@ -407,10 +407,11 @@ int main(int argc, char **argv)
             }
             if ((n % 500) == 499) {
                 printf("modem[%s] blocks=%lu rings=%lu offhook=%d "
-                       "tx_nz=%lu rx_nz=%lu\n",
+                       "tx_nz=%lu rx_nz=%lu rx_silence=%lu\n",
                        role, modemlink_blocks, modemlink_rings,
                        hwloop_is_offhook(0),
-                       modemlink_tx_nz, modemlink_rx_nz);
+                       modemlink_tx_nz, modemlink_rx_nz,
+                       modemlink_rx_underruns);
                 fflush(stdout);
                 /* Under HSF_MEMTRACK=2, check the quarantined blocks now. The
                  * point is to report a write-after-free within ten seconds of
