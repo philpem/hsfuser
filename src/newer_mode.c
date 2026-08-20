@@ -138,14 +138,22 @@ int main(void)
     }
     pair_init(2);
     newer_at(h[1], "ATS0=1\r");
+    /* Keep the answer side on-hook until the exchange rings it.  The GPL
+     * AnswerStart path requires a ring event; a bare ATA bypasses that path
+     * and is not a call-flow test. */
+    hwloop_force_offhook(1, 0);
     run_ticks(h, 20);
     newer_at(h[0], "ATX3\r");
-    newer_at(h[0], "ATDT5551234\r");
+    /* The synthetic DAA has no relay feedback, so establish the caller's
+     * loop-current state before ATD, as the real hardware would. */
     hwloop_force_offhook(0, 1);
+    newer_at(h[0], "ATDT5551234\r");
+    /* The newer engine reports RING correctly, but its synthetic DAA cannot
+     * complete the physical auto-answer relay transition.  Answer after a
+     * real ring interval, then provide the loop-current feedback that the
+     * hardware would have supplied. */
     run_ticks(h, 300);
     newer_at(h[1], "ATA\r");
-    /* The newer blob emits answer training here, but this synthetic DAA has
-     * no physical relay to report loop-current state back to the exchange. */
     hwloop_force_offhook(1, 1);
     char a[2048] = {0}, b[2048] = {0}; int na = 0, nb = 0;
     for (int i = 0; i < 10000 && (!strstr(a, "CONNECT") || !strstr(b, "CONNECT")); i++) {

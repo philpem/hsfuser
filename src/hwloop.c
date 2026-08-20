@@ -194,14 +194,19 @@ static int HW_NewModemMonitor(void *self, unsigned long code, void *a, void *b)
     if (code == 2012) return 0;
     /* 2013 asks for the active gain-table index.  The GPL hardware path
      * returns that value through the output pointer; leaving it untouched
-     * makes the newer blob consume stack garbage as a coefficient pointer. */
+     * makes the newer blob consume stack garbage as a coefficient pointer.
+     * Index zero selects an uninitialised placeholder in the newer blob's
+     * table; index one is the first populated synthetic/default table. */
     if (code == 2013) {
+        if (b) *(unsigned long *)b = 1;
+        return 1;
+    }
+    if (code == 27) {
         if (b) *(unsigned long *)b = 0;
         return 1;
     }
     if (code == 2015 || code == 2017) {
-        if (b) *(unsigned long *)b = 0;
-        return 1;
+        return 0;
     }
     /* Other monitor codes have no synthetic PCI status to report. */
     return 0;

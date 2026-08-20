@@ -50,16 +50,20 @@ The newer blob calls the hardware monitor with codes 2012, 2013, 2015, and
 * 2012 is a probe with an optional buffer result.  Returning success without
   filling its descriptor makes the blob copy an uninitialised length.  The
   adapter therefore reports no result for this code.
-* 2013 requests the active gain-table index.  The adapter currently reports
-  index zero through the output pointer.
+* 2013 requests the active gain-table index.  Index zero selects an invalid
+  placeholder in the newer blob; index one is the first populated table and
+  removes the earlier pre-answer DSP crash.
 * 2015 and 2017 have output arguments, but their complete meanings are not
-  established.  The current adapter supplies zero-filled results and reports
-  success so execution can reach the DSP path.
+  established.  The current adapter reports them unavailable, matching the
+  optional-result behavior used for 2012.  Code 27 is reported successful with
+  a zero result, matching the old monitor's generic-success behavior.
 
-This is enough to eliminate the malformed-copy crash, but not yet enough for a
-successful call.  The current remaining failure is a null or invalid gain /
-filter-table pointer in the newer DSP path.  That points to missing hardware
-configuration/NVM data rather than a timer failure.
+The diagnostic now reaches the synthetic ring path: the answer side receives
+RING events, then is answered explicitly after a real ring interval because
+the synthetic DAA cannot provide physical relay feedback.  It still does not
+complete training.  Answer-side DSP reaches `hsfengine3552_` with a null
+coefficient/table entry, pointing to missing hardware configuration or sample
+queue setup rather than a timer failure.
 
 ## Current success criterion
 
