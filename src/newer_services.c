@@ -297,7 +297,7 @@ BOOL F(OsSetPeriodicTimer)(HANDLE h, UINT32 delay)
     pthread_mutex_lock(&t->lock);
     if (delay == t->delay) {
         pthread_mutex_unlock(&t->lock);
-        return delay != 0;
+        return 1;
     }
     t->delay = delay;
     t->armed = delay != 0;

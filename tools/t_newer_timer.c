@@ -32,6 +32,8 @@ int main(void)
     HANDLE idle = cnxthsf_7800205full_OsCreatePeriodicTimer(
         0, callback, NULL, NULL, NULL, NULL);
     if (!idle) return fail("zero-delay create failed");
+    if (cnxthsf_7800205full_OsSetPeriodicTimer(idle, 0) != 1)
+        return fail("unchanged zero-delay timer returned failure");
     usleep(40000);
     if (atomic_load(&callbacks) != 0)
         return fail("zero-delay timer fired while disarmed");

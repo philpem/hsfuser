@@ -148,11 +148,13 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
 
     static const char *answer_init[] = {
         "ATE0\r", "ATM0\r", "ATW2\r", "AT+MR=1\r", "AT+ER=1\r",
-        "AT+DR=1\r", "ATS0=1\r", NULL
+        "AT+DR=1\r", "AT+MS=V22B,0,2400,2400,2400,2400\r",
+        "ATS0=1\r", NULL
     };
     static const char *orig_init[] = {
         "ATE0\r", "ATM0\r", "ATW2\r", "AT+MR=1\r", "AT+ER=1\r",
-        "AT+DR=1\r", "ATX3\r", NULL
+        "AT+DR=1\r", "AT+MS=V22B,0,2400,2400,2400,2400\r",
+        "ATX3\r", NULL
     };
     const char **init = answer ? answer_init : orig_init;
     int init_i = 0;
@@ -217,7 +219,7 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
         }
         if (init[init_i] && blocks >= (unsigned long)(init_i + 1) * 25)
             engine_write(h, init[init_i++]);
-        if (!answer && !connected && init_i == 7 && blocks == 250) {
+        if (!answer && !connected && !init[init_i] && blocks == 250) {
             newer_engine_lock();
             hwloop_force_offhook(0, 1);
             newer_engine_unlock();

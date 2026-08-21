@@ -103,8 +103,12 @@ deadline can turn a fixed timeout into a sliding one.
 
 The adapter now tracks whether a timer is armed, waits without invoking the
 callback while disarmed, and preserves the existing deadline for an unchanged
-interval. `tools/t_newer_timer.c` covers zero-delay creation, arming,
-disarming, immediate first expiry, and destruction.
+interval. The unchanged-interval fast path also returns success even when the
+unchanged interval is zero, matching the GPL implementation's ordering:
+`OsSetPeriodicTimer` checks equality before treating zero as a cancellation
+request. `tools/t_newer_timer.c` covers zero-delay creation, unchanged
+zero-delay setting, arming, disarming, immediate first expiry, sample-clock
+eligibility, and destruction.
 
 ## Sample-clock experiment
 
@@ -126,6 +130,41 @@ changing the clock source alone is insufficient: the newer blob's timer worker,
 `OsSleep`, engine callbacks, and sample pump need a consistent scheduling
 contract before sample-locked timing can replace the current GPL-compatible
 wall-clock implementation.
+
+The most likely safe resolution to test first is therefore not a broader
+sample-clock rewrite, but exact GPL timer edge-case fidelity. The broader
+sample-locked design remains plausible, especially because the legacy wrapper
+ties `jiffies` to sample progress, but it should be tested only after the
+small API mismatches are eliminated.
+
+Follow-up testing on 2026-08-21 showed that this edge-case fix is a real API
+correction but not a complete resolution for the intermittent newer-blob call
+failure. The focused timer regression and `make check` passed. One traced
+newer end-to-end run passed, reaching `CONNECT` on both modems and exchanging
+payload, but the next traced run timed out: the answer side reported
+`NO CARRIER` after V.22bis rate reporting while the originator later reached
+`CONNECT`. A non-traced control run also timed out immediately after `ATDT`,
+and the current `HSF_TIMER_CLOCK=sample` experiment timed out before answer
+handling. That evidence rules out the zero-delay/unchanged-interval timer bug
+as the sole cause of the remaining instability.
+
+Deeper testing the same day moved the remaining failure away from the timer
+wrapper. Exchange-side state logging showed that both modem processes and the
+parent exchange continued to tick until timeout. In failed calls the answerer
+produced non-zero training audio for a bounded interval and then went silent
+while the originator was still transmitting; both sides eventually reported
+`NO CARRIER`. A realistic ring-only answer path did not auto-answer, delaying
+the forced `ATA` did not help, and adding a fixed 40 ms channel delay did not
+produce a pass.
+
+The repeatable result came from constraining the newer-blob integration test to
+the carrier it was already choosing in successful runs:
+`AT+MS=V22B,0,2400,2400,2400,2400`. Three traced default `make test-newer` runs
+then passed consecutively, with both modems reaching `CONNECT` and exchanging
+payload. The practical conclusion is that the local two-softmodem test should
+start with a known-simple V.22bis carrier. The broader auto-modulation path is
+still a separate training/channel-model problem, not evidence against the OS
+timer contract.
 
 ## SIP/RTP silence before media
 
