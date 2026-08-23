@@ -305,6 +305,97 @@ them needs testing again:
   normal pacing read) and the timer thread in `futex_do_wait`, with negligible
   CPU time.
 
+### Modelling the interrupt relationship (branch `wip/isr-preemption`)
+
+The lead above was followed. `HSF_ENGINE_MODEL` now selects the model at run
+time so all of them come from one binary; `global` is the default and is
+unchanged.
+
+* `isr` -- no global mutex; the blob's own primitives are the only exclusion.
+  **Reproducible SIGSEGV inside the engine on the sample path**, around block
+  840. From the core: thread 1 is
+  `hwloop_tick -> hsfengine1233_ -> ... -> hsfengine1072_`, thread 2 (the
+  worker) idle in `pthread_cond_timedwait`.
+* `irqlock` -- the global mutex models the interrupt-disable flag instead of the
+  engine: recursive, taken by the sample tick and by
+  `OsCriticalSectionAcquire/Release`, not held across the worker's callback nor
+  across the blocking peer round trip. No crash, but **0 passes in 4**.
+
+The `isr` crash identifies the part of the vendor contract a userspace port
+cannot inherit. `OsCriticalSectionAcquire` does `local_irq_save`, so on real
+hardware a worker inside its own critical section causes the sample interrupt to
+be **deferred** -- the interrupt side is excluded without acquiring anything.
+Here the sample tick is just another thread and runs straight through. `irqlock`
+restores that exclusion explicitly and still does not produce a call.
+
+### The convergent failure point
+
+Every failing configuration dies at the same place, and this is the sharpest
+signal in the investigation. Immediately after the **second**
+`DevMgr_ActivateMsParams - DigitalDelay not CALCULATED (0)`, the engine stops:
+
+| configuration | what happens after the second activation |
+| --- | --- |
+| `master`, failing run | goes quiet, then `NO CARRIER` |
+| `wip/hwloop-lock-split` | goes quiet, no result code |
+| `wip/recursive-oslocks` | goes quiet, no result code |
+| `HSF_ENGINE_MODEL=isr` | SIGSEGV on the sample path |
+| pre-split adapter (`1a92fe3`) | SIGSEGV at 4.3 s |
+
+In a *passing* `master` run the same two activations appear, but **5.6 s apart**
+rather than 1.46 s. So the starved worker is not making the modulation-parameter
+path work -- it is spacing the attempts far enough apart to survive it. That
+path, not the timer contract, is where the defect lives.
+
+### What the real hardware module returns (branch `wip/hw-monitor-2015`)
+
+`hwloop.c` stubs several `ModemMonitor` codes as "no data". The genuine module
+for this blob is vendored at
+`../hsfmodem/modules/imported/hsfpcibasic2-i386.O`, so what it returns can be
+read rather than guessed. `GetHwFuncs` (0xde0) yields the 41-slot table
+`hsfpcibasic212_` at `.data+0x20` -- slot 0 is `mov eax,1; ret` and slots 29-31
+are NULL, confirming hwloop.c's layout. Each slot is a C++ thunk; `Create` is
+`operator new(0x410)` plus a constructor that stores `hsfpcibasic2306_+8` as the
+vtable, so slot 6 resolves through vtable+0x24 to `hsfpcibasic2130_` at 0x7760:
+
+```text
+0x7df (2015)  hwType != 1     -> *out = -17000, return TRUE
+              hwType == 1     -> *out = devid < 0x8a2 ? -7000 : 7000, TRUE
+0x7e1 (2017)  devid <= 0x883  -> return FALSE
+              otherwise       -> *(UINT16 *)out = hwType, TRUE
+0x1b/0x1c     *out = (0x870 <= devid <= 0x883)
+0x7f6 (2038)  *out = (devid == 0x88e)
+0x7e5 (2021)  devid == 0x870  -> *out = 2
+```
+
+So 2015 was reported unavailable when the real hardware always answers it, and
+2017 returning FALSE is correct for a pre-0x883 device. Implementing 2015 is
+**not** the fix: the `(%d)` in the `DigitalDelay` message is the monitor's
+return status, not the delay -- it tracks 0 -> 1 exactly as the stub's result
+changes, and the message is still emitted. -17000, -7000 and 7000 all still gave
+`connect=0/0`. The decode is reliable and reusable; the identification of 2015
+as the delay source is wrong.
+
+### On the record of connect rates
+
+A claim that the newer blob "has only ever reported 2400" would be too strong.
+Every **archived** newer run reports `+MRR: 2400, 2400`, but the archive begins
+at `newer-20260820T194524Z`, which is after both the one-blob-per-process split
+(`f04db58`, 17:59) and the harness that does the archiving (`e35c3c3`, 19:44).
+The adapter's first five hours -- `baf95d2` 14:51 through `da02477` 20:00 --
+left no logs at all, and that window is the two-instances-in-one-process
+arrangement. Rebuilding and running that arrangement today gives an immediate
+SIGSEGV, 3 for 3, at the same point as everything else, so it neither confirms
+nor refutes a higher rate having been seen there.
+
+Two HSF modems reaching V.34 33600 **is** solidly recorded -- 53 instances of
+`+MRR: 33600, 33600` -- but all of it is the *legacy* build (the Aug 17-18
+captures, `exchangetest.py`, the SIP paths), which is a different blob through
+`exchange.c` with its line model, impairments, echo and drift. The newer
+adapter's exchange has no channel model at all: `newer_mode.c` cross-connects
+the two ends losslessly with **zero** propagation delay, where even the older
+in-process `pair.c` had one block (8 ms) each way.
+
 ### Where to look next
 
 The one thing that has *not* been checked is what the blob does differently on
