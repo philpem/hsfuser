@@ -460,6 +460,39 @@ either defect. The decode route -- `GetHwFuncs` to the 41-slot table, thunk to
 the C++ vtable, then the sub-object handler -- is reusable for the codes still
 stubbed.
 
+### The channel model, and what it says
+
+The newer exchange now has the same channel the legacy one does -- the same
+objects, the same `CHAN_*` names, the same order of application -- and it is
+**passive by default**: with no `CHAN_*` variable set nothing is allocated and
+the exchange is the plain cross-connect it always was. Measured at 3 passes in 6
+with the model off, against 3 in 6 for the previous `master`, so the default
+path is unchanged.
+
+That default is deliberate. This exchange exists to test the modem, and a
+channel that quietly imposed loss, delay or a frequency response would make
+every failure ambiguous between the modem and the harness.
+
+The first results are a caution rather than a fix. One run each:
+
+| channel | result |
+| --- | --- |
+| `CHAN_DELAY_MS=8` | `connect=0/0`, no rate report |
+| `CHAN_DELAY_MS=8 CHAN_ATTEN_DB=6` | `connect=0/0`, no rate report |
+| `CHAN_LINE=1 CHAN_DELAY_MS=8` | `connect=0/0`, no rate report |
+| `CHAN_LINE=1 CHAN_DELAY_MS=8 CHAN_ATTEN_DB=6 CHAN_SNR=40` | `connect=0/0`, no rate report |
+| `CHAN_ECHO_MS=4 CHAN_ECHO_DB=20` | `connect=0/0`, no rate report |
+
+The qualitative part matters more than the pass/fail, because one run at a
+roughly even base rate proves little on its own: **none of these reached even a
+`+MRR` line**, where an ordinary `master` failure normally does. Eight
+milliseconds is less delay than any real telephone line, and the older
+in-process `pair.c` imposed exactly that much. So the channel does not unlock
+V.34 -- on this evidence the newer datapump cannot presently tolerate a channel
+at all, which is a sharper statement of the same fragility everything else in
+this note keeps running into, and it is consistent with a modem that only
+completes a call when its own worker is starved.
+
 ### Where to look next
 
 The one thing that has *not* been checked is what the blob does differently on
@@ -470,14 +503,6 @@ the `DevMgr_ActivateMsParams` reactivations that are 5.6 s apart on master come
 
 Two concrete leads, in order of cost:
 
-0. **The channel.** The newer exchange in `newer_mode.c` cross-connects the two
-   ends losslessly with zero propagation delay and no channel model at all,
-   where the legacy `exchange.c` that reached 33600 has a line model,
-   impairments, echo and drift, and even the older in-process `pair.c` had one
-   block each way. Wiring the existing model in is the most direct test of the
-   rate ceiling. It must default to **passive**: present as a plain
-   cross-connect unless explicitly instructed to model something, exactly as
-   `impair_env`/`echo_env` already gate on `CHAN_*`.
 1. `request_irq` in `../hsfmodem/modules/osresour.c` shows the sample path is a
    real hard interrupt handler, and `OsCriticalSectionAcquire` disables local
    interrupts around the engine's own critical sections. So on real hardware the
