@@ -46,6 +46,7 @@ extern int HsfEngineInit(void);
 extern void HsfEngineExit(void);
 extern void newer_engine_lock(void);
 extern void newer_engine_unlock(void);
+extern int newer_engine_split_tick(void);
 extern void newer_time_advance(UINT32 samples);
 
 static void event_cb(void *ref, UINT32 mask)
@@ -179,15 +180,27 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
     };
     const char **init = answer ? answer_init : orig_init;
     int init_i = 0;
+    const int split = newer_engine_split_tick();
 
     while (modemlink_alive() && blocks < run_blocks() + 2000) {
         if (getenv("HSF_TRACE") && (blocks < 10 || (blocks % 100) == 0))
             fprintf(stderr, "[newer modem] %s tick %lu\n", role, blocks);
         newer_engine_lock();
         modemlink_service();
+        if (split) hwloop_capture();
         newer_engine_unlock();
-        newer_engine_lock();
-        hwloop_tick();
+        if (split) {
+            /* The peer round trip blocks for almost the whole 8 ms block.
+             * Under any model where the engine lock stands for the interrupt
+             * being off, holding it across that would keep the blob's periodic
+             * worker out for the entire period. */
+            hwloop_exchange();
+            newer_engine_lock();
+            hwloop_deliver();
+        } else {
+            newer_engine_lock();
+            hwloop_tick();
+        }
         newer_time_advance(LINK_BLOCK_SAMPLES);
         UINT32 n = cnxthsf_7800205full_ComCtrl_Read(
             h, out + out_n, (UINT32)(sizeof(out) - 1 - out_n));
@@ -399,7 +412,20 @@ done:
         kill(l[i].pid, SIGTERM);
     }
     int status[2];
-    for (int i = 0; i < 2; i++) waitpid(l[i].pid, &status[i], 0);
+    for (int i = 0; i < 2; i++) {
+        waitpid(l[i].pid, &status[i], 0);
+        /* A child that dies on a signal takes its audio socket with it, and the
+         * exchange's read then fails and ends the run early. Without this the
+         * only symptom is a low block count, which reads like a clean stop. */
+        if (WIFSIGNALED(status[i]) && WTERMSIG(status[i]) != SIGTERM)
+            printf("[newer exchange] line %d KILLED by signal %d%s\n",
+                   i, WTERMSIG(status[i]),
+                   WCOREDUMP(status[i]) ? " (core dumped)" : "");
+        else if (WIFEXITED(status[i]) && WEXITSTATUS(status[i]))
+            printf("[newer exchange] line %d exited %d\n",
+                   i, WEXITSTATUS(status[i]));
+    }
+    fflush(stdout);
     return (l[0].connected && l[1].connected && l[1].data && l[0].reply)
          ? 0 : 5;
 }

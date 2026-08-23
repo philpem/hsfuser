@@ -29,10 +29,102 @@ typedef void (*timer_cb)(void *);
 typedef void *(*timer_alloc)(unsigned, void *);
 typedef void (*timer_free)(void *, void *);
 
-static pthread_mutex_t engine_mutex = PTHREAD_MUTEX_INITIALIZER;
+/*
+ * How entry into the engine is serialised. HSF_ENGINE_MODEL picks one of three
+ * models; the differences between them are the whole of this investigation.
+ *
+ * What the vendor driver actually does. The sample path is a real hard
+ * interrupt handler -- ../hsfmodem/modules/osresour.c hooks it with request_irq
+ * -- and the periodic worker runs in process context on a single kernel thread.
+ * So the sample callback PREEMPTS the worker. The engine is written for that,
+ * and OsCriticalSectionAcquire does local_irq_save: while the worker is inside
+ * one of its own critical sections, the interrupt is DEFERRED and the sample
+ * callback does not start at all.
+ *
+ * That last point is the one a userspace port cannot inherit for free. On real
+ * hardware the interrupt side is excluded from the worker's critical sections
+ * without acquiring anything; here it is just another thread.
+ *
+ *   HSF_ENGINE_MODEL=global (default)
+ *       One mutex held across every entry into the engine, including the whole
+ *       of the worker's callback and the whole of the sample tick -- and the
+ *       sample tick blocks on the peer socket for nearly the entire block
+ *       period. The worker is left only the gap between one unlock and the
+ *       next, and measures about 2 callbacks a second against a nominal 50.
+ *
+ *   HSF_ENGINE_MODEL=isr
+ *       No global mutex at all; the blob's own primitives are the only
+ *       exclusion. Faithful to how the blob is written, but not to how it is
+ *       protected: the sample tick runs straight through a critical section the
+ *       worker is holding. Measured result is a SIGSEGV inside the engine on
+ *       the sample path, reproducibly around block 840.
+ *
+ *   HSF_ENGINE_MODEL=irqlock
+ *       The global mutex models the interrupt-disable flag rather than the
+ *       engine. It is recursive, and it is held by exactly the things that
+ *       hold off the interrupt on real hardware:
+ *         - the sample tick, for the tick only     (the ISR running)
+ *         - OsCriticalSectionAcquire/Release       (local_irq_save/restore)
+ *       It is NOT held across the worker's callback outside the worker's own
+ *       critical sections, and NOT across the blocking peer round trip -- which
+ *       is why this model also needs hwloop's capture/exchange/deliver split.
+ *       OsLock* stays a per-object recursive mutex: in GPL it is a sleeping
+ *       semaphore that asserts it is never called from interrupt context.
+ */
+enum engine_model { ENGINE_GLOBAL, ENGINE_ISR, ENGINE_IRQLOCK };
 
-void newer_engine_lock(void) { pthread_mutex_lock(&engine_mutex); }
-void newer_engine_unlock(void) { pthread_mutex_unlock(&engine_mutex); }
+static enum engine_model engine_model_v;
+static pthread_mutex_t engine_mutex;
+static pthread_once_t engine_model_once = PTHREAD_ONCE_INIT;
+
+static void engine_model_init(void)
+{
+    const char *v = getenv("HSF_ENGINE_MODEL");
+    pthread_mutexattr_t attr;
+
+    if (v && !strcmp(v, "isr")) engine_model_v = ENGINE_ISR;
+    else if (v && !strcmp(v, "irqlock")) engine_model_v = ENGINE_IRQLOCK;
+    else engine_model_v = ENGINE_GLOBAL;
+
+    pthread_mutexattr_init(&attr);
+    /* An interrupt-disable flag nests; a big engine lock did not have to. */
+    if (engine_model_v == ENGINE_IRQLOCK)
+        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&engine_mutex, &attr);
+    pthread_mutexattr_destroy(&attr);
+}
+
+static enum engine_model engine_model(void)
+{
+    pthread_once(&engine_model_once, engine_model_init);
+    return engine_model_v;
+}
+
+/* Held by the sample tick and, under irqlock, by the engine's own critical
+ * sections. Not held by the worker's callback except through those. */
+void newer_engine_lock(void)
+{
+    if (engine_model() != ENGINE_ISR) pthread_mutex_lock(&engine_mutex);
+}
+void newer_engine_unlock(void)
+{
+    if (engine_model() != ENGINE_ISR) pthread_mutex_unlock(&engine_mutex);
+}
+
+/* The worker's callback is wrapped in the engine lock only under the global
+ * model. Under isr and irqlock the worker runs concurrently with the sample
+ * tick, which is what the vendor driver does. */
+static int worker_takes_engine_lock(void)
+{
+    return engine_model() == ENGINE_GLOBAL;
+}
+
+/* Whether the caller must split the tick so the blocking peer round trip
+ * happens with no lock held. Only the global model can get away without it. */
+int newer_engine_split_tick(void)
+{
+    return engine_model() != ENGINE_GLOBAL;
+}
 
 static uint64_t now_ms(void)
 {
@@ -100,19 +192,61 @@ BOOL F(OsAtomicCompareAndSwapEx)(void *oldp, void *newp, void **addr, int size)
 }
 
 typedef struct { pthread_mutex_t m; } mutex_t;
-HANDLE F(OsCriticalSectionCreate)(void)
+
+/*
+ * Both GPL lock families are recursive: OsCriticalSectionAcquire keeps an
+ * owner_cpu and a nestcnt and increments it when the current owner acquires
+ * again, OsLockLock does the same keyed on `current`, and OsLockTry returns
+ * TRUE -- not FALSE -- when the caller already owns the lock. A default pthread
+ * mutex has none of that: a nested acquire deadlocks and a nested trylock
+ * reports failure.
+ *
+ * Correcting that on its own regressed the integration test (branch
+ * wip/recursive-oslocks, 0 passes in 6), because under the global model these
+ * locks are almost never contended -- the global mutex has already serialised
+ * everything -- so all the change does is flip the OsLockTry answer and send
+ * the blob down a path the harness does not support. Under the isr model they
+ * ARE the exclusion, and the GPL semantics are required rather than optional.
+ */
+static HANDLE mutex_create(void)
 {
     mutex_t *m = calloc(1, sizeof(*m));
-    if (m) pthread_mutex_init(&m->m, NULL);
+    pthread_mutexattr_t attr;
+
+    if (!m) return NULL;
+    pthread_mutexattr_init(&attr);
+    if (engine_model() != ENGINE_GLOBAL)
+        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&m->m, &attr);
+    pthread_mutexattr_destroy(&attr);
     return m;
+}
+
+/*
+ * A critical section is local_irq_save plus a spinlock. On a uniprocessor --
+ * which is what one blob instance in one process amounts to -- the spinlock is
+ * bookkeeping and the interrupt-disable is the actual exclusion, so under
+ * irqlock the engine lock is what an acquire has to take.
+ */
+HANDLE F(OsCriticalSectionCreate)(void)
+{
+    return mutex_create();
 }
 void F(OsCriticalSectionDestroy)(HANDLE h)
 {
     mutex_t *m = h; if (!m) return; pthread_mutex_destroy(&m->m); free(m);
 }
-void F(OsCriticalSectionAcquire)(HANDLE h) { if (h) pthread_mutex_lock(&((mutex_t *)h)->m); }
-void F(OsCriticalSectionRelease)(HANDLE h) { if (h) pthread_mutex_unlock(&((mutex_t *)h)->m); }
-HANDLE F(OsLockCreate)(void) { return F(OsCriticalSectionCreate)(); }
+void F(OsCriticalSectionAcquire)(HANDLE h)
+{
+    if (engine_model() == ENGINE_IRQLOCK) pthread_mutex_lock(&engine_mutex);
+    if (h) pthread_mutex_lock(&((mutex_t *)h)->m);
+}
+void F(OsCriticalSectionRelease)(HANDLE h)
+{
+    if (h) pthread_mutex_unlock(&((mutex_t *)h)->m);
+    if (engine_model() == ENGINE_IRQLOCK) pthread_mutex_unlock(&engine_mutex);
+}
+HANDLE F(OsLockCreate)(void) { return mutex_create(); }
 void F(OsLockDestroy)(HANDLE h) { F(OsCriticalSectionDestroy)(h); }
 void F(OsLockLock)(HANDLE h) { F(OsCriticalSectionAcquire)(h); }
 void F(OsLockUnlock)(HANDLE h) { F(OsCriticalSectionRelease)(h); }
@@ -320,12 +454,13 @@ static void *timer_main(void *arg)
             if (getenv("HSF_TRACE") && t->callbacks <= 3)
                 fprintf(stderr, "[hsf-new:timer] role=%s callback %lu delay=%u\n",
                         role_tag(), t->callbacks, t->delay);
-            newer_engine_lock();
+            int wrap = worker_takes_engine_lock();
+            if (wrap) newer_engine_lock();
             if (threshold_us)
                 lat_account(t, eligible_us, scheduled_us, now_us(),
                             threshold_us);
             t->cb(t->ref);
-            newer_engine_unlock();
+            if (wrap) newer_engine_unlock();
             /* GPL TimerThreadFunction always arms the normal interval after
              * the callback returns.  An OsImmediateTimeOut request made by
              * that callback must not cause recursive timer re-entry. */

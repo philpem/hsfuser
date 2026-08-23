@@ -4,6 +4,8 @@
 #include <stdint.h>
 
 #define HWLOOP_MAX_INSTANCES 4
+/* Largest block the staging buffers can carry; the engine asks for 128. */
+#define HWLOOP_MAX_BLOCK     1024
 
 /*
  * Called once per tick per modem instance.
@@ -17,7 +19,19 @@ typedef void (*hwloop_transport_fn)(void *ctx, int idx,
                                     unsigned n);
 
 void hwloop_set_transport(hwloop_transport_fn fn, void *ctx);
+
+/*
+ * hwloop_tick() = capture, exchange, deliver, per instance.
+ *
+ * Split them when the caller serialises engine entry with a lock. Only
+ * hwloop_exchange() -- the blocking peer round trip -- may run without that
+ * lock; capture and deliver touch the DMA rings and call the engine, so they
+ * must hold it. See the commentary in hwloop.c.
+ */
 void hwloop_tick(void);
+void hwloop_capture(void);
+void hwloop_exchange(void);
+void hwloop_deliver(void);
 int  hwloop_instance_count(void);
 int  hwloop_is_running(int idx);
 int  hwloop_is_offhook(int idx);
