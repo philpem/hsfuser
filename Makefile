@@ -20,8 +20,10 @@ NEWER_CFLAGS := -m32 -g -O1 -fno-strict-aliasing -Wall -Wextra \
                 -I$(TOP)/third_party/hsfmodem/include
 NEWER_SRCS := src/newer_mode.c src/newer_services.c src/hwloop.c \
               src/link.c src/resample.c src/dmframe.c src/modemlink.c \
+              src/impair.c src/linemodel.c src/echo.c src/drift.c \
               src/hwloop.h src/link.h src/modemlink.h src/newer_abi.h \
               src/dmframe.h src/resample.h \
+              src/impair.h src/linemodel.h src/echo.h src/drift.h \
               third_party/hsfmodem/include/comtypes.h \
               third_party/hsfmodem/include/comctrl_ex.h
 NEWER_OBJS := $(patsubst src/%.c,$(NEWER_OBJ)/%.o,$(filter %.c,$(NEWER_SRCS)))
@@ -124,11 +126,8 @@ $(NEWER_LINK_BLOB): $(NEWER_BLOB) | $(NEWER_OBJ)
 
 $(NEWER_BIN): $(NEWER_OBJS) $(NEWER_LINK_BLOB) Makefile
 	mkdir -p "$(dir $@)"
-	$(CC) -m32 -g -no-pie -o "$@" \
-		$(NEWER_OBJ)/newer_mode.o $(NEWER_OBJ)/newer_services.o \
-		$(NEWER_OBJ)/hwloop.o $(NEWER_OBJ)/link.o \
-		$(NEWER_OBJ)/resample.o $(NEWER_OBJ)/dmframe.o \
-		$(NEWER_OBJ)/modemlink.o $(NEWER_LINK_BLOB) -lpthread -lm
+	$(CC) -m32 -g -no-pie -o "$@" $(NEWER_OBJS) $(NEWER_LINK_BLOB) \
+		-lpthread -lm
 
 test-newer: newer
 	set -euo pipefail
