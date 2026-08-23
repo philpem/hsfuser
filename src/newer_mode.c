@@ -186,8 +186,16 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
         newer_engine_lock();
         modemlink_service();
         newer_engine_unlock();
+        /* The peer round trip is the pacing: it blocks for almost the whole
+         * 8 ms block. Holding the engine lock across it leaves the blob's own
+         * periodic worker -- which is how the engine posts and drains its
+         * work -- with only the nanoseconds between this unlock and the next
+         * lock in which to get in, and an unfair mutex means it usually does
+         * not. Measured waits of 0.15 to 3.9 s follow, which is what made
+         * training intermittent. See docs/timing-investigation.md. */
+        hwloop_transfer();
         newer_engine_lock();
-        hwloop_tick();
+        hwloop_deliver();
         newer_time_advance(LINK_BLOCK_SAMPLES);
         UINT32 n = cnxthsf_7800205full_ComCtrl_Read(
             h, out + out_n, (UINT32)(sizeof(out) - 1 - out_n));

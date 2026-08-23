@@ -432,28 +432,72 @@ void *GetNewBasic2Funcs(void)
 
 /* ------------------------------------------------------------- the tick */
 
+/*
+ * A tick is two halves, and they have opposite constraints.
+ *
+ * The transfer half moves one block to and from the peer. Where the peer is
+ * another process that is a blocking socket round trip, and it IS the pacing:
+ * it occupies almost the whole block period.
+ *
+ * The deliver half is the interrupt. It calls into the engine.
+ *
+ * Only the deliver half may run under whatever lock serialises entry to the
+ * engine. Real hardware never holds a driver lock while DMA fills a ring, and
+ * the vendor driver's periodic worker shares a work queue with the sample
+ * interrupt rather than being blocked behind it; a caller that wraps the whole
+ * tick in one lock starves that worker for as long as the transfer takes. See
+ * docs/timing-investigation.md. hwloop_tick() keeps both halves together for
+ * callers that hold no such lock.
+ */
+static void transfer_one(struct hwloop *h, int idx)
+{
+    unsigned n    = h->blockSamples;
+    unsigned ring = h->ringSamples;
+    unsigned pos  = h->cursor % ring;
+
+    /* Claim the block before the transport call, not after: the call can block
+     * for a whole block period, and the engine may reset the cursor
+     * (HW_Wakeup) while it does. The rings are circular and a block never
+     * straddles the end when ring % block == 0. */
+    h->cursor = (h->cursor + n) % ring;
+
+    /* Hand the just-produced Tx block to the transport, and let it fill the Rx
+     * block we are about to present to the engine. */
+    if (g_transport && h->txLine && h->rxLine)
+        g_transport(g_transport_ctx, idx, h->txLine + pos, h->rxLine + pos, n);
+}
+
+static void deliver_one(struct hwloop *h)
+{
+    /* One call per interrupt: (ctx, nLineSamples, nVoiceSamples, 0) */
+    h->samples(h->ctx, (unsigned short)h->blockSamples, 0, 0);
+}
+
+void hwloop_transfer(void)
+{
+    for (int i = 0; i < g_ninstances; i++) {
+        struct hwloop *h = g_instances[i];
+        if (!h || !h->inited || !h->samples) continue;
+        transfer_one(h, i);
+    }
+}
+
+void hwloop_deliver(void)
+{
+    for (int i = 0; i < g_ninstances; i++) {
+        struct hwloop *h = g_instances[i];
+        if (!h || !h->inited || !h->samples) continue;
+        deliver_one(h);
+    }
+}
+
 void hwloop_tick(void)
 {
     for (int i = 0; i < g_ninstances; i++) {
         struct hwloop *h = g_instances[i];
         if (!h || !h->inited || !h->samples) continue;
-
-        unsigned n    = h->blockSamples;
-        unsigned ring = h->ringSamples;
-        unsigned pos  = h->cursor % ring;
-
-        /* Hand the just-produced Tx block to the transport, and let it fill
-         * the Rx block we are about to present to the engine. The rings are
-         * circular and a block never straddles the end when ring % block == 0.
-         */
-        if (g_transport && h->txLine && h->rxLine)
-            g_transport(g_transport_ctx, i,
-                        h->txLine + pos, h->rxLine + pos, n);
-
-        h->cursor = (h->cursor + n) % ring;
-
-        /* One call per interrupt: (ctx, nLineSamples, nVoiceSamples, 0) */
-        h->samples(h->ctx, (unsigned short)n, 0, 0);
+        transfer_one(h, i);
+        deliver_one(h);
     }
 }
 

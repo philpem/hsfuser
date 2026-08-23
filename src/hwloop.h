@@ -17,7 +17,17 @@ typedef void (*hwloop_transport_fn)(void *ctx, int idx,
                                     unsigned n);
 
 void hwloop_set_transport(hwloop_transport_fn fn, void *ctx);
+
+/*
+ * hwloop_tick() = hwloop_transfer() then hwloop_deliver(), per instance.
+ *
+ * Split them when the caller serialises engine entry with a lock: the transfer
+ * blocks on the peer for most of a block period and must not hold that lock,
+ * while the deliver half is a call into the engine and must.
+ */
 void hwloop_tick(void);
+void hwloop_transfer(void);
+void hwloop_deliver(void);
 int  hwloop_instance_count(void);
 int  hwloop_is_running(int idx);
 int  hwloop_is_offhook(int idx);
