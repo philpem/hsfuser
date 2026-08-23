@@ -100,41 +100,11 @@ BOOL F(OsAtomicCompareAndSwapEx)(void *oldp, void *newp, void **addr, int size)
 }
 
 typedef struct { pthread_mutex_t m; } mutex_t;
-
-/*
- * Both GPL lock families are RECURSIVE, and neither of ours was.
- *
- * osservices.c OsCriticalSectionAcquire keeps an owner_cpu and a nestcnt and
- * simply increments the count when the current owner acquires again;
- * OsCriticalSectionRelease decrements it. OsLockLock/OsLockUnlock do the same
- * keyed on `current`, and OsLockTry returns TRUE -- not FALSE -- when the
- * caller already owns the lock.
- *
- * A default pthread mutex has none of that: a nested acquire deadlocks the
- * calling thread, and a nested trylock reports failure. Both fail silently.
- * The blob's periodic worker simply stops returning, the engine goes quiet
- * with no result code, and the call dies with no diagnostic.
- *
- * This stayed hidden while the worker was starved by the engine lock (see
- * docs/timing-investigation.md): running roughly 2 callbacks a second instead
- * of the vendor driver's 50, it rarely got as far as the nesting path.
- */
-static HANDLE mutex_create(void)
-{
-    mutex_t *m = calloc(1, sizeof(*m));
-    pthread_mutexattr_t attr;
-
-    if (!m) return NULL;
-    pthread_mutexattr_init(&attr);
-    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
-    pthread_mutex_init(&m->m, &attr);
-    pthread_mutexattr_destroy(&attr);
-    return m;
-}
-
 HANDLE F(OsCriticalSectionCreate)(void)
 {
-    return mutex_create();
+    mutex_t *m = calloc(1, sizeof(*m));
+    if (m) pthread_mutex_init(&m->m, NULL);
+    return m;
 }
 void F(OsCriticalSectionDestroy)(HANDLE h)
 {
@@ -142,12 +112,10 @@ void F(OsCriticalSectionDestroy)(HANDLE h)
 }
 void F(OsCriticalSectionAcquire)(HANDLE h) { if (h) pthread_mutex_lock(&((mutex_t *)h)->m); }
 void F(OsCriticalSectionRelease)(HANDLE h) { if (h) pthread_mutex_unlock(&((mutex_t *)h)->m); }
-HANDLE F(OsLockCreate)(void) { return mutex_create(); }
+HANDLE F(OsLockCreate)(void) { return F(OsCriticalSectionCreate)(); }
 void F(OsLockDestroy)(HANDLE h) { F(OsCriticalSectionDestroy)(h); }
 void F(OsLockLock)(HANDLE h) { F(OsCriticalSectionAcquire)(h); }
 void F(OsLockUnlock)(HANDLE h) { F(OsCriticalSectionRelease)(h); }
-/* GPL OsLockTry returns TRUE for the current owner; the recursive attribute is
- * what makes pthread_mutex_trylock agree. */
 BOOL F(OsLockTry)(HANDLE h) { return h && pthread_mutex_trylock(&((mutex_t *)h)->m) == 0; }
 BOOL F(OsLockTryUnlock)(HANDLE h) { if (!h) return 0; pthread_mutex_unlock(&((mutex_t *)h)->m); return 1; }
 
