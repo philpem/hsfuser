@@ -157,14 +157,52 @@ while the originator was still transmitting; both sides eventually reported
 the forced `ATA` did not help, and adding a fixed 40 ms channel delay did not
 produce a pass.
 
-The repeatable result came from constraining the newer-blob integration test to
-the carrier it was already choosing in successful runs:
-`AT+MS=V22B,0,2400,2400,2400,2400`. Three traced default `make test-newer` runs
-then passed consecutively, with both modems reaching `CONNECT` and exchanging
-payload. The practical conclusion is that the local two-softmodem test should
-start with a known-simple V.22bis carrier. The broader auto-modulation path is
-still a separate training/channel-model problem, not evidence against the OS
-timer contract.
+### Rejected: pinning the test to V.22bis
+
+One change did make the test pass repeatably: adding
+`AT+MS=V22B,0,2400,2400,2400,2400` to both init sequences. Three consecutive
+`make test-newer` runs then passed. That change has been removed from `master`
+and is preserved on the `bodge/v22b-pin` branch, because it suppresses the
+symptom without explaining it, and because the reasoning behind it was wrong:
+
+* Comparing the run logs shows the *auto-modulation* runs were already choosing
+  the same carrier. A passing pre-`AT+MS` run reports `+MCR: V22B`,
+  `+MRR: 2400, 2400` and `CONNECT 2400`, exactly like the pinned runs. The
+  `AT+MS` command therefore did not lower the connect rate, and removing it does
+  not raise it. It only shortened and de-randomised the negotiation, which
+  reduced the exposure window for the real defect.
+* Three consecutive passes is not evidence at the observed failure rate. At the
+  roughly 50% pass rate seen on the unpinned build, three passes in a row occur
+  by chance about one time in eight.
+
+Two separate defects were being conflated, and they should be tracked
+separately:
+
+1. **Instability.** Runs intermittently fail to complete training. See below.
+2. **Rate ceiling.** Under auto-modulation this pair negotiates V.22bis 2400 on
+   a lossless, zero-delay synthetic channel, not V.34. That is a pre-existing
+   result that the `AT+MS` pin hid rather than caused, and it is a separate
+   investigation: it points at V.8 / ANSam handling, the answer-tone path, or
+   the country/NVM defaults, not at the OS timer contract.
+
+### What the failing runs actually look like
+
+Comparing a passing and a failing run at the same commit, with `HSF_TRACE=1`:
+
+| event                        | passing run | failing run |
+| ---------------------------- | ----------- | ----------- |
+| originator `+MCR`/`+MRR`      | block ~1950 | block ~2450 |
+| answerer `+MCR`/`+MRR`        | block ~2000 | block ~2650 |
+| originator `CONNECT 2400`     | block ~3100 | block ~3430 |
+| answerer outcome              | `CONNECT 2400` at ~3050 | `NO CARRIER` at ~3130 |
+
+Both runs hold real time: the exchange's `clock_nanosleep` pacing never slips,
+and both children tick every block until the harness timeout. What differs is
+that in the failing run the whole training sequence starts ~500 blocks (4 s)
+late and the two ends drift ~200 blocks (1.6 s) apart, after which the answerer
+gives up. Audio delivery is deterministic here -- one block in and one block out
+per tick, driven by the exchange -- so the only run-to-run variable in the
+system is the scheduling of the blob's periodic timer callbacks.
 
 ## SIP/RTP silence before media
 
