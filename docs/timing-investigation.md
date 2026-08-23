@@ -396,6 +396,70 @@ adapter's exchange has no channel model at all: `newer_mode.c` cross-connects
 the two ends losslessly with **zero** propagation delay, where even the older
 in-process `pair.c` had one block (8 ms) each way.
 
+### Bisect: the newer blob has never connected above 2400
+
+Every commit that touched the newer adapter was rebuilt and run three times
+(`HSF_TRACE=1`, 6000 blocks). The answer is unambiguous:
+
+| commits | result |
+| --- | --- |
+| `baf95d2` .. `1a92fe3` (the whole pre-split, two-instances-in-one-process era) | never reaches a call at all -- `ComCtrl_Open` fails (rc 3) or SIGSEGV (rc 139), 3 tries each |
+| `f04db58` (the per-process split) | first commit that connects: `+MRR: 2400, 2400`, 3 of 3 |
+| `49ba1f6`, `e35c3c3`, `da02477` .. | `+MRR: 2400, 2400` |
+
+So the newer blob has reported 2400 from the first commit that could connect at
+all, and there is no commit at which it negotiated V.34. The caveat is that the
+pre-split commits fail *today*; they cannot be shown to have behaved this way on
+the day. But nothing in the range produces a higher rate.
+
+The recorded 33600 results -- 53 of them -- are the **legacy** build, and the
+"one call, then restart the wrapper" behaviour that goes with them is documented
+there too: it was heap corruption on the re-arm path, fixed by `src/memguard.c`
+and the commits around `169d4da` ("The answerer re-arms live: two calls, one
+child, 33600 both times").
+
+### Correlating the old driver's real symbols with the newer blob
+
+The 2000-era driver in `third_party/olitec/PCI_56K_V2/` still has its original
+symbol names, including full C++ mangling in `mod_basic2.o` -- the module
+`hwloop.c` reimplements. The newer blob and module are the same code with
+`osuniqredef.h` privatisation applied, so behaviour that is opaque in
+`hsfengineNNNN_` can often be read straight out of the old objects.
+
+That is how the `DigitalDelay` message was resolved.
+`mod_dev_mgr.o::SignalMgrReadBufferSwitchDelay` is a named function, and it says:
+
+```text
+hw->ModemMonitor(hwself, 0x17b, out, 2);
+if (*(UINT16 *)out > 5) *(UINT16 *)out = 5;   /* clamp  */
+*(UINT16 *)out <<= 7;                         /* x128 -> samples */
+```
+
+so the delay is a small count the hardware supplies, scaled to samples. The
+newer blob numbers its monitor codes differently, and following the newer
+module's own dispatch (see the decode above) identified what it actually asks
+for.
+
+**Monitor code 2012 is the gain table**, and `hwloop.c` was reporting it
+unavailable while answering 2013, which returns the active *index* into that
+table -- so the blob was indexing a table it had never been given. The real
+handler is `hsfpcibasic2223_` at 0x2350:
+
+```text
+0x7dc (2012)  self->[0x6c] <= 1 -> *a = 8;  b[0..7]  = tbl[0..7]
+              otherwise         -> *a = 16; b[0..15] = ...
+              tbl at .rodata+0xc0 = { 20, 60, 120, 160, 170, 210, 220, 260 }
+```
+
+`a` is a COUNT out and `b` is an ARRAY out, which is why an earlier attempt to
+return plain success made the blob copy an uninitialised length.
+
+Implemented on `wip/hw-gain-table` and measured: **3 passes in 6, against 3 in 6
+for master**, rate still 2400. It is a real correctness fix and not the fix for
+either defect. The decode route -- `GetHwFuncs` to the 41-slot table, thunk to
+the C++ vtable, then the sub-object handler -- is reusable for the codes still
+stubbed.
+
 ### Where to look next
 
 The one thing that has *not* been checked is what the blob does differently on
@@ -406,6 +470,14 @@ the `DevMgr_ActivateMsParams` reactivations that are 5.6 s apart on master come
 
 Two concrete leads, in order of cost:
 
+0. **The channel.** The newer exchange in `newer_mode.c` cross-connects the two
+   ends losslessly with zero propagation delay and no channel model at all,
+   where the legacy `exchange.c` that reached 33600 has a line model,
+   impairments, echo and drift, and even the older in-process `pair.c` had one
+   block each way. Wiring the existing model in is the most direct test of the
+   rate ceiling. It must default to **passive**: present as a plain
+   cross-connect unless explicitly instructed to model something, exactly as
+   `impair_env`/`echo_env` already gate on `CHAN_*`.
 1. `request_irq` in `../hsfmodem/modules/osresour.c` shows the sample path is a
    real hard interrupt handler, and `OsCriticalSectionAcquire` disables local
    interrupts around the engine's own critical sections. So on real hardware the
