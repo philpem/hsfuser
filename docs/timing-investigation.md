@@ -204,6 +204,136 @@ gives up. Audio delivery is deterministic here -- one block in and one block out
 per tick, driven by the exchange -- so the only run-to-run variable in the
 system is the scheduling of the blob's periodic timer callbacks.
 
+## The worker starvation finding (2026-08-23)
+
+This section supersedes the guesswork above. It is the first part of this
+investigation backed by a measurement rather than by an argument from the GPL
+source, and its conclusion is uncomfortable: **the adapter currently works only
+while the blob's periodic worker is starved, and every independent correction
+that lets the worker run at its proper rate kills the call outright.**
+
+### How the blob uses the periodic timer
+
+The timer is not a metronome, it is a work queue. `OsImmediateTimeOut` is the
+engine posting work and the callback is the worker draining it. That is plain in
+the GPL source (`../hsfmodem/modules/osservices.c`):
+
+* `TimeOutHandler` -- the kernel timer callback -- does not run the work. It
+  sets `TASK_QUEUED` and calls `OsThreadSchedule(OsMdmThread, ...)`.
+* `OsMdmThread` is a single kernel thread named `modem`, created once for the
+  first timer, so every timer's callbacks are serialised on it.
+* `TimerThreadFunction` runs the callback, clears `TASK_QUEUED`, and rearms with
+  `mod_timer(jiffies + MSECS_TO_TICKS(mSec))`.
+* `OsImmediateTimeOut` is `mod_timer(Timer, jiffies)` -- fire at the next tick.
+
+At HZ=100 a 20 ms interval, which is what the blob asks for, means the worker
+runs about **50 times a second**, and a posted item waits at most one jiffy.
+
+### What the adapter was actually doing
+
+`HSF_TIMERLAT=<ms>` measures the wait from a callback becoming runnable to it
+actually starting, split into the part spent getting the timer thread scheduled
+and the part spent blocked on the engine lock. On the unmodified adapter:
+
+```text
+sched = 0.00 - 0.05 ms          the thread is scheduled immediately
+lock  = 148, 180, 204, 250, 556, 3612, 3900 ms
+```
+
+and the resulting callback rate is about **2 per second** -- 25x slower than
+nominal, with individual work items waiting up to 3.9 seconds.
+
+The cause is structural, and it is in `newer_mode.c`, not in the timer. The
+child's loop held the engine lock across `hwloop_tick()`, and `hwloop_tick()`
+blocks inside the transport on the peer socket for almost the whole 8 ms block
+period. The lock is therefore held continuously; the only chance the timer
+thread ever gets is the few nanoseconds between one `newer_engine_unlock()` and
+the next `newer_engine_lock()`, and an ordinary pthread mutex has no fairness
+guarantee, so it usually loses that race. **How badly it loses varies from run
+to run, and that is the only non-deterministic quantity in the whole exchange:**
+audio is one block in and one block out per tick, paced by `clock_nanosleep`.
+It is the natural suspect for an intermittent failure.
+
+### Three corrections, one result
+
+Each of these was tried on its own, is independently justified by the GPL
+source, and each replaced an intermittent failure with a total one --
+`connect=0/0`: no rate report, no `NO CARRIER`, no result code at all, both
+engines simply idle. Each is preserved on a branch.
+
+| branch | change | result |
+| --- | --- | --- |
+| `wip/hwloop-lock-split` | split `hwloop_tick()` so the blocking peer round trip runs with no engine lock held | worker rate 2/s -> 44/s. `connect=0/0`, 0 of 2 |
+| `wip/hwloop-staged-split` | as above, but the DMA rings are touched only under the lock, via staging buffers | `connect=0/0`, 0 of 2 |
+| `wip/recursive-oslocks` | make `OsCriticalSection*` and `OsLock*` recursive, as the GPL ones are | `connect=0/0`, 0 of 6 |
+
+The last of those is worth spelling out, because it does not touch the lock
+structure at all. `OsCriticalSectionAcquire` and `OsLockLock` both keep an owner
+and a nest count and let the current owner re-acquire; `OsLockTry` returns TRUE,
+not FALSE, when the caller already owns the lock. Ours are plain pthread
+mutexes, so a nested acquire deadlocks the calling thread and a nested trylock
+reports failure. Correcting that flips a decision the blob makes about whether
+it may proceed -- and the path it then takes does not work here either.
+
+Three independent corrections, all in the direction of the documented vendor
+behaviour, all with the same outcome. That is the finding.
+
+### What that rules out
+
+Each of these was a live hypothesis and each was killed by evidence, so none of
+them needs testing again:
+
+* **The `AT+MS` pin lowered the connect rate.** No. Auto-modulation runs already
+  report `+MCR: V22B`, `+MRR: 2400, 2400`, `CONNECT 2400`.
+* **`HW_Wakeup` resets the ring cursor under the split.** No. `HW_Wakeup` never
+  fires during a call -- zero occurrences in every traced run.
+* **The transport races the engine on the DMA rings.** No.
+  `wip/hwloop-staged-split` confines all ring access to the locked steps and
+  fails identically.
+* **The sample clock and the wall clock disagree, so a correctly-paced worker
+  sees the wrong elapsed time.** No. `HSF_BLOCK_US` sweeps the exchange's block
+  period over 8000, 10667, 13333 and 16000 us -- 16 kHz down to 8 kHz for a
+  128-sample block. All four give `connect=0/0` with no rate report.
+* **`HSF_TRACE` or the run-length cap changes the outcome.** No. Both arms of
+  every comparison above were run at `HSF_TRACE=1` with the same block cap.
+* **The timer thread deadlocks or spins.** No. In the stuck state both children
+  have exactly two threads: the main thread in `unix_stream_data_wait` (the
+  normal pacing read) and the timer thread in `futex_do_wait`, with negligible
+  CPU time.
+
+### Where to look next
+
+The one thing that has *not* been checked is what the blob does differently on
+the path it takes when the worker keeps up. The evidence says the engine reaches
+a state it never reaches when starved, and then stops: in a failing split run
+the `DevMgr_ActivateMsParams` reactivations that are 5.6 s apart on master come
+1.46 s apart, and after the second one the engine posts no further work.
+
+Two concrete leads, in order of cost:
+
+1. `request_irq` in `../hsfmodem/modules/osresour.c` shows the sample path is a
+   real hard interrupt handler, and `OsCriticalSectionAcquire` disables local
+   interrupts around the engine's own critical sections. So on real hardware the
+   sample callback **preempts** the worker, and the blob is built for that. Our
+   single `engine_mutex` instead makes them mutually exclusive, which is a
+   coarser contract than the blob was written against, and the more often the
+   worker runs the more that difference bites. Modelling the ISR relationship
+   properly -- rather than serialising both behind one lock -- is the change
+   this evidence actually points at.
+2. Instrument which engine entry point stops being reached. The adapter has no
+   visibility inside the blob; correlating `ComCtrl_Monitor` state against the
+   worker rate would say what the engine believes has failed, instead of leaving
+   it to be inferred from silence.
+
+### Measuring anything here
+
+`make test-newer` is one sample of a coin whose bias is the thing under
+investigation. The measured pass rate on `master` is **3 of 6**. At that rate,
+three consecutive passes -- the evidence the `AT+MS` pin was landed on -- occur
+by chance about one time in eight. Use `tools/newer-runs.sh <n> <label>` and
+compare rates over at least a handful of runs, with `HSF_TRACE` and
+`NEWER_BLOCKS` identical in both arms.
+
 ## SIP/RTP silence before media
 
 The SIP path does not currently stop the modem clock when RTP has not started.
@@ -222,6 +352,10 @@ the remaining failure is in timer ordering, control signalling, or modem
 state rather than a missing audio clock.
 
 ## Current conclusion
+
+This section predates the measurement in "The worker starvation finding" above,
+which supersedes its optimism: the timer wrapper's *API* follows the GPL
+contract, but the rate at which the adapter lets it run does not.
 
 The current timer wrapper follows the observable GPL contract:
 
@@ -249,6 +383,12 @@ timeout requests. The newer integration test records complete run logs under
 make test-newer
 make test-newer NEWER_RUNNER=gdb
 ```
+
+`HSF_TIMERLAT=<ms>` reports timer callback latency, split into the scheduler
+wait and the engine-lock wait, and logs every callback later than the given
+threshold. `HSF_BLOCK_US` sets the exchange's real-time block period (on the
+`wip/hwloop-staged-split` branch). `tools/newer-runs.sh <n> <label> [make args]`
+repeats the test and reports a pass rate.
 
 When examining a failure, compare timer callback counts and delays with the
 modem's sample/IPC progress. A missing first callback, an interval that never
