@@ -205,7 +205,40 @@ static int HW_NewModemMonitor(void *self, unsigned long code, void *a, void *b)
         if (b) *(unsigned long *)b = 0;
         return 1;
     }
-    if (code == 2015 || code == 2017) {
+    /*
+     * 2015 is a signed hardware constant, and reporting it unavailable is not
+     * a neutral stub -- the blob then logs
+     * "DevMgr_ActivateMsParams - DigitalDelay not CALCULATED (0)".
+     *
+     * Recovered from the real module, ../hsfmodem/modules/imported/
+     * hsfpcibasic2-i386.O. GetHwFuncs returns a 41-slot table whose slot 6 is a
+     * thunk to a C++ method (vtable+0x24, hsfpcibasic2130_). Its dispatch on
+     * the monitor code decodes as:
+     *
+     *   0x7df (2015)  hwType != 1        -> *out = -17000, return TRUE
+     *                 hwType == 1        -> *out = devid < 0x8a2 ? -7000 : 7000
+     *   0x7e1 (2017)  devid <= 0x883     -> return FALSE
+     *                 otherwise          -> *(UINT16 *)out = hwType, TRUE
+     *   0x1b/0x1c     *out = (0x870 <= devid <= 0x883)
+     *   0x7f6 (2038)  *out = (devid == 0x88e)
+     *
+     * 2017 returning FALSE therefore matches a pre-0x883 device and is kept.
+     * HSF_HW_2015 overrides the value while the right synthetic device identity
+     * is still being established.
+     *
+     * UNPROVEN. Implementing this does change blob behaviour, but it does not
+     * supply DigitalDelay: the (%d) in "DigitalDelay not CALCULATED (%d)" is
+     * the monitor's RETURN STATUS, not the value -- it tracks 0 -> 1 exactly as
+     * this function's result changes, and the message is still emitted. Values
+     * -17000, -7000 and 7000 all still gave connect=0/0. So the decode above is
+     * good, the identification of 2015 as the delay source is not.
+     */
+    if (code == 2015) {
+        const char *v = getenv("HSF_HW_2015");
+        if (b) *(long *)b = v && *v ? atol(v) : -17000;
+        return 1;
+    }
+    if (code == 2017) {
         return 0;
     }
     /* Other monitor codes have no synthetic PCI status to report. */
