@@ -185,9 +185,17 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
             fprintf(stderr, "[newer modem] %s tick %lu\n", role, blocks);
         newer_engine_lock();
         modemlink_service();
+        hwloop_capture();
         newer_engine_unlock();
+        /* The peer round trip is the pacing: it blocks for almost the whole
+         * 8 ms block. Holding the engine lock across it leaves the blob's own
+         * periodic worker -- which is how the engine posts and drains its
+         * work -- only the nanoseconds between this unlock and the next lock
+         * in which to get in, and an unfair mutex means it usually does not.
+         * See docs/timing-investigation.md. */
+        hwloop_exchange();
         newer_engine_lock();
-        hwloop_tick();
+        hwloop_deliver();
         newer_time_advance(LINK_BLOCK_SAMPLES);
         UINT32 n = cnxthsf_7800205full_ComCtrl_Read(
             h, out + out_n, (UINT32)(sizeof(out) - 1 - out_n));
@@ -346,7 +354,18 @@ static int newer_exchange(const char *self)
     int16_t tx[2][LINK_BLOCK_SAMPLES], rx[2][LINK_BLOCK_SAMPLES];
     struct timespec next;
     clock_gettime(CLOCK_MONOTONIC, &next);
-    const long block_ns = (1000000000L / LINK_RATE) * LINK_BLOCK_SAMPLES;
+    /*
+     * Real-time period of one block. The default is the native rate --
+     * 128 samples at 16 kHz is 8 ms -- but it is the one knob that changes how
+     * much wall-clock time the blob's wall-clock timers see per block of audio
+     * without touching anything else, so HSF_BLOCK_US makes it settable for
+     * the experiment described in docs/timing-investigation.md.
+     */
+    const char *bus = getenv("HSF_BLOCK_US");
+    long block_us = bus && atol(bus) > 0
+                  ? atol(bus)
+                  : (1000000L / LINK_RATE) * LINK_BLOCK_SAMPLES;
+    const long block_ns = block_us * 1000L;
     unsigned long blocks = 0;
     const unsigned long max_blocks = run_blocks();
     int answered = 0;
