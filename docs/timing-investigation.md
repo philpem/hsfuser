@@ -257,9 +257,12 @@ It is the natural suspect for an intermittent failure.
 ### Three corrections, one result
 
 Each of these was tried on its own, is independently justified by the GPL
-source, and each replaced an intermittent failure with a total one --
+source, and each made the test dramatically worse. The failure they produce is
 `connect=0/0`: no rate report, no `NO CARRIER`, no result code at all, both
 engines simply idle. Each is preserved on a branch.
+
+`connect=0/0` is not unique to them -- it occurs in the `master` baseline too,
+once in six -- so the signal is the rate, not the mode.
 
 | branch | change | result |
 | --- | --- | --- |
@@ -276,7 +279,8 @@ reports failure. Correcting that flips a decision the blob makes about whether
 it may proceed -- and the path it then takes does not work here either.
 
 Three independent corrections, all in the direction of the documented vendor
-behaviour, all with the same outcome. That is the finding.
+behaviour, all with the same outcome: 0 passes in 2, 2 and 6 runs against 3 in 6
+for the unmodified adapter. That is the finding.
 
 ### What that rules out
 
@@ -328,7 +332,10 @@ Two concrete leads, in order of cost:
 ### Measuring anything here
 
 `make test-newer` is one sample of a coin whose bias is the thing under
-investigation. The measured pass rate on `master` is **3 of 6**. At that rate,
+investigation. The measured pass rate on `master` is **3 of 6** -- a small
+enough sample that the true rate could plausibly be anywhere from about a
+quarter to about three quarters, so treat it as "roughly half", not as 50%. At
+that rate,
 three consecutive passes -- the evidence the `AT+MS` pin was landed on -- occur
 by chance about one time in eight. Use `tools/newer-runs.sh <n> <label>` and
 compare rates over at least a handful of runs, with `HSF_TRACE` and
