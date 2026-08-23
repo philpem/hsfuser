@@ -493,6 +493,45 @@ at all, which is a sharper statement of the same fragility everything else in
 this note keeps running into, and it is consistent with a modem that only
 completes a call when its own worker is starved.
 
+### Call progress: there are no dialled digits
+
+The exchange answers 50 blocks after the caller's first transmit, which looks
+like it would cut the callee through while seven DTMF digits were still going
+out. Instrumenting the exchange shows the premise is wrong, in a way that
+matters more than the original worry.
+
+**This originator emits no DTMF at all.** Its first non-zero block arrives
+between **565 and 4981 blocks after `ATDT` -- 4 to 40 seconds** -- and sometimes
+not at all within a run. `master` behaves identically, so this is long-standing.
+What the `dialled` flag detects is not digits; it is the modem finally starting
+its calling tone. There are no digits for the callee to overhear, and nothing in
+the audio marks the end of dialling, so it cannot be detected by waiting for the
+line to fall quiet either.
+
+`feature/newer-call-progress` rings and answers on a fixed interval from
+seizure instead, which does not depend on the modem transmitting first, and adds
+the ringback a real exchange presents (400 + 450 Hz, UK cadence, `HSF_RINGBACK=0`
+silences the tone while keeping the timing). Measured:
+
+| variant | passes |
+| --- | --- |
+| `master` | 3 / 6 |
+| seizure-timed answer, with ringback tone | 0 / 4 |
+| seizure-timed answer, tone silenced | 1 / 5 |
+
+Both parts hurt and the timing hurts more, so the branch is not merged.
+
+The useful conclusion is about the rule it replaced. `blocks >= 300 &&
+l[0].dialled` is **load-bearing, not arbitrary**: it makes the callee answer
+just after the caller starts transmitting, whenever that turns out to be.
+Answering on a clock instead lets the callee begin its answer sequence while the
+caller is still tens of seconds from saying anything, and the handshake times
+out before the two ever meet. That is the same starved-worker slowness showing
+up in the call flow rather than in the timer trace.
+
+Neither legacy exchange models ringback either; `pair.c` says so outright, "no
+ringback modelled". So ringback is not what separates them from this one.
+
 ### Where to look next
 
 The one thing that has *not* been checked is what the blob does differently on
