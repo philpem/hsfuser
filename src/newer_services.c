@@ -41,6 +41,22 @@ static uint64_t now_ms(void)
     return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+static uint64_t now_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+/* Traces from both modem children land in one log, so every line has to say
+ * which child produced it.  newer_mode.c sets HSF_ROLE before anything here
+ * runs. */
+static const char *role_tag(void)
+{
+    const char *r = getenv("HSF_ROLE");
+    return r ? r : "?";
+}
+
 static pthread_once_t time_once = PTHREAD_ONCE_INIT;
 static uint64_t time_epoch_ms;
 static void init_time_epoch(void) { time_epoch_ms = now_ms(); }
@@ -177,7 +193,84 @@ typedef struct timer {
     int immediate;
     uint64_t due_ms;
     unsigned long callbacks;
+    /* Callback latency: from the moment the callback became runnable to the
+     * moment it actually starts.  That gap is the timer thread's wait for the
+     * scheduler plus its wait for the engine lock, and it is the only
+     * run-to-run variable in an otherwise deterministic exchange. */
+    uint64_t eligible_us;
+    uint64_t sched_sum_us, sched_max_us;
+    uint64_t lock_sum_us, lock_max_us;
+    unsigned long lat_n, lat_over;
 } timer_t_new;
+
+/*
+ * HSF_TIMERLAT=<ms>: report callback latency, logging any callback that starts
+ * <ms> or more after it became runnable, plus a rolling summary.
+ *
+ * The blob uses this timer as its work queue: OsImmediateTimeOut is the engine
+ * posting work, and the callback is the worker draining it.  The nominal
+ * interval is around a second, so the interesting number is not the period but
+ * how long a posted item waits.  That wait is split in two, because the two
+ * halves have different causes and different fixes:
+ *
+ *   sched  runnable -> timer thread scheduled and about to take the engine lock
+ *   lock   that point -> engine lock acquired (i.e. blocked behind whoever
+ *          else is inside the engine)
+ */
+#define LAT_REPORT 16
+static int lat_threshold_us(void)
+{
+    const char *v = getenv("HSF_TIMERLAT");
+    if (!v) return 0;
+    int ms = atoi(v);
+    return (ms > 0 ? ms : 5) * 1000;
+}
+
+/* Mark a timer runnable, remembering when.  Repeated requests before the
+ * callback runs keep the FIRST timestamp: the question being measured is how
+ * long the engine waited, not how often it asked. */
+static void mark_eligible(timer_t_new *t)
+{
+    if (!t->immediate) t->eligible_us = now_us();
+    t->immediate = 1;
+}
+
+static void lat_account(timer_t_new *t, uint64_t eligible_us,
+                        uint64_t scheduled_us, uint64_t locked_us,
+                        int threshold_us)
+{
+    uint64_t sched = scheduled_us - eligible_us;
+    uint64_t lock  = locked_us - scheduled_us;
+
+    t->lat_n++;
+    t->sched_sum_us += sched;
+    t->lock_sum_us  += lock;
+    if (sched > t->sched_max_us) t->sched_max_us = sched;
+    if (lock  > t->lock_max_us)  t->lock_max_us  = lock;
+    if (sched + lock >= (uint64_t)threshold_us) {
+        t->lat_over++;
+        fprintf(stderr,
+                "[hsf-new:timerlate] role=%s ref=%p cb=%lu "
+                "sched=%.2fms lock=%.2fms\n",
+                role_tag(), t->ref, t->callbacks,
+                sched / 1000.0, lock / 1000.0);
+    }
+    if (t->lat_n % LAT_REPORT == 0) {
+        fprintf(stderr,
+                "[hsf-new:timerlat] role=%s ref=%p delay=%u cb=%lu n=%lu "
+                "sched_mean=%.2fms sched_max=%.2fms "
+                "lock_mean=%.2fms lock_max=%.2fms late=%lu\n",
+                role_tag(), t->ref, t->delay, t->callbacks, t->lat_n,
+                (double)t->sched_sum_us / t->lat_n / 1000.0,
+                (double)t->sched_max_us / 1000.0,
+                (double)t->lock_sum_us / t->lat_n / 1000.0,
+                (double)t->lock_max_us / 1000.0, t->lat_over);
+        t->sched_sum_us = t->sched_max_us = 0;
+        t->lock_sum_us = t->lock_max_us = 0;
+        t->lat_n = 0;
+        t->lat_over = 0;
+    }
+}
 
 static void *timer_main(void *arg)
 {
@@ -199,7 +292,7 @@ static void *timer_main(void *arg)
             int due = sample_clock_ms >= t->due_ms;
             pthread_mutex_unlock(&sample_clock_lock);
             if (t->stop || !t->armed) continue;
-            if (due) t->immediate = 1;
+            if (due) mark_eligible(t);
             continue;
         }
         if (!t->immediate) {
@@ -213,18 +306,24 @@ static void *timer_main(void *arg)
             }
             int rc = pthread_cond_timedwait(&t->wake, &t->lock, &deadline);
             if (rc != ETIMEDOUT) continue;
-            t->immediate = 1;
+            mark_eligible(t);
             continue;
         }
+        uint64_t eligible_us = t->eligible_us;
         t->immediate = 0;
         if (!t->cb) continue;
         pthread_mutex_unlock(&t->lock);
         {
+            int threshold_us = lat_threshold_us();
+            uint64_t scheduled_us = threshold_us ? now_us() : 0;
             t->callbacks++;
             if (getenv("HSF_TRACE") && t->callbacks <= 3)
-                fprintf(stderr, "[hsf-new:timer] callback %lu delay=%u\n",
-                        t->callbacks, t->delay);
+                fprintf(stderr, "[hsf-new:timer] role=%s callback %lu delay=%u\n",
+                        role_tag(), t->callbacks, t->delay);
             newer_engine_lock();
+            if (threshold_us)
+                lat_account(t, eligible_us, scheduled_us, now_us(),
+                            threshold_us);
             t->cb(t->ref);
             newer_engine_unlock();
             /* GPL TimerThreadFunction always arms the normal interval after
@@ -259,15 +358,15 @@ HANDLE F(OsCreatePeriodicTimer)(UINT32 delay, timer_cb cb, timer_alloc a,
     t->delay = delay; t->cb = cb; t->ref = ref;
     /* GPL OsCreatePeriodicTimer queues the first expiry immediately. */
     t->armed = delay != 0;
-    t->immediate = t->armed;
+    if (t->armed) mark_eligible(t);
     if (sample_timer_clock()) {
         pthread_mutex_lock(&sample_clock_lock);
         t->due_ms = sample_clock_ms + delay;
         pthread_mutex_unlock(&sample_clock_lock);
     }
     if (getenv("HSF_TRACE"))
-        fprintf(stderr, "[hsf-new:timer] create delay=%u cb=%p ref=%p\n",
-                delay, (void *)cb, ref);
+        fprintf(stderr, "[hsf-new:timer] role=%s create delay=%u cb=%p ref=%p\n",
+                role_tag(), delay, (void *)cb, ref);
     if (pthread_create(&t->thread, NULL, timer_main, t) != 0) {
         pthread_cond_destroy(&t->wake);
         pthread_mutex_destroy(&t->lock);
@@ -317,15 +416,15 @@ void F(OsImmediateTimeOut)(HANDLE h)
     if (!t) return;
     pthread_mutex_lock(&t->lock);
     t->armed = 1;
-    t->immediate = 1;
+    mark_eligible(t);
     if (sample_timer_clock()) {
         pthread_mutex_lock(&sample_clock_lock);
         t->due_ms = sample_clock_ms;
         pthread_mutex_unlock(&sample_clock_lock);
     }
     if (getenv("HSF_TRACE"))
-        fprintf(stderr, "[hsf-new:timer] immediate ref=%p callbacks=%lu\n",
-                t->ref, t->callbacks);
+        fprintf(stderr, "[hsf-new:timer] role=%s immediate ref=%p callbacks=%lu\n",
+                role_tag(), t->ref, t->callbacks);
     pthread_cond_signal(&t->wake);
     pthread_mutex_unlock(&t->lock);
 }

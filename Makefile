@@ -27,7 +27,12 @@ NEWER_SRCS := src/newer_mode.c src/newer_services.c src/hwloop.c \
 NEWER_OBJS := $(patsubst src/%.c,$(NEWER_OBJ)/%.o,$(filter %.c,$(NEWER_SRCS)))
 
 NEWER_RUNNER ?= direct
-NEWER_TIMEOUT ?= $(if $(HSF_NEWER_TIMEOUT),$(HSF_NEWER_TIMEOUT),180)
+# Length of one integration run, in 8 ms exchange blocks.
+NEWER_BLOCKS ?= $(if $(HSF_NEWER_BLOCKS),$(HSF_NEWER_BLOCKS),12000)
+# A failing run only prints its connect/data/reply summary when the exchange
+# reaches its own block limit, so the timeout has to outlast that. Cutting it
+# short turns every failure into an uninformative exit 124.
+NEWER_TIMEOUT ?= $(if $(HSF_NEWER_TIMEOUT),$(HSF_NEWER_TIMEOUT),$(shell expr $(NEWER_BLOCKS) \* 8 / 1000 + 45))
 NEWER_LOGDIR ?= $(if $(HSF_NEWER_LOGDIR),$(HSF_NEWER_LOGDIR),)
 NEWER_TIMER_TEST := $(BUILD_DIR)/t_newer_timer
 LEGACY_CFLAGS := -m32 -g -O1 -fno-strict-aliasing -Wall \
@@ -143,6 +148,7 @@ test-newer: newer
 		echo "worktree: $(TOP)"
 		echo "branch: $$(git -C "$(TOP)" branch --show-current)"
 		echo "commit: $$(git -C "$(TOP)" rev-parse HEAD)"
+		echo "blocks: $(NEWER_BLOCKS)"
 		echo "timeout: $(NEWER_TIMEOUT)s"
 		echo "runner: $(NEWER_RUNNER)"
 		echo "logdir: $$logdir"
@@ -150,10 +156,12 @@ test-newer: newer
 	echo "build: PASS" | tee -a "$$report"
 	set +e
 	if [[ "$(NEWER_RUNNER)" == gdb ]]; then
+		HSF_NEWER_BLOCKS="$(NEWER_BLOCKS)" \
 		timeout --signal=TERM "$(NEWER_TIMEOUT)" gdb -q -batch \
 			-ex run -ex 'thread apply all bt 16' \
 			--args "$(NEWER_BIN)" newer-exchange >"$$run_log" 2>&1
 	else
+		HSF_NEWER_BLOCKS="$(NEWER_BLOCKS)" \
 		timeout --signal=TERM "$(NEWER_TIMEOUT)" "$(NEWER_BIN)" \
 			newer-exchange >"$$run_log" 2>&1
 	fi

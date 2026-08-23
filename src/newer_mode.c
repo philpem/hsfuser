@@ -109,11 +109,34 @@ static void map_dmi(void)
 
 static void engine_write(HANDLE h, const char *s)
 {
+    const char *role = getenv("HSF_ROLE");
+
     newer_engine_lock();
     cnxthsf_7800205full_ComCtrl_Write(h, (void *)s, (UINT32)strlen(s));
     newer_engine_unlock();
-    printf("[newer modem] >> %s", s);
+    /* Both children share one log: name the sender, and print the command on a
+     * line of its own so an interleaved write cannot hide it. */
+    printf("[newer modem] %s >> %.*s\n", role ? role : "?",
+           (int)strcspn(s, "\r\n"), s);
     fflush(stdout);
+}
+
+/*
+ * Run length in 8 ms blocks.  The exchange stops at this many; each child
+ * allows a margin so that the exchange, not a child, ends the run.  Shortening
+ * it is what makes a statistically useful number of repeat runs affordable:
+ * the call outcome is decided well before block 4000, and the rest of the
+ * default 12000 is only there to leave room for a slow connect.
+ */
+static unsigned long run_blocks(void)
+{
+    const char *v = getenv("HSF_NEWER_BLOCKS");
+    char *end;
+    unsigned long n;
+
+    if (!v || !*v) return 12000;
+    n = strtoul(v, &end, 10);
+    return (*end || !n) ? 12000 : n;
 }
 
 static int modem_child(int audio_fd, int ctl_fd, const char *role)
@@ -157,7 +180,7 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
     const char **init = answer ? answer_init : orig_init;
     int init_i = 0;
 
-    while (modemlink_alive() && blocks < 14000) {
+    while (modemlink_alive() && blocks < run_blocks() + 2000) {
         if (getenv("HSF_TRACE") && (blocks < 10 || (blocks % 100) == 0))
             fprintf(stderr, "[newer modem] %s tick %lu\n", role, blocks);
         newer_engine_lock();
@@ -325,9 +348,10 @@ static int newer_exchange(const char *self)
     clock_gettime(CLOCK_MONOTONIC, &next);
     const long block_ns = (1000000000L / LINK_RATE) * LINK_BLOCK_SAMPLES;
     unsigned long blocks = 0;
+    const unsigned long max_blocks = run_blocks();
     int answered = 0;
 
-    while (blocks < 12000 && (!l[1].data || !l[0].reply)) {
+    while (blocks < max_blocks && (!l[1].data || !l[0].reply)) {
         if (getenv("HSF_TRACE") && (blocks < 10 || (blocks % 100) == 0))
             fprintf(stderr, "[newer exchange] read block %lu\n", blocks);
         for (int i = 0; i < 2; i++)
