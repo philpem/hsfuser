@@ -396,14 +396,70 @@ static void channel_receive(int i, int peer, int16_t *rx)
 struct line {
     pid_t pid;
     int audio, ctl, offhook, dialled, connected, data, reply;
-    double phase[2];
+    unsigned long offhook_at;   /* block at which the line seized             */
+    double phase[2];            /* dial tone                                  */
+    double rb_phase[2];         /* ringback                                   */
     int16_t last[LINK_BLOCK_SAMPLES];
 };
+
+/*
+ * Call progress is timed from the SEIZURE, not from the caller's audio.
+ *
+ * `dialled` is a misleading name for what it detects. This originator emits no
+ * DTMF at all: instrumenting the exchange shows its first non-zero block
+ * arriving anywhere between 565 and 4981 blocks after ATDT -- 4 to 40 seconds
+ * -- and sometimes not at all within a run. What that flag catches is the modem
+ * starting its calling tone, long after any digits would have gone out.
+ *
+ * So there are no digits for the callee to overhear, and nothing in the audio
+ * marks the end of dialling. Waiting for it only adds delay to a call that is
+ * already slow. Ringing on a fixed interval after the line goes off-hook covers
+ * the dialling a real caller would have done, and does not depend on the modem
+ * transmitting anything first.
+ */
+static unsigned long env_blocks(const char *name, unsigned long dflt)
+{
+    const char *v = getenv(name);
+    char *end;
+    unsigned long n;
+
+    if (!v || !*v) return dflt;
+    n = strtoul(v, &end, 10);
+    return *end ? dflt : n;
+}
 
 static int nonzero(const int16_t *p)
 {
     for (unsigned i = 0; i < LINK_BLOCK_SAMPLES; i++) if (p[i]) return 1;
     return 0;
+}
+
+/*
+ * Ringback, as the calling party hears it while the exchange rings the callee:
+ * 400 + 450 Hz on the UK cadence, 0.4 s on, 0.2 s off, 0.4 s on, 2.0 s off.
+ *
+ * Neither legacy exchange models this -- pair.c says so outright, "no ringback
+ * modelled" -- so it is not what separates them from this one. It is here
+ * because a caller that has seized the line and hears digital silence is the
+ * one state a real exchange never presents. HSF_RINGBACK=0 silences the tone
+ * while keeping the timing, so the two can be told apart.
+ */
+static void ringback(struct line *l, int16_t *p, unsigned long since)
+{
+    const double a = 2.0 * M_PI * 400.0 / LINK_RATE;
+    const double b = 2.0 * M_PI * 450.0 / LINK_RATE;
+    /* Cadence in blocks: 50 on, 25 off, 50 on, 250 off = 3.0 s. */
+    unsigned long ph = since % 375;
+    int on = (ph < 50 || (ph >= 75 && ph < 125))
+             && env_blocks("HSF_RINGBACK", 1);
+
+    for (unsigned i = 0; i < LINK_BLOCK_SAMPLES; i++) {
+        p[i] = on ? (int16_t)(5000.0 * (sin(l->rb_phase[0]) + sin(l->rb_phase[1])))
+                  : 0;
+        l->rb_phase[0] += a; l->rb_phase[1] += b;
+        if (l->rb_phase[0] > 2 * M_PI) l->rb_phase[0] -= 2 * M_PI;
+        if (l->rb_phase[1] > 2 * M_PI) l->rb_phase[1] -= 2 * M_PI;
+    }
 }
 
 static void dialtone(struct line *l, int16_t *p)
@@ -478,6 +534,11 @@ static int newer_exchange(const char *self)
     const long block_ns = (1000000000L / LINK_RATE) * LINK_BLOCK_SAMPLES;
     unsigned long blocks = 0;
     const unsigned long max_blocks = run_blocks();
+    /* Dial tone for this long after seizure, then ringback for this long before
+     * the callee picks up. The defaults put the answer near where the previous
+     * fixed block-300 rule put it. */
+    const unsigned long ring_delay = env_blocks("HSF_RING_DELAY_BLOCKS", 50);
+    const unsigned long ringback_blocks = env_blocks("HSF_RINGBACK_BLOCKS", 50);
     int answered = 0;
 
     while (blocks < max_blocks && (!l[1].data || !l[0].reply)) {
@@ -488,24 +549,38 @@ static int newer_exchange(const char *self)
                 goto done;
         for (int i = 0; i < 2; i++) {
             service_ctl(&l[i], i);
+            if (l[i].offhook && !l[i].offhook_at) l[i].offhook_at = blocks;
+            if (!l[i].offhook) l[i].offhook_at = 0;
             if (l[i].offhook && nonzero(tx[i])) l[i].dialled = 1;
             memcpy(l[i].last, tx[i], sizeof(tx[i]));
             channel_transmit(i, tx[i]);
         }
         for (int i = 0; i < 2; i++) {
             int peer = i ^ 1;
+            unsigned long seized = l[i].offhook_at ? blocks - l[i].offhook_at : 0;
+
             if (l[i].offhook && l[peer].offhook) {
+                /* Answered: both ends cut through together. */
                 memcpy(rx[i], l[peer].last, sizeof(rx[i]));
                 channel_receive(i, peer, rx[i]);
-            } else if (l[i].offhook && !l[i].dialled)
+            } else if (l[i].offhook && seized < ring_delay) {
+                /* Seized, dialling: the exchange offers dial tone. */
                 dialtone(&l[i], rx[i]);
-            else
+            } else if (l[i].offhook) {
+                /* Dialled, callee not yet off-hook: the caller hears ringback. */
+                ringback(&l[i], rx[i], seized - ring_delay);
+            } else {
+                /* On-hook: nothing. The callee is on-hook throughout the
+                 * caller's dialling, so it never hears any of it. */
                 memset(rx[i], 0, sizeof(rx[i]));
+            }
         }
-        if (!l[1].offhook && l[0].offhook && l[0].dialled &&
-            (blocks % 24) == 0)
+        /* Ring the callee once the caller's dialling interval has elapsed. */
+        if (!l[1].offhook && l[0].offhook_at &&
+            blocks - l[0].offhook_at >= ring_delay && (blocks % 24) == 0)
             link_send_ctl(l[1].ctl, LINK_MSG_RING);
-        if (!answered && blocks >= 300 && l[0].dialled) {
+        if (!answered && l[0].offhook_at &&
+            blocks - l[0].offhook_at >= ring_delay + ringback_blocks) {
             link_send_ctl(l[1].ctl, LINK_MSG_ANSWER);
             answered = 1;
         }
