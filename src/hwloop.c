@@ -46,6 +46,16 @@ struct hwloop {
     uint16_t *rxLine, *txLine, *rxVoice, *txVoice;
 
     unsigned  cursor;              /* sample index into the rings */
+
+    /* Staging for a split tick: the peer round trip must happen with no engine
+     * lock held, but the DMA rings must not be touched while the engine may be
+     * running.  Capture Tx and hold the Rx block here across the blocking part
+     * so that only short, locked windows touch the rings. */
+    uint16_t  stage_tx[HWLOOP_MAX_BLOCK];
+    uint16_t  stage_rx[HWLOOP_MAX_BLOCK];
+    unsigned  staged_pos;
+    int       staged;
+
     int       inited;
     int       irq_hooked;
     int       irq_enabled;
@@ -432,29 +442,80 @@ void *GetNewBasic2Funcs(void)
 
 /* ------------------------------------------------------------- the tick */
 
+/*
+ * A tick is three steps, and the middle one has opposite constraints to the
+ * other two.
+ *
+ *   capture   [engine lock held]  take the Tx block the engine has produced
+ *   exchange  [NO engine lock]    the peer round trip -- blocking, and the
+ *                                 pacing: it occupies almost the whole period
+ *   deliver   [engine lock held]  install the Rx block, advance the ring, and
+ *                                 raise the sample interrupt
+ *
+ * Two constraints have to hold at once, and the obvious two-way split
+ * satisfies only one of them.
+ *
+ * The vendor driver's periodic worker is a kernel timer at HZ=100, so it runs
+ * roughly every 20 ms whatever the sample interrupt is doing. A caller that
+ * holds one lock across the whole tick starves it for as long as the peer
+ * round trip takes -- measured at 150 ms to 3.9 s against a 20 ms nominal.
+ *
+ * But the DMA rings still may not be touched while the engine might be inside
+ * them. On real hardware the engine's own critical sections disable local
+ * interrupts (osservices.c OsCriticalSectionAcquire) precisely so the sample
+ * ISR cannot land in the middle of one; a transport writing the rings from a
+ * second thread is not covered by that.
+ *
+ * Staging satisfies both: the rings are touched only inside the locked steps,
+ * and only by two 256-byte copies, while the blocking part holds nothing.
+ * hwloop_tick() runs all three in order for callers that hold no lock.
+ */
+static void capture_one(struct hwloop *h)
+{
+    unsigned n = h->blockSamples;
+
+    h->staged_pos = h->cursor % h->ringSamples;
+    h->staged = g_transport && h->txLine && h->rxLine
+                && n <= HWLOOP_MAX_BLOCK;
+    if (h->staged)
+        memcpy(h->stage_tx, h->txLine + h->staged_pos, n * sizeof(uint16_t));
+}
+
+static void exchange_one(struct hwloop *h, int idx)
+{
+    if (h->staged)
+        g_transport(g_transport_ctx, idx, h->stage_tx, h->stage_rx,
+                    h->blockSamples);
+}
+
+static void deliver_one(struct hwloop *h)
+{
+    unsigned n = h->blockSamples;
+
+    /* The rings are circular and a block never straddles the end when
+     * ring % block == 0. */
+    if (h->staged)
+        memcpy(h->rxLine + h->staged_pos, h->stage_rx, n * sizeof(uint16_t));
+    h->cursor = (h->cursor + n) % h->ringSamples;
+
+    /* One call per interrupt: (ctx, nLineSamples, nVoiceSamples, 0) */
+    h->samples(h->ctx, (unsigned short)n, 0, 0);
+}
+
+#define HWLOOP_EACH(body) \
+    for (int i = 0; i < g_ninstances; i++) { \
+        struct hwloop *h = g_instances[i]; \
+        if (!h || !h->inited || !h->samples) continue; \
+        (void)i; body; \
+    }
+
+void hwloop_capture(void)  { HWLOOP_EACH(capture_one(h)) }
+void hwloop_exchange(void) { HWLOOP_EACH(exchange_one(h, i)) }
+void hwloop_deliver(void)  { HWLOOP_EACH(deliver_one(h)) }
+
 void hwloop_tick(void)
 {
-    for (int i = 0; i < g_ninstances; i++) {
-        struct hwloop *h = g_instances[i];
-        if (!h || !h->inited || !h->samples) continue;
-
-        unsigned n    = h->blockSamples;
-        unsigned ring = h->ringSamples;
-        unsigned pos  = h->cursor % ring;
-
-        /* Hand the just-produced Tx block to the transport, and let it fill
-         * the Rx block we are about to present to the engine. The rings are
-         * circular and a block never straddles the end when ring % block == 0.
-         */
-        if (g_transport && h->txLine && h->rxLine)
-            g_transport(g_transport_ctx, i,
-                        h->txLine + pos, h->rxLine + pos, n);
-
-        h->cursor = (h->cursor + n) % ring;
-
-        /* One call per interrupt: (ctx, nLineSamples, nVoiceSamples, 0) */
-        h->samples(h->ctx, (unsigned short)n, 0, 0);
-    }
+    HWLOOP_EACH(capture_one(h); exchange_one(h, i); deliver_one(h))
 }
 
 int hwloop_instance_count(void) { return g_ninstances; }

@@ -198,6 +198,8 @@ typedef struct timer {
      * scheduler plus its wait for the engine lock, and it is the only
      * run-to-run variable in an otherwise deterministic exchange. */
     uint64_t eligible_us;
+    uint64_t last_cb_us;                 /* when the last callback finished  */
+    uint64_t dur_sum_us, dur_max_us;     /* how long callbacks take          */
     uint64_t sched_sum_us, sched_max_us;
     uint64_t lock_sum_us, lock_max_us;
     unsigned long lat_n, lat_over;
@@ -218,6 +220,27 @@ typedef struct timer {
  *          else is inside the engine)
  */
 #define LAT_REPORT 16
+
+/*
+ * HSF_WORKER_MIN_MS: enforce a minimum interval between worker callbacks.
+ *
+ * The adapter only completes a call while this worker is starved -- see
+ * docs/timing-investigation.md -- but every measurement of that so far has been
+ * binary: either the engine lock is held across the blocking peer round trip
+ * and the worker gets roughly 2 callbacks a second, or it is not and the worker
+ * gets its nominal 50. Which of those the call actually depends on, and whether
+ * there is a threshold in between, cannot be read off two points.
+ *
+ * This makes the rate an independent variable. Combined with a tick that does
+ * not hold the lock across the peer round trip, the rate stops being an
+ * accident of mutex fairness and becomes a number that can be set and swept.
+ */
+static uint64_t worker_min_us(void)
+{
+    const char *v = getenv("HSF_WORKER_MIN_MS");
+    return v && *v ? (uint64_t)strtoul(v, NULL, 10) * 1000 : 0;
+}
+
 static int lat_threshold_us(void)
 {
     const char *v = getenv("HSF_TIMERLAT");
@@ -259,14 +282,18 @@ static void lat_account(timer_t_new *t, uint64_t eligible_us,
         fprintf(stderr,
                 "[hsf-new:timerlat] role=%s ref=%p delay=%u cb=%lu n=%lu "
                 "sched_mean=%.2fms sched_max=%.2fms "
-                "lock_mean=%.2fms lock_max=%.2fms late=%lu\n",
+                "lock_mean=%.2fms lock_max=%.2fms "
+                "dur_mean=%.2fms dur_max=%.2fms late=%lu\n",
                 role_tag(), t->ref, t->delay, t->callbacks, t->lat_n,
                 (double)t->sched_sum_us / t->lat_n / 1000.0,
                 (double)t->sched_max_us / 1000.0,
                 (double)t->lock_sum_us / t->lat_n / 1000.0,
-                (double)t->lock_max_us / 1000.0, t->lat_over);
+                (double)t->lock_max_us / 1000.0,
+                (double)t->dur_sum_us / t->lat_n / 1000.0,
+                (double)t->dur_max_us / 1000.0, t->lat_over);
         t->sched_sum_us = t->sched_max_us = 0;
         t->lock_sum_us = t->lock_max_us = 0;
+        t->dur_sum_us = t->dur_max_us = 0;
         t->lat_n = 0;
         t->lat_over = 0;
     }
@@ -315,7 +342,15 @@ static void *timer_main(void *arg)
         pthread_mutex_unlock(&t->lock);
         {
             int threshold_us = lat_threshold_us();
-            uint64_t scheduled_us = threshold_us ? now_us() : 0;
+            uint64_t min_us = worker_min_us();
+            uint64_t scheduled_us;
+
+            /* Hold the worker to the requested rate, outside every lock. */
+            if (min_us) {
+                uint64_t since = now_us() - t->last_cb_us;
+                if (since < min_us) usleep((useconds_t)(min_us - since));
+            }
+            scheduled_us = threshold_us ? now_us() : 0;
             t->callbacks++;
             if (getenv("HSF_TRACE") && t->callbacks <= 3)
                 fprintf(stderr, "[hsf-new:timer] role=%s callback %lu delay=%u\n",
@@ -324,8 +359,15 @@ static void *timer_main(void *arg)
             if (threshold_us)
                 lat_account(t, eligible_us, scheduled_us, now_us(),
                             threshold_us);
-            t->cb(t->ref);
+            {
+                uint64_t t0 = now_us(), dur;
+                t->cb(t->ref);
+                dur = now_us() - t0;
+                t->dur_sum_us += dur;
+                if (dur > t->dur_max_us) t->dur_max_us = dur;
+            }
             newer_engine_unlock();
+            t->last_cb_us = now_us();
             /* GPL TimerThreadFunction always arms the normal interval after
              * the callback returns.  An OsImmediateTimeOut request made by
              * that callback must not cause recursive timer re-entry. */
