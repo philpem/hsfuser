@@ -190,8 +190,32 @@ static int HW_NewModemMonitor(void *self, unsigned long code, void *a, void *b)
 {
     (void)self; (void)a; (void)b;
     T("New ModemMonitor code=%lu", code);
-    /* 2012 probes optional monitor data and has no payload here. */
-    if (code == 2012) return 0;
+    /*
+     * 2012 hands over the gain table itself: `a` is a COUNT out and `b` is the
+     * ARRAY out. That is why an earlier attempt to return plain success here
+     * made the blob copy an uninitialised length -- the length is a separate
+     * output, not part of the payload.
+     *
+     * Decoded from the real module, ../hsfmodem/modules/imported/
+     * hsfpcibasic2-i386.O. Monitor codes 2009/2011/2012/2013 forward to a
+     * sub-object handler, hsfpcibasic2223_ at 0x2350, whose 0x7dc (2012) arm is:
+     *
+     *     if (self->[0x6c] <= 1) { *a = 8;  for (i=0;i<8;i++)  b[i] = tbl[i]; }
+     *     else                   { *a = 16; ... }
+     *     return TRUE;
+     *
+     * with tbl at .rodata+0xc0. This pairs with 2013, which returns the active
+     * INDEX into that table: supplying an index while supplying no table left
+     * the blob indexing whatever happened to be at the buffer.
+     */
+    if (code == 2012) {
+        static const unsigned long gain_table[8] = {
+            20, 60, 120, 160, 170, 210, 220, 260
+        };
+        if (a) *(unsigned long *)a = 8;
+        if (b) memcpy(b, gain_table, sizeof gain_table);
+        return 1;
+    }
     /* 2013 asks for the active gain-table index.  The GPL hardware path
      * returns that value through the output pointer; leaving it untouched
      * makes the newer blob consume stack garbage as a coefficient pointer.
@@ -205,6 +229,8 @@ static int HW_NewModemMonitor(void *self, unsigned long code, void *a, void *b)
         if (b) *(unsigned long *)b = 0;
         return 1;
     }
+    /* 2015 and 2017 have output arguments whose meaning is not yet
+     * established; report them unavailable, as before. */
     if (code == 2015 || code == 2017) {
         return 0;
     }
