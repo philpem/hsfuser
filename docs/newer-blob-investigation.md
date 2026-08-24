@@ -243,7 +243,56 @@ It is not the default, because it does not yet complete a call: 0 of 3,
 derived against the full build and this is a different release, so it has to be
 re-derived before the OEM engine can be judged.
 
-### The OEM engine has no pacing band
+### The OEM engine is up (2026-08-24)
+
+Superseded: the section below concluded there was no band. There is one. The
+OEM engine was never blocked on pacing.
+
+What found it was the blob's **own diagnostics channel**. `OsDiagMgrOpen` was
+stubbed to return `NULL`, with the wrong arity as well -- `osdiag.h` declares
+`OsDiagMgrNotify(h, Code, dwData)` where `dwData` is a *value*, not a pointer and
+length -- and the GPL implementation rejects every notification on a NULL
+handle. The engine had been reporting its state all along and nothing was
+listening. `HSF_DIAG=1` opens it, with names generated into
+`src/newer_diagnames.h`, and `CSDIAG_MODEM_STATE` becomes a readable state
+machine:
+
+```text
+full  originate  IDLE DIALING CALL_PROGRESS TRAINING PHYS PROT
+      answer     IDLE TRAINING PHYS PROT
+oem   originate  IDLE DIALING CALL_PROGRESS TRAINING PROT
+      answer     IDLE TRAINING                            <- stuck
+```
+
+The OEM answerer never leaves `DIAG_TRAINING`, and the originator very nearly
+completes. That is not what `0/3, no +MRR` had suggested, and it is the
+difference between "the engine is broken" and "one phase does not finish".
+
+**The cause is the modulation profile, not the engine.** The OEM build is
+uncapped so it defaults to V.92 automode; the full build without a licence
+defaults to V.32bis automode, which falls back to V.22bis and trains. Neither
+V.92 nor V.32bis automode trains in this harness. Constrained to
+`AT+MS=V22B,1,2400,2400,2400,2400` the OEM engine completes the whole state
+machine at both ends -- `connect=1/1`, `+MRR: 2400, 2400` -- and its band is the
+full engine's band:
+
+| `HSF_WORKER_MIN_MS` | 700 | 1000 | 1300 |
+| --- | --- | --- | --- |
+| OEM + V22B | 4/4 (blocks 3210) | 4/4 (blocks 4193) | 0/4 |
+
+1000 ms gives the same block count as the full engine, 4193, which is what two
+engines doing the same thing should look like.
+
+So the ceiling is unchanged and the target is unchanged: **nothing above V.22bis
+trains here, for either engine.** That is the datapump, and it is now the only
+thing between this harness and 14400 -- or, on the OEM engine, more.
+
+`HSF_DIAG` defaults off because returning a live handle makes the engine do work
+it currently skips and every earlier measurement was taken without it. Isolated
+four ways it changes no outcome: V22B passes with and without, V.92 fails with
+and without.
+
+### Superseded: the OEM engine has no pacing band
 
 The pacing band was re-derived for the OEM engine and there is not one. It fails
 at every interval tried, and it fails *earlier* than the full build ever did:
