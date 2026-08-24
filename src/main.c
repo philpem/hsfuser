@@ -310,12 +310,26 @@ int main(int argc, char **argv)
          */
         static const char *init_answer[]    = { "ATE0\r", "ATM0\r", NULL,
                                                 "AT+MR=1\r", "AT+ER=1\r",
-                                                "AT+DR=1\r", "ATS0=1\r", NULL };
+                                                "AT+DR=1\r", "ATS0=1\r",
+                                                NULL, NULL };
         static const char *init_originate[] = { "ATE0\r", "ATM0\r", NULL,
                                                 "AT+MR=1\r", "AT+ER=1\r",
-                                                "AT+DR=1\r", "ATX3\r",   NULL };
+                                                "AT+DR=1\r", "ATX3\r",
+                                                NULL, NULL };
+        static char mscmd[64];
         init_answer[2] = wcmd;
         init_originate[2] = wcmd;
+        /*
+         * HSF_MS pins the modulation, so a specific carrier can be demanded
+         * rather than inferred from whatever automode settles on. Inserted
+         * before the last command of each sequence, which is the one that arms
+         * answering or dialling and must stay last.
+         */
+        if (getenv("HSF_MS") && *getenv("HSF_MS")) {
+            snprintf(mscmd, sizeof(mscmd), "AT+MS=%s\r", getenv("HSF_MS"));
+            init_answer[7]    = init_answer[6];    init_answer[6]    = mscmd;
+            init_originate[7] = init_originate[6]; init_originate[6] = mscmd;
+        }
 
         /* With no control channel there is no exchange to ring us, so the
          * answering side has to be told to answer explicitly instead of
