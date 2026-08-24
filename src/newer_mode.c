@@ -520,6 +520,15 @@ static void channel_transmit(int i, const int16_t *tx)
 static void channel_receive(int i, int peer, int16_t *rx)
 {
     if (!ch_active) return;
+    /*
+     * HSF_CHAN_OFF=1 forces the bit-exact 16 kHz loop regardless of any CHAN_*
+     * that happens to be set, so "is it our channel model?" can be answered
+     * without unsetting a dozen variables.  The transport is already
+     * MODEMLINK_RAW -- our own 128-sample 16 kHz blocks, no resampling -- and
+     * with this set the far end's Tx reaches this end's Rx unmodified.
+     * Verified sample-exact from t=5 s (V.8 onward) in captures/latest.
+     */
+    if (getenv("HSF_CHAN_OFF")) return;
     if (ch_line[peer])
         linemodel_process(ch_line[peer], rx, LINK_BLOCK_SAMPLES);
     if (ch_drift[peer]) {
