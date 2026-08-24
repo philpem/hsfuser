@@ -148,6 +148,17 @@ static void engine_write(HANDLE h, const char *s)
  * the call outcome is decided well before block 4000, and the rest of the
  * default 12000 is only there to leave room for a slow connect.
  */
+static unsigned long env_blocks(const char *name, unsigned long dflt)
+{
+    const char *v = getenv(name);
+    char *end;
+    unsigned long n;
+
+    if (!v || !*v) return dflt;
+    n = strtoul(v, &end, 10);
+    return *end ? dflt : n;
+}
+
 static unsigned long run_blocks(void)
 {
     const char *v = getenv("HSF_NEWER_BLOCKS");
@@ -459,6 +470,8 @@ static void channel_receive(int i, int peer, int16_t *rx)
 struct line {
     pid_t pid;
     int audio, ctl, offhook, dialled, connected, data, reply;
+    unsigned long quiet;        /* consecutive silent blocks since dialling  */
+    int dial_done;              /* the digits have finished                  */
     double phase[2];
     int16_t last[LINK_BLOCK_SAMPLES];
 };
@@ -491,7 +504,24 @@ static int peak(const int16_t *p)
 struct txact {
     unsigned long blocks_tx, first, last, run_start;
     int run_active, run_peak, runs;
+    /* Content of the current run: a zero-crossing frequency estimate, and
+     * Goertzel energy at 2100 Hz, which is what an answer tone should be. */
+    unsigned long zc, samples;
+    double g2100;
+    int    last_sign;
 };
+
+/* Goertzel power at f over one block, normalised per sample. */
+static double goertzel(const int16_t *p, unsigned n, double f)
+{
+    double w = 2.0 * M_PI * f / LINK_RATE, c = 2.0 * cos(w);
+    double s0 = 0, s1 = 0, s2 = 0;
+    for (unsigned i = 0; i < n; i++) {
+        s0 = p[i] / 32768.0 + c * s1 - s2;
+        s2 = s1; s1 = s0;
+    }
+    return (s1 * s1 + s2 * s2 - c * s1 * s2) / n;
+}
 
 static void txact_update(struct txact *a, int i, const int16_t *tx,
                          unsigned long blocks, int log)
@@ -500,6 +530,13 @@ static void txact_update(struct txact *a, int i, const int16_t *tx,
 
     if (nz) {
         int pk = peak(tx);
+        a->g2100 += goertzel(tx, LINK_BLOCK_SAMPLES, 2100.0);
+        for (unsigned k = 0; k < LINK_BLOCK_SAMPLES; k++) {
+            int sg = tx[k] > 0 ? 1 : (tx[k] < 0 ? -1 : a->last_sign);
+            if (sg && a->last_sign && sg != a->last_sign) a->zc++;
+            if (sg) a->last_sign = sg;
+        }
+        a->samples += LINK_BLOCK_SAMPLES;
         a->blocks_tx++;
         if (!a->first) a->first = blocks;
         a->last = blocks;
@@ -507,6 +544,7 @@ static void txact_update(struct txact *a, int i, const int16_t *tx,
             a->run_active = 1;
             a->run_start = blocks;
             a->run_peak = 0;
+            a->zc = a->samples = 0; a->g2100 = 0;
         }
         if (pk > a->run_peak) a->run_peak = pk;
     } else if (a->run_active && blocks > a->last + 12) {
@@ -516,8 +554,11 @@ static void txact_update(struct txact *a, int i, const int16_t *tx,
         a->runs++;
         if (log) {
             printf("[newer exchange] line %d TX run %d: blocks %lu-%lu "
-                   "(%.2f s) peak=%d\n", i, a->runs, a->run_start, a->last,
-                   (a->last - a->run_start + 1) * 0.008, a->run_peak);
+                   "(%.2f s) peak=%d ~%.0fHz g2100=%.4f\n",
+                   i, a->runs, a->run_start, a->last,
+                   (a->last - a->run_start + 1) * 0.008, a->run_peak,
+                   a->samples ? (double)a->zc * LINK_RATE / (2.0 * a->samples) : 0.0,
+                   a->blocks_tx ? a->g2100 / a->blocks_tx : 0.0);
             fflush(stdout);
         }
     }
@@ -605,7 +646,31 @@ static int newer_exchange(const char *self)
                   : (1000000L / LINK_RATE) * LINK_BLOCK_SAMPLES;
     const long block_ns = block_us * 1000L;
     unsigned long blocks = 0;
-    struct txact act[2] = {{0,0,0,0,0,0,0},{0,0,0,0,0,0,0}};
+    struct txact act[2] = {{0,0,0,0,0,0,0,0,0,0.0,0},{0,0,0,0,0,0,0,0,0,0.0,0}};
+    /*
+     * The callee must not be rung until the caller has finished dialling.
+     *
+     * Measured, the originator sends seven DTMF digits over blocks 673-1441,
+     * roughly one a second. Ringing on the FIRST digit -- which is what
+     * `dialled` meant -- had the answerer seize at block 915 and emit its
+     * answer tone from 915 to 1438, entirely underneath the remaining digits
+     * and finishing three blocks before the caller stopped dialling. The
+     * caller never heard it.
+     *
+     * V.22bis survived that because its answerer runs straight from the answer
+     * tone into its carrier and is still transmitting when the caller finally
+     * listens. V.32's ANS is a fixed ~4.2 s and is simply gone.
+     *
+     * Dialling has finished when the line has been quiet for longer than the
+     * inter-digit gap, which is measured at about 115 blocks.
+     *
+     * HSF_DIAL_QUIET_BLOCKS=200 turns this on and is REQUIRED for V.32 to hear
+     * the answer tone at all. It is off by default because the current V.22bis
+     * path needs the opposite: answering as soon as the caller starts
+     * transmitting. With the gate on, the default path goes from 4/4 to 0/4.
+     * The two requirements genuinely conflict and are not yet reconciled.
+     */
+    const unsigned long dial_quiet = env_blocks("HSF_DIAL_QUIET_BLOCKS", 0);
     const int txlog = getenv("HSF_TXLOG") && atoi(getenv("HSF_TXLOG"));
     const unsigned long max_blocks = run_blocks();
     int answered = 0;
@@ -619,6 +684,17 @@ static int newer_exchange(const char *self)
         for (int i = 0; i < 2; i++) {
             service_ctl(&l[i], i);
             if (l[i].offhook && nonzero(tx[i])) l[i].dialled = 1;
+            if (!dial_quiet) {
+                l[i].dial_done = l[i].dialled;   /* gate disabled */
+            } else if (l[i].dialled && !l[i].dial_done) {
+                if (nonzero(tx[i])) l[i].quiet = 0;
+                else if (++l[i].quiet >= dial_quiet) {
+                    l[i].dial_done = 1;
+                    printf("[newer exchange] line %d dialling complete at "
+                           "block %lu\n", i, blocks);
+                    fflush(stdout);
+                }
+            }
             memcpy(l[i].last, tx[i], sizeof(tx[i]));
             txact_update(&act[i], i, tx[i], blocks, txlog);
             channel_transmit(i, tx[i]);
@@ -633,10 +709,10 @@ static int newer_exchange(const char *self)
             else
                 memset(rx[i], 0, sizeof(rx[i]));
         }
-        if (!l[1].offhook && l[0].offhook && l[0].dialled &&
+        if (!l[1].offhook && l[0].offhook && l[0].dial_done &&
             (blocks % 24) == 0)
             link_send_ctl(l[1].ctl, LINK_MSG_RING);
-        if (!answered && blocks >= 300 && l[0].dialled) {
+        if (!answered && blocks >= 300 && l[0].dial_done) {
             link_send_ctl(l[1].ctl, LINK_MSG_ANSWER);
             answered = 1;
         }
