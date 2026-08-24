@@ -194,6 +194,80 @@ Two concrete things remain unimplemented and are the next place to look:
    exported in the old 24-slot table, which is the obvious thing these newly
    added slots are.
 
+## What actually seizes the line: nothing does
+
+Every vtable slot now traces, including the ones that were silent
+(`HW_GetDAARelay`, `Mute`, `ConnectHandset`, `SetD3`, `Sleep`, the added slots).
+The complete hardware call inventory for an entire call is about forty calls:
+
+```text
+ 2 Create      2 Init          4 ModemConfigure   10 New ModemMonitor
+ 8 SetSpeakerVolume            2 ModemControl      2 SLOT 27   2 SLOT 13
+ 1 VoiceChannelsSupported      2 ConnectHandset
+```
+
+**Not one relay call.** `HSF_NO_FORCE_OFFHOOK=1` removes the harness crutch that
+forces the hook state, to check whether the crutch was simply short-circuiting a
+path that would otherwise work. It was not: with the force removed the engine
+still makes no `SetDAARelay` call, `ATDT` still returns `OK`, and the line is
+never seized. So the newer engine does not drive the DAA through the hardware
+interface at all in this configuration, and the harness hook is the only thing
+that makes the exchange believe a call exists.
+
+Two loose ends fell out of the full trace:
+
+* **`ConnectHandset` is called with pointers.** Slot 24 receives two
+  pointer-shaped arguments sixteen bytes apart, not the `(int, int)` our
+  prototype declares, so slot 24 is not `ConnectHandset` in the 41-entry table.
+* **`ModemControl` code 2002** is *below* the real module's jump table, whose
+  base is `0x7d3` (2003), so it falls through to a generic handler rather than
+  any relay path.
+
+## The rate ceiling is the object, not the wrapper
+
+Linuxant's notice states that the OEM release "does not require any license
+key". It is a different object with a different `osuniqredef` prefix, and the
+adapter now builds against either:
+
+```sh
+make newer                     # full (default), cnxthsf_7800205full_
+make newer NEWER_ENGINE=oem    # oem,            cnxthsf_7800206oem_
+```
+
+The OEM engine is **not capped**: `+MS: V92, 1,75,48000,75,56000`, against the
+full build's unlicensed `V32B, 1,75,14400,75,14400`. So 14400 was a property of
+which object was linked.
+
+It is not the default, because it does not yet complete a call: 0 of 3,
+`connect=0/0`. The worker pacing band in `docs/timing-investigation.md` was
+derived against the full build and this is a different release, so it has to be
+re-derived before the OEM engine can be judged.
+
+## Cross-referencing privatised symbols
+
+`tools/symxref.py` matches functions between two objects by what the code *is*
+rather than what it is called: the instruction stream with addresses, relocated
+immediates and symbol names removed.
+
+**full <-> oem works well.** 1092 of ~4733 functions match, 3 ambiguous, in
+`docs/xref/hsfengine-full-to-oem.tsv`. The numbering is close to a fixed shift:
+
+| offset | matches |
+| --- | --- |
+| -22 | 450 |
+| -1 | 318 |
+| 0 | 126 |
+| -21 | 116 |
+
+so anything learned about one build is findable in the other -- `hsfengine1072_`,
+the crash site under `HSF_ENGINE_MODEL=isr`, sits in the -1 cluster.
+
+**Reaching the old named driver this way does not.** `mod_session_ctrl` 0
+matches, `mod_octopus` 0, `mod_dev_mgr` 5, `v34module` 27. A decade of compiler
+difference defeats structural matching, so the bridge to real names still has to
+go through referenced strings and constants -- which is how
+`SignalMgrReadBufferSwitchDelay` gave up the `DigitalDelay` contract.
+
 ## Current success criterion
 
 `./test-newer.sh --gdb` now verifies the complete local call: two separate
