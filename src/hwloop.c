@@ -200,8 +200,27 @@ static int HW_NewModemMonitor(void *self, unsigned long code, void *a, void *b)
 {
     (void)self; (void)a; (void)b;
     T("New ModemMonitor code=%lu", code);
-    /* 2012 probes optional monitor data and has no payload here. */
-    if (code == 2012) return 0;
+    /*
+     * 2012 hands over the gain table: `a` is a COUNT out, `b` is the ARRAY out.
+     * Answering "no data" while answering 2013 -- the active INDEX into that
+     * table -- left the blob indexing a table it had never been given, and is
+     * why an earlier attempt to return plain success made it read an
+     * uninitialised length: the length is a separate output.
+     *
+     * Decoded from the real module, ../hsfmodem/modules/imported/
+     * hsfpcibasic2-i386.O. Monitor codes 2009/2011/2012/2013 forward to the
+     * sub-object handler hsfpcibasic2223_ at 0x2350, whose 0x7dc arm is:
+     *     if (self->[0x6c] <= 1) { *a = 8; for (i=0;i<8;i++) b[i] = tbl[i]; }
+     * with tbl at .rodata+0xc0.
+     */
+    if (code == 2012) {
+        static const unsigned long gain_table[8] = {
+            20, 60, 120, 160, 170, 210, 220, 260
+        };
+        if (a) *(unsigned long *)a = 8;
+        if (b) memcpy(b, gain_table, sizeof gain_table);
+        return 1;
+    }
     /* 2013 asks for the active gain-table index.  The GPL hardware path
      * returns that value through the output pointer; leaving it untouched
      * makes the newer blob consume stack garbage as a coefficient pointer.
@@ -215,7 +234,27 @@ static int HW_NewModemMonitor(void *self, unsigned long code, void *a, void *b)
         if (b) *(unsigned long *)b = 0;
         return 1;
     }
-    if (code == 2015 || code == 2017) {
+    /*
+     * 2015 is what DevMgr_ActivateMsParams reports on when it logs
+     * "DigitalDelay not CALCULATED (%d)" -- the %d tracks this function's
+     * return value. Reporting no data leaves the digital delay uncalculated,
+     * which V.22bis tolerates because it is frequency-division duplex and needs
+     * no echo canceller, and V.32 cannot because it is echo-cancelled and the
+     * canceller has no reference without it.
+     *
+     * Decoded from the real module's monitor, hsfpcibasic2130_ at 0x7760:
+     *     0x7df (2015)  hwType != 1  -> *out = -17000
+     *                   hwType == 1  -> *out = devid < 0x8a2 ? -7000 : 7000
+     * The synthetic device has no PCI identity, so HSF_HW_2015 selects which
+     * of those to report while the right one is established.
+     */
+    if (code == 2015) {
+        const char *v = getenv("HSF_HW_2015");
+        long val = v && *v ? atol(v) : -7000;
+        if (b) *(long *)b = val;
+        return 1;
+    }
+    if (code == 2017) {
         return 0;
     }
     /* Other monitor codes have no synthetic PCI status to report. */
