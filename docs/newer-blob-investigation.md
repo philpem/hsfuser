@@ -243,6 +243,45 @@ It is not the default, because it does not yet complete a call: 0 of 3,
 derived against the full build and this is a different release, so it has to be
 re-derived before the OEM engine can be judged.
 
+### The OEM engine has no pacing band
+
+The pacing band was re-derived for the OEM engine and there is not one. It fails
+at every interval tried, and it fails *earlier* than the full build ever did:
+**no `+MRR` at all**, where the full build at least reports `2400, 2400`.
+
+| `HSF_WORKER_MIN_MS` | 600 | 700 | 800 | 900 | 1000 |
+| --- | --- | --- | --- | --- | --- |
+| result | 0/3 | 0/3 | 0/3 | 0/3 | 0/1 |
+
+Constraining it to the same profile the full build defaults to,
+`AT+MS=V32B,1,300,14400,300,14400`, does not help either: 0/3 at 700, 850 and
+1000. So this is not the V.92 automode being too ambitious for the harness.
+
+The retry mechanics are recognisably the same. The two `DevMgr_ActivateMsParams`
+activations still bracket the failure, and their spacing is a wall-clock
+threshold **rounded up to the next worker callback**:
+
+| interval | 1st | 2nd | gap | gap / interval |
+| --- | --- | --- | --- | --- |
+| 600 ms | 5.401 s | 12.002 s | 6.60 s | 11.0 |
+| 700 ms | 5.601 s | 12.602 s | 7.00 s | 10.0 |
+| 800 ms | 6.401 s | 13.602 s | 7.20 s | 9.0 |
+| 1000 ms | 7.252 s | 15.252 s | 8.00 s | 8.0 |
+
+The multiplier falls as the interval rises while the gap grows only slowly,
+which is quantisation rather than a fixed callback count -- and it means no
+interval puts the second attempt both late enough to train and early enough to
+beat the carrier timeout.
+
+The adapter is not missing anything the OEM engine needs: the two objects have
+**identical undefined-symbol sets** once the prefix is normalised, so the whole
+OS layer requirement is the same. The OEM engine simply needs its own bring-up
+before a band can exist, and pacing is not what is blocking it.
+
+Note also that `../hsfmodem/modules/imported/hsfpcibasic2-i386.O`, the hardware
+module every decode in these notes came from, ships with 7.80.02.06 -- so it is
+the OEM engine's own partner module, not the full build's.
+
 ## Cross-referencing privatised symbols
 
 `tools/symxref.py` matches functions between two objects by what the code *is*
