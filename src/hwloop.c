@@ -463,14 +463,8 @@ static void *ExportFunctions[24] = {
     (void *)HW_SetMemoryAllocator,     /* 23 */
 };
 
-/* Which generation of engine is bound. The two blobs have different context
- * layouts, so anything that reaches into ctx must know which one it is looking
- * at. Set when the engine asks for a vtable. */
-static int g_legacy_vtable;
-
 void *GetBasic2Funcs(void)
 {
-    g_legacy_vtable = 1;
     return ExportFunctions;
 }
 
@@ -607,26 +601,24 @@ void hwloop_send_ring(int idx)
     struct hwloop *h = g_instances[idx];
     if (!h->inited || !h->status) return;
     /*
-     * The 2000 blob drops a ring silently unless its ring detector exists:
-     * HWEventDetected reads ctx->[0x34c] and returns if it is NULL
-     * (mod_dev_mgr 0x506: mov 0x34c(%eax),%edx; test %edx,%edx; je done).
-     * Delivering rings before then is not harmless -- the detector is a timed
-     * state machine, and events arriving before it is constructed leave it
-     * unable to accept a ring afterwards. Measured: the legacy answerer takes
-     * 686 rings and never goes off-hook.
+     * Readiness, where the caller can establish it.
      *
-     * That guard was removed with 61f42c1 while adapting hwloop for the newer
-     * engine, whose context layout is different and must NOT be inspected at
-     * these offsets. It is restored here for the legacy vtable only, which is
-     * what regressed tools/exchangetest.py from 33600 to no connect.
+     * The newer engine reports CSDIAG_MODEM_STATE through its diagnostics
+     * channel, so newer_mode installs a gate built on that -- a documented
+     * external code rather than a guessed context offset.
+     *
+     * The 2000 blob has no equivalent: it predates DiagMgr entirely, with no
+     * diag symbols and no CSDIAG codes anywhere in its modules. An earlier
+     * version of this function read its ring-detector pointer at ctx->[0x34c]
+     * directly (mod_dev_mgr 0x506), and that check was restored here on the
+     * theory that removing it was what broke the legacy path.
+     *
+     * It was not, and it is not needed. Measured with the quantum correct and
+     * no guard at all: five consecutive exchangetest runs, V.34 33600 and V.32bis
+     * 14400, VERIFIED in both directions every time. The regression was the ring
+     * quantum alone. So the legacy path reads no internal state here either.
      */
-    if (g_legacy_vtable) {
-        void *ringdet = *(void **)((char *)h->ctx + 0x34c);
-        if (!ringdet) {
-            T("-> RING to instance %d DROPPED: ctx->[0x34c] is NULL", idx);
-            return;
-        }
-    } else if (g_ring_gate && !g_ring_gate()) {
+    if (g_ring_gate && !g_ring_gate()) {
         T("-> RING to instance %d DROPPED: engine not ready", idx);
         return;
     }
