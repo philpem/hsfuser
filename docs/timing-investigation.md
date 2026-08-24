@@ -532,6 +532,74 @@ up in the call flow rather than in the timer trace.
 Neither legacy exchange models ringback either; `pair.c` says so outright, "no
 ringback modelled". So ringback is not what separates them from this one.
 
+## Resolved: it was never the starvation, it was where it landed
+
+The worker's callback interval was made an independent variable --
+`HSF_WORKER_MIN_MS` enforces a floor on it, outside every lock, on a tick that
+does not hold the engine lock across the peer round trip -- and then swept. The
+result is a **narrow band**, not a slope:
+
+| effective interval | passes |
+| --- | --- |
+| nominal, ~50/s | 0 / 4 |
+| 50 ms | 0 / 4 |
+| 100 ms | 0 / 4 |
+| 200 ms | 0 / 4 |
+| 500 ms | 0 / 4 |
+| **1000 ms** | **10 / 10** |
+| 2000 ms | 0 / 4 |
+
+Ten runs at 1000 ms all pass *and all finish at the same block, 4193*. Against
+`master`'s 3 in 6 finishing anywhere between blocks 2902 and 5502, the call
+stops being merely more reliable and becomes reproducible.
+
+So the causal variable is the **effective interval between worker callbacks**,
+and it has to be about a second. `master` reaches roughly that by accident: its
+measured engine-lock waits average about 1000 ms, which is why it works at all,
+and their spread -- up to 12.6 s -- is why it works only half the time. "The
+worker must be starved" was a description of the symptom. The mechanism is that
+the accidental starvation happens to land in a narrow working band.
+
+Two controls separate the interval from the lock:
+
+* The same 1000 ms floor applied to **master's own tick** gives 0/4. The floor
+  stacks on top of the contention already there, landing near 2000 ms, which the
+  sweep shows fails. Neither change works alone.
+* The worker callback costs **under 10 us** (`dur_mean`/`dur_max` both 0.00 ms),
+  so running it often is not stealing time from the sample path. The cost is not
+  the point; the spacing is.
+
+Two other explanations were tested and refuted along the way, and need not be
+retried:
+
+* **Timeout stretching.** RTMgr does not scale timeouts with its tick rate.
+  `mod_octopus.o::UpdateIRQLListElapsedTime` -- a named function in the old
+  driver -- reads `OSGetSystemTime()` and subtracts *real elapsed milliseconds*
+  from a delta list, so a slow tick makes timeouts fire late, not longer.
+* **Mid-tick phase.** `exp/tick-phase` reorders the tick to exchange-first, so
+  the worker can run freely but never between a block's Tx capture and its Rx
+  delivery -- the window master's coarse lock closed. Also 0/4.
+
+### What the worker actually is
+
+Correlating with the old driver's real symbols: `RTMgr_Init` in `mod_octopus.o`
+is what calls `OSCreatePeriodicTimeOut`, so the callback is the **Real Time
+Manager** tick. RTMgr is the modem's deferred-call and timeout scheduler --
+`RTMgr_RegisterClient`, `RTMgr_SetClientTimerResolution`, `CreateAsyncCall`,
+`DispatchAsyncCall`, with `FindMinTimerResolution` choosing the tick period from
+what its clients ask for. Every protocol timeout in the modem is an async call
+dispatched from it.
+
+### The open question
+
+Why one second? The value is empirical. It is also **exactly the interval the
+blob requests when it first creates the timer** -- the trace shows
+`create delay=1000`, and only later does `OsSetPeriodicTimer` lower it to 20 and
+then 10 ms as RTMgr clients register finer resolutions. Honouring those
+reductions is what puts the worker in the failing region, so the next question
+is whether they should be honoured as literal milliseconds at all.
+`HSF_WORKER_MIN_MS=0` restores the unpaced behaviour for comparison.
+
 ### Where to look next
 
 The one thing that has *not* been checked is what the blob does differently on
