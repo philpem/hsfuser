@@ -177,8 +177,35 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
         "ATE0\r", "ATM0\r", "ATW2\r", "AT+MR=1\r", "AT+ER=1\r",
         "AT+DR=1\r", "ATX3\r", NULL
     };
+    /*
+     * HSF_AT_EXTRA appends semicolon-separated AT commands to the setup
+     * sequence, for asking the modem what it thinks it is rather than
+     * inferring it from a call. e.g. HSF_AT_EXTRA='AT+MS?;AT+MS=?;ATI3'
+     */
+    static const char *init_buf[24];
+    static char extra_buf[512];
     const char **init = answer ? answer_init : orig_init;
     int init_i = 0;
+    {
+        const char *ex = getenv("HSF_AT_EXTRA");
+        int n = 0;
+        while (init[n] && n < 16) { init_buf[n] = init[n]; n++; }
+        if (ex && *ex) {
+            char *p, *save = NULL;
+            snprintf(extra_buf, sizeof(extra_buf), "%s", ex);
+            for (p = strtok_r(extra_buf, ";", &save);
+                 p && n < 22; p = strtok_r(NULL, ";", &save)) {
+                size_t l = strlen(p);
+                /* strtok_r left room: terminate each command with CR. */
+                if (l + 2 < sizeof(extra_buf) - (size_t)(p - extra_buf)) {
+                    p[l] = '\r'; p[l + 1] = 0;
+                }
+                init_buf[n++] = p;
+            }
+        }
+        init_buf[n] = NULL;
+        init = init_buf;
+    }
 
     while (modemlink_alive() && blocks < run_blocks() + 2000) {
         if (getenv("HSF_TRACE") && (blocks < 10 || (blocks % 100) == 0))

@@ -462,6 +462,10 @@ BOOL F(OsSetPeriodicTimer)(HANDLE h, UINT32 delay)
         pthread_mutex_unlock(&t->lock);
         return 1;
     }
+    if (getenv("HSF_TIMER_LOG"))
+        fprintf(stderr, "[hsf-new:timerset] role=%s t=%ums delay %u -> %u "
+                "(cb=%lu)\n", role_tag(), F(OsGetSystemTime)(), t->delay,
+                delay, t->callbacks);
     t->delay = delay;
     t->armed = delay != 0;
     t->immediate = 0;
@@ -512,6 +516,19 @@ int F(NVM_Read)(HANDLE h, int code, void *buf, uintptr_t size_arg)
      * for synthetic zero-filled records makes the engine treat every option
      * as explicitly disabled; a missing NVM record must select its compiled
      * default instead. */
+    /*
+     * HSF_NVM_OK: report every record present (zero-filled) instead of missing,
+     * to test whether the engine's advertised modulation list is gated on NVM.
+     * The default remains "not found" so a missing record selects the engine's
+     * compiled default rather than reading as explicitly disabled.
+     */
+    {
+        const char *v = getenv("HSF_NVM_OK");
+        if (v && *v) {
+            if (!strcmp(v, "all")) return COM_STATUS_SUCCESS;
+            if (atoi(v) == code) return COM_STATUS_SUCCESS;
+        }
+    }
     return code == 328 ? COM_STATUS_SUCCESS : COM_STATUS_VALUE_NOT_FOUND;
 }
 int F(NVM_Write)(HANDLE h, int code, void *buf, UINT32 *size)
