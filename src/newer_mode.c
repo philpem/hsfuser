@@ -177,7 +177,7 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
 {
     char out[2048] = { 0 };
     int out_n = 0, connected = 0, payload_sent = 0, payload_seen = 0;
-    int reply_sent = 0, reply_seen = 0;
+    int reply_sent = 0, reply_seen = 0, answered_on_ring = 0, ring_codes = 0;
     unsigned long blocks = 0;
     const int answer = strcmp(role, "answer") == 0;
     OS_DEVNODE node;
@@ -278,8 +278,12 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
             h, out + out_n, (UINT32)(sizeof(out) - 1 - out_n));
         newer_engine_unlock();
         if (n) {
+            const char *scan = out + out_n;
             out_n += (int)n;
             out[out_n] = 0;
+            /* Count RING result codes in the bytes just read. */
+            for (const char *q = scan; (q = strstr(q, "RING")) != NULL; q += 4)
+                ring_codes++;
             fputs(out + out_n - (int)n, stdout);
             fflush(stdout);
             if (!connected && strstr(out, "CONNECT")) {
@@ -325,6 +329,26 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
         if (answer && payload_seen && !reply_sent) {
             engine_write(h, "HSF-NEWER-REPLY\r\n");
             reply_sent = 1;
+        }
+        /*
+         * exchange.c rings but never sends ANSWER -- a real callee answers off
+         * its own ring detector. The newer engine detects the rings but never
+         * drives the DAA, so the harness still has to supply the seizure the
+         * synthetic relay cannot, exactly as it does for the ANSWER verb.
+         *
+         * Trigger on the engine's RING RESULT CODE, not on raw ring pulses.
+         * modemlink_rings counts every pulse the exchange sends, one per 24 ms,
+         * so answering on two of those seizes the line 48 ms after the caller
+         * goes off-hook -- while it is still dialling, which is the same fault
+         * that made the answer tone inaudible on the other exchange. The engine
+         * only emits "RING" once its detector has seen a burst and seen it
+         * stop, which is what ATS0 counts and is seconds later.
+         */
+        if (answer && !answered_on_ring && ring_codes >= (int)env_blocks("HSF_ANSWER_RINGS", 2)) {
+            answered_on_ring = 1;
+            modemlink_answer_req = 1;
+            printf("[newer modem] %s answering after %d RING\n", role, ring_codes);
+            fflush(stdout);
         }
         if (modemlink_answer_req) {
             modemlink_answer_req = 0;

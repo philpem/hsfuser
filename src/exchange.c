@@ -202,6 +202,21 @@ static int spawn_line(struct line *l, const char *self, const char *role)
         close(a[1]); close(c[1]);
         snprintf(afd, sizeof(afd), "%d", a[0]);
         snprintf(cfd, sizeof(cfd), "%d", c[0]);
+        /*
+         * HSF_MODEM_BIN / HSF_MODEM_MODE run a different engine's modem child
+         * under this exchange. The link protocol between exchange and child is
+         * the same for both builds -- 128-sample blocks on the audio fd and
+         * newline verbs on the control fd -- so the newer blob's `newer-modem`
+         * mode drops straight in, and the question of whether it can carry V.32
+         * can be asked against an exchange that demonstrably does.
+         */
+        const char *bin  = getenv("HSF_MODEM_BIN");
+        const char *mode = getenv("HSF_MODEM_MODE");
+        if (bin && *bin) {
+            execl(bin, bin, mode && *mode ? mode : "modem",
+                  afd, cfd, role, (char *)NULL);
+            _exit(127);
+        }
         if (wire_dmframe)
             execl(self, self, "modem", afd, cfd, role, "dmframe", (char *)NULL);
         else

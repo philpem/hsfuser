@@ -225,8 +225,16 @@ static int HW_NewModemMonitor(void *self, unsigned long code, void *a, void *b)
         if (b) *(unsigned long *)b = 1;
         return 1;
     }
-    if (code == 27) {
-        if (b) *(unsigned long *)b = 0;
+    /*
+     * 27/28 decode in the real module as *out = (0x870 <= devid <= 0x883) --
+     * a device-capability range check. The legacy engine drives the DAA relay
+     * (SetDAARelay code=3 is observed twice per call) and the newer engine
+     * never does, so whether this answer gates relay control is worth being
+     * able to flip. HSF_HW_CAPABLE=1 answers as a device inside the range.
+     */
+    if (code == 27 || code == 28) {
+        const char *cap = getenv("HSF_HW_CAPABLE");
+        if (b) *(unsigned long *)b = (cap && atoi(cap)) ? 1 : 0;
         return 1;
     }
     if (code == 2015 || code == 2017) {
@@ -424,8 +432,23 @@ static void *NewExportFunctions[41] = {
     (void *)HW_ArmWakeOnRing,           /* 21 */
     (void *)HW_BufferSwitch,            /* 22 */
     (void *)HW_Mute,                    /* 23 */
-    (void *)HW_ConnectHandset,          /* 24 */
-    (void *)HW_VoiceChannelsSupported,  /* 25 */
+    /*
+     * 24 and 25 are swapped relative to the 24-slot table.
+     *
+     * Every slot of the real module's 41-entry table resolves to a
+     * monotonically increasing C++ vtable offset except this pair: slot 24 goes
+     * to vtable+0x84 and slot 25 to vtable+0x80. Reading the arguments confirms
+     * it -- slot 24 arrives with two pointer-shaped values sixteen bytes apart,
+     * which is VoiceChannelsSupported(self, *nLine, *nVoice), not
+     * ConnectHandset(self, int, int).
+     *
+     * That matters because of what the two return. VoiceChannelsSupported must
+     * report 0, as the comment on it says: a non-zero answer sets sigmgr[0]=1
+     * and enables every voice path with a zero sample count. In slot 24 we were
+     * answering it with ConnectHandset's unconditional 1.
+     */
+    (void *)HW_VoiceChannelsSupported,  /* 24: vtable+0x84 */
+    (void *)HW_ConnectHandset,          /* 25: vtable+0x80 */
     (void *)HW_SetMemoryAllocator,      /* 26 */
     (void *)HW_Slot27,                  /* 27: real op in the vendor module */
     (void *)HW_Slot28,                  /* 28: real op in the vendor module */
