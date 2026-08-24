@@ -714,6 +714,54 @@ not a level problem either: `CHAN_ATTEN_DB` at 6, 12 and 18 dB changes nothing.
 That is where to look next, and it is a different subsystem from everything this
 note has been chasing.
 
+### The answer tone was inaudible, not wrong (2026-08-24)
+
+`HSF_TXLOG=1` reports each stretch of blocks a line transmits, with its peak,
+a zero-crossing frequency estimate and Goertzel energy at 2100 Hz. That settles
+what the answerer is doing:
+
+```text
+originator DTMF   7 runs of 0.10 s at peak ~27600, blocks 673-1441
+answerer   ANS    one run, blocks 915-1438, 4.19 s, ~2096 Hz, g2100 = 6.16
+```
+
+The answer tone is **correct** -- a clean 2100 Hz of the right duration. It was
+simply never heard. **The exchange rang the callee on the caller's first digit**,
+so the tone ran from 915 to 1438, entirely underneath the remaining digits, and
+finished *three blocks* before the caller stopped dialling and began listening.
+
+V.22bis survives that because its answerer runs straight from the answer tone
+into its carrier and is still transmitting when the caller finally listens.
+V.32's ANS is a fixed ~4.2 s and is gone.
+
+`HSF_DIAL_QUIET_BLOCKS=200` rings only once the caller's line has been quiet for
+longer than the inter-digit gap (measured at ~115 blocks). With it, V.32 clears a
+gate it had never passed:
+
+| | without gate | with gate |
+| --- | --- | --- |
+| originator call setup | `UnknownSignal(4)` | **`DataAns(7)`** |
+| states reached | CALL_PROGRESS | **both ends `DIAG_TRAINING`** |
+
+**The two modulations want opposite things.** V.22bis needs the callee to answer
+as soon as the caller starts transmitting; with the gate on, the default path
+goes from 4/4 to 0/4. So the gate is off by default and the default path is
+unchanged. That conflict is real and not yet reconciled -- a correct exchange
+would always wait for dialling to finish, and V.22bis's tolerance of an early
+answer is incidental.
+
+### The next gate: no V.32 training signal
+
+Past the answer tone, **neither end transmits its V.32 training signal**. Line 0
+stays at the 89 blocks of DTMF, line 1 at the 4.2 s of ANS, and both then return
+to `DIAG_IDLE`. Worker rate makes no difference: the faithful jiffy timer, 100 ms
+and 300 ms pacing all behave identically.
+
+So the sequence is now: answer tone generated correctly, answer tone heard
+correctly, training entered at both ends, and then nothing is sent. That is the
+same "the engine produces nothing" signature this note keeps returning to, now
+isolated to V.32 training entry.
+
 ### Where to look next
 
 The one thing that has *not* been checked is what the blob does differently on
