@@ -491,13 +491,42 @@ It is specific to the datapump, not the engine as a whole: its ANSam measures
 — all correct at 16 kHz. Only the V.34 phase is doubled, showing a spectrum
 smeared across the whole band with peaks at 3000–3500 Hz and 6500–7000 Hz.
 
-**So the blocker is now: the newer engine's V.34 datapump generates for an 8 kHz
-line while the engine's stream is 16 kHz** (`dmframe.c`: "our engine's stream
-(S16LE mono, 16000 Hz, 128-sample blocks)").
+**CORRECTION (same day): the 8 kHz-datapump reading above is wrong.** The
+doubled bandwidth is real, but it is not a rate mismatch. V.34's Phase 2 line
+probe is a multitone comb at 150 Hz spacing, which is a structural test the
+scaling hypothesis must pass:
 
-Ruled out as the cause: `ModemConfigure` — both engines send exactly the same
-codes (90002, 90003) and we no-op both identically, yet only the newer one is
-wrong. No hardware call of any kind is made during V.34 entry.
+| interpretation | on-comb / off-comb energy | verdict |
+|---|---|---|
+| as captured, **16 kHz** | **5.43** | **comb present** |
+| decimated, read as 8 kHz | 1.51 | no comb |
+| JM segment (anchor) | 1.28 | no comb, as expected for FSK |
+
+The probe is a **structurally valid V.34 multitone at 16 kHz**. The datapump is
+running and generating the right signal at the right rate. Decimation does not
+recover structure, so the 7676/2 = 3838 = 3715 arithmetic was coincidence.
+
+**What is actually anomalous: the comb extends to ~7.7 kHz instead of stopping
+at V.34's 3750 Hz.** The engine is probing far outside the telephone band. Our
+loopback passes everything unfiltered, whereas a real DAA and codec band-limit,
+and the legacy 33600 figures were taken over SIP at 8 kHz A-law where nothing
+above 4 kHz can survive. Why the engine probes that wide is the open question.
+
+Ruled out as the cause:
+
+- `ModemConfigure` — both engines send exactly the same codes (90002, 90003)
+  and we no-op both identically. No hardware call of any kind is made during
+  V.34 entry.
+- Supplying the OEM board-parameter records the engine asks for and we report
+  missing — `CFGMGR_OEM_HWDATA` (404), `OEM_DAATYPE` (405) and the
+  `SMARTDAA_PARAMS` group (406-409), which populate `BOARD_PARAMS.HwData` and
+  `wDAAType` and include the sample-rate capability bits `f12KhzSRSupported`
+  and `Enable48KHFifo`. Every arm still gives `no-connect`. **Caveat:**
+  `HSF_NVM_OK` reports a record present but **zero-filled**, which asserts
+  "every capability flag false" rather than "absent"; this rules out all-zero
+  HWDATA, not HWDATA as a cause.
+- Band-limiting the channel to a measured telephone response
+  (`CHAN_LINE=bench`, a 129-tap FIR over 300-3400 Hz) — still `connect=0/0`.
 
 ### Caveat on the legacy control
 

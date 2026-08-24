@@ -847,7 +847,14 @@ int F(NVM_Read)(HANDLE h, int code, void *buf, uintptr_t size_arg)
         const char *v = getenv("HSF_NVM_OK");
         if (v && *v) {
             if (!strcmp(v, "all")) return COM_STATUS_SUCCESS;
-            if (atoi(v) == code) return COM_STATUS_SUCCESS;
+            /* Comma-separated list, so a related group can be reported present
+             * together -- e.g. 404,405 for OEM_HWDATA and OEM_DAATYPE, which
+             * both land in BOARD_PARAMS. */
+            for (const char *q = v; q && *q; ) {
+                if (atoi(q) == code) return COM_STATUS_SUCCESS;
+                q = strchr(q, ',');
+                if (q) q++;
+            }
         }
     }
     return code == 328 ? COM_STATUS_SUCCESS : COM_STATUS_VALUE_NOT_FOUND;

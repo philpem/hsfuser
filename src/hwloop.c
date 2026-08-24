@@ -398,10 +398,27 @@ static int hw_new_slot(int slot, void *self, uintptr_t a1, uintptr_t a2)
 {
     T("SLOT %d self=%p a1=%lu(0x%lx) a2=%lu", slot, self,
       (unsigned long)a1, (unsigned long)a1, (unsigned long)a2);
-    for (int i = 0; i < g_ninstances; i++) {
-        if (g_instances[i] == self) {
-            if (a1 == DAA_RELAY_OFFHOOK) g_instances[i]->offhook = 1;
-            if (a1 == DAA_RELAY_ONHOOK)  g_instances[i]->offhook = 0;
+    /*
+     * These slots are unidentified, so what they should return is unknown.
+     * HSF_SLOT_RET=<slot>:<value>[,...] overrides the default 1 so the answer
+     * can be varied experimentally -- e.g. to test whether one of them reports
+     * a line sample rate.  (An earlier guess that a1 carried a DAA relay code
+     * is disproved: slots 13 and 27 are called during init with a1=0, a2=0,
+     * before either modem dials.)
+     */
+    {
+        const char *v = getenv("HSF_SLOT_RET");
+        if (v && *v) {
+            const char *p = v;
+            while (*p) {
+                int sl = atoi(p);
+                const char *c = strchr(p, ':');
+                if (!c) break;
+                if (sl == slot) return atoi(c + 1);
+                p = strchr(c, ',');
+                if (!p) break;
+                p++;
+            }
         }
     }
     return 1;
