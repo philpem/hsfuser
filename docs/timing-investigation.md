@@ -984,6 +984,39 @@ supplies:
 
 and neither path reaches into engine context any more.
 
+### The ring fix does not move the newer path's V.32
+
+Measured with everything in place -- correct cadence, correct quantum, readiness
+gate, dialling gate:
+
+| flow | result |
+| --- | --- |
+| forced answer, V32B pinned | `connect=0/0`; both ends reach `DIAG_TRAINING`; `tx0=89` (DTMF only), `tx1=522` (ANS only) -- identical to before the ring fix |
+| ring-only answer, V32B pinned | 9 RING result codes delivered, but no `ATA`, no answer, `DIAG_TRAINING` never reached |
+
+Neither is surprising once the two failures are separated:
+
+* In the **forced-answer** flow the ring detector is not involved at all -- the
+  harness answers directly -- and the failure is *after* training entry, which
+  ring delivery cannot affect.
+* In the **ring-only** flow ring detection now works (0 RINGs before the fix,
+  9-10 after), but the call still cannot proceed because **the newer engine
+  never drives the DAA**. A full traced call makes zero `SetDAARelay` calls, so
+  the modem's own answer never seizes the line and the exchange never cuts
+  through.
+
+So the ring fix is real and is confirmed on both builds, and it is simply not
+what was blocking V.32 on the newer path. The two open items there are unchanged
+and independent: **nothing drives the DAA**, and **the V.32 modulator emits
+nothing once training is entered**.
+
+The strongest untried test is now structural rather than another parameter.
+`exchange.c` is proven to carry V.32bis and V.34 to a connection, and it already
+forks one modem process per endpoint, which is the arrangement the newer blob's
+singleton state requires. Running the newer engine through *that* exchange would
+separate "the engine cannot do V.32 here" from "`newer_mode.c`'s own minimal
+exchange cannot carry it" -- a distinction nothing tested so far can make.
+
 ### Where to look next
 
 The one thing that has *not* been checked is what the blob does differently on
