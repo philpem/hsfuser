@@ -847,6 +847,31 @@ then nothing changes for the rest of the run. **SNR, MSE, EQM and both signal
 powers stay 0 throughout, and `TERMINATION_CAUSE` is never set.** The engine
 enters training, never runs its DSP, and never decides it has failed.
 
+### The legacy build does not reach 33600 either, right now
+
+`docs/running-tests.md` documents `tools/exchangetest.py` as reaching
+`+MRR: 33600, 33600`, and `captures/` holds 53 recorded 33600 results from
+2026-08-17/18. Run in this tree today, against a freshly built
+`build/hsfuser-legacy`, it **fails**: `NO CARRIER` at both ends, no `CONNECT`,
+after 180 s of training.
+
+That matters for the V.32 question, because it means high-speed training is not
+working in **either** build at the moment. The newer adapter's inability to get
+past V.32 training entry is not, on this evidence, a gap between the newer
+adapter and a working reference -- there is currently no working reference in
+the tree to be a gap from.
+
+It also gives a far more tractable line of attack than reverse-engineering the
+newer blob: the legacy path demonstrably worked a week ago and demonstrably does
+not now, so it can be bisected against its own history with a known-good
+expectation, which the newer path never had.
+
+(Note also the warning that doc carries, which is why the raw
+`hsfuser exchange` invocation is not a valid control: a DTE nobody reads "fills
+the master buffers and stalls the DTE, which looks exactly like a training
+failure". The newer child had a version of that bug -- `out_n` only ever grew,
+so after 2047 bytes it stopped draining the modem entirely -- now fixed.)
+
 ### Where to look next
 
 The one thing that has *not* been checked is what the blob does differently on
