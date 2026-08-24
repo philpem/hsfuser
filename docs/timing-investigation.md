@@ -791,10 +791,32 @@ faithful to the real module and they take the default path from 4/4 to 0/4, so
 they are parked rather than landed -- the same pattern as the recursive locks and
 the lock split.
 
-**V.32 has still never established a connection.** The remaining question is why
-the V.32 modulator emits nothing once training is entered, which is the same
-"the engine produces nothing" signature as the rest of this note, now narrowed
-to one modulation and one phase.
+**V.32 has still never established a connection.** Two further results narrow
+where it can possibly be:
+
+* **The engine asks the hardware for nothing different.** A differential of every
+  `[hw]` call between a working V.22bis run and a failing V.32 run is identical
+  apart from two extra `SetSpeakerVolume` calls, which are a consequence rather
+  than a cause. Whatever V.32 needs, it is not something it asks this adapter
+  for and fails to get.
+* **Transmit is completely independent of what is received.** Across clean,
+  8/16/32 ms delay, three echo settings and delay-plus-echo, the totals are
+  bit-identical every time: `tx0=89` (the DTMF) and `tx1=522` (the ANS). A
+  datapump that was failing to converge would vary with its input. One that
+  never starts would not.
+
+Also tried and ruled out since: `ModemControl(2002)` returning failure as the
+genuine module does -- decoded from `hsfpcibasic2255_`, where `0x7d2 - 0x7dd`
+underflows the jump-table range so the real hardware declines the call while
+this adapter was reporting success -- and the OEM engine, which fails
+byte-identically.
+
+The engine's own trace is the only instrument left and it is not currently
+reachable: `HSF_DIAG_TRACE` drives the `I_DIAG_MGR` interface correctly
+(version 1, `Create` returns a handle) but `Configure(CSDIAG_CODE_TRACE_MASK)`
+returns 1 where `COM_STATUS_SUCCESS` is 0, and no notification in the 0x6000
+range arrives. Either the mask wants a different form, tracing needs `Open()`
+first, or it is compiled out of this build.
 
 ### Where to look next
 
