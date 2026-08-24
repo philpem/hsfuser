@@ -199,7 +199,6 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
      * inferring it from a call. e.g. HSF_AT_EXTRA='AT+MS?;AT+MS=?;ATI3'
      */
     static const char *init_buf[24];
-    static char extra_buf[512];
     const char **init = answer ? answer_init : orig_init;
     int init_i = 0;
     {
@@ -207,16 +206,24 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
         int n = 0;
         while (init[n] && n < 16) { init_buf[n] = init[n]; n++; }
         if (ex && *ex) {
-            char *p, *save = NULL;
-            snprintf(extra_buf, sizeof(extra_buf), "%s", ex);
-            for (p = strtok_r(extra_buf, ";", &save);
-                 p && n < 22; p = strtok_r(NULL, ";", &save)) {
-                size_t l = strlen(p);
-                /* strtok_r left room: terminate each command with CR. */
-                if (l + 2 < sizeof(extra_buf) - (size_t)(p - extra_buf)) {
-                    p[l] = '\r'; p[l + 1] = 0;
+            /* Copy each command out with its own CR. Terminating in place would
+             * write the CR over the separator and the NUL over the first byte
+             * of the next command, quietly corrupting everything after the
+             * first one. */
+            static char cmds[22][40];
+            const char *p = ex;
+            while (*p && n < 22) {
+                const char *e = strchr(p, ';');
+                size_t l = e ? (size_t)(e - p) : strlen(p);
+                if (l && l < sizeof(cmds[0]) - 2) {
+                    memcpy(cmds[n], p, l);
+                    cmds[n][l] = '\r';
+                    cmds[n][l + 1] = 0;
+                    init_buf[n] = cmds[n];
+                    n++;
                 }
-                init_buf[n++] = p;
+                if (!e) break;
+                p = e + 1;
             }
         }
         init_buf[n] = NULL;

@@ -181,11 +181,67 @@ int F(OsMemDMAAllocate)(UINT32 pages, uint16_t **phys, HANDLE *handle,
 int F(OsMemDMAFree)(HANDLE h, UINT32 pages)
 { (void)pages; free(h); return 1; }
 
-HANDLE F(OsDiagMgrOpen)(void *sys, void *handler, void *ref)
-{ (void)sys; (void)handler; (void)ref; return NULL; }
-int F(OsDiagMgrClose)(HANDLE h) { (void)h; return 0; }
-int F(OsDiagMgrNotify)(HANDLE h, int code, void *data, UINT32 size)
-{ (void)h; (void)code; (void)data; (void)size; return 0; }
+/*
+ * The engine's own diagnostics channel.
+ *
+ * osdiag.h:  HANDLE OsDiagMgrOpen(PSYSTEM_INSTANCES_T, PI_DIAG_MGR_T);
+ *            COM_STATUS OsDiagMgrNotify(HANDLE, CNXT_DIAG_CODES, UINT32 dwData);
+ *            COM_STATUS OsDiagMgrClose(HANDLE);
+ *
+ * Note dwData is a VALUE, not a pointer and length -- the previous stub had the
+ * arity wrong as well as returning NULL, and the GPL implementation rejects
+ * every notification on a NULL handle. So the engine has been reporting its
+ * state all along and nothing was listening.
+ *
+ * That is the only view into the blob's state machine there is: CSDIAG_MODEM_STATE
+ * carries CNXT_DIAG_MODEM_STATE subcodes -- DIAG_DIALING, DIAG_V8,
+ * DIAG_TRAINING, DIAG_PHYS_LAYER_CONNECT and the rest -- and other codes carry
+ * the V.8 CM/JM octets, the V.34 INFO bitmap, SNR and round-trip delay.
+ *
+ * HSF_DIAG=1 opens the channel and logs it. It is off by default because
+ * returning a live handle makes the engine do work it currently skips.
+ */
+#include "newer_diagnames.h"
+
+static const char *diag_code_name(unsigned code)
+{
+    for (unsigned i = 0; i < sizeof(diag_code_names)/sizeof(diag_code_names[0]); i++)
+        if (diag_code_names[i].code == code) return diag_code_names[i].name;
+    return NULL;
+}
+
+static int diag_enabled(void)
+{
+    const char *v = getenv("HSF_DIAG");
+    return v && atoi(v);
+}
+
+#define CSDIAG_MODEM_STATE_CODE 41
+static char diag_token;   /* a stable non-NULL handle */
+
+HANDLE F(OsDiagMgrOpen)(void *sys, void *iface)
+{
+    (void)sys; (void)iface;
+    if (!diag_enabled()) return NULL;
+    fprintf(stderr, "[hsf-new:diag] role=%s channel open\n", role_tag());
+    return &diag_token;
+}
+int F(OsDiagMgrClose)(HANDLE h) { (void)h; return COM_STATUS_SUCCESS; }
+int F(OsDiagMgrNotify)(HANDLE h, UINT32 code, UINT32 data)
+{
+    const char *name;
+
+    if (!h) return 6;   /* COM_STATUS_INVALID_HANDLE */
+    name = diag_code_name(code);
+    if (code == CSDIAG_MODEM_STATE_CODE
+        && data < sizeof(diag_modem_states)/sizeof(diag_modem_states[0]))
+        fprintf(stderr, "[hsf-new:diag] role=%s STATE %s\n",
+                role_tag(), diag_modem_states[data]);
+    else
+        fprintf(stderr, "[hsf-new:diag] role=%s %s(%u) = %u (0x%x)\n",
+                role_tag(), name ? name : "code", code, data, data);
+    return COM_STATUS_SUCCESS;
+}
 
 typedef struct timer {
     pthread_t thread;
