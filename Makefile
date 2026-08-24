@@ -216,3 +216,13 @@ $(NEWER_TIMER_TEST): Makefile tools/t_newer_timer.c src/newer_services.c
 
 clean:
 	rm -rf "$(BUILD_DIR)"
+
+# Build the OEM engine into its own binary and object directory.  Both
+# overrides are required: NEWER_ENGINE alone would link the OEM blob, whose
+# symbols carry the oem prefix, against objects compiled for the full prefix,
+# and would leave the OEM blob object in obj-newer where it breaks `make newer`.
+.PHONY: oem
+oem:
+	$(MAKE) newer NEWER_ENGINE=oem \
+		NEWER_BIN=$(BUILD_DIR)/hsfuser-oem \
+		NEWER_OBJ=$(BUILD_DIR)/obj-oem

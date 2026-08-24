@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include "hwloop.h"
+#include <unistd.h>
 #include "wavio.h"
 
 /* --------------------------------------------------------------- types */
@@ -606,6 +607,33 @@ static void exchange_one(struct hwloop *h, int idx)
  * round-trip delay and is deliberately not compensated (wavio.h).  Opt-in, so
  * the legacy build that shares this file is unaffected unless asked.
  */
+/*
+ * Point <parent>/latest at the capture directory, so the newest recording can
+ * be found without reading a timestamp.  Both modems race to create it, so
+ * build it under a private name and rename, which is atomic.
+ */
+static void wav_link_latest(const char *dir)
+{
+    char buf[512], tmp[1024], dst[1024];
+    const char *parent, *base;
+    char *slash;
+    size_t l;
+
+    snprintf(buf, sizeof buf, "%s", dir);
+    l = strlen(buf);
+    while (l > 1 && buf[l - 1] == '/') buf[--l] = '\0';
+    slash = strrchr(buf, '/');
+    if (slash) { *slash = '\0'; parent = buf; base = slash + 1; }
+    else       { parent = "."; base = buf; }
+    if (!*base || !strcmp(base, "latest")) return;
+
+    snprintf(tmp, sizeof tmp, "%s/.latest.%d", parent, (int)getpid());
+    snprintf(dst, sizeof dst, "%s/latest", parent);
+    unlink(tmp);
+    if (symlink(base, tmp) != 0) return;
+    if (rename(tmp, dst) != 0) unlink(tmp);
+}
+
 static void wav_tick(struct hwloop *h, int idx, unsigned n)
 {
     const char *dir = getenv("HSF_WAV_DIR");
@@ -621,8 +649,10 @@ static void wav_tick(struct hwloop *h, int idx, unsigned n)
             snprintf(path, sizeof(path), "%s/line%d-%d.wav", dir, idx,
                      (int)getpid());
         h->wav_state = wav_create_rate(&h->wav, path, 16000) == 0 ? 1 : -1;
-        if (h->wav_state == 1)
+        if (h->wav_state == 1) {
             fprintf(stderr, "[hw] recording line %d to %s\n", idx, path);
+            wav_link_latest(dir);
+        }
         else
             fprintf(stderr, "[hw] cannot record to %s\n", path);
     }
