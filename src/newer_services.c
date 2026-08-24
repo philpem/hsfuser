@@ -234,11 +234,33 @@ typedef struct timer {
  * This makes the rate an independent variable. Combined with a tick that does
  * not hold the lock across the peer round trip, the rate stops being an
  * accident of mutex fairness and becomes a number that can be set and swept.
+ *
+ * Swept, 4 runs per point, and the answer is a narrow band rather than a slope:
+ *
+ *     0 (nominal ~50/s)  0/4      500 ms   0/4
+ *     50 ms              0/4      1000 ms  10/10   <-- and every run identical
+ *     100 ms             0/4      2000 ms  0/4
+ *     200 ms             0/4
+ *
+ * So the effective interval between worker callbacks is the causal variable,
+ * and it has to be about a second. Master reaches roughly that by accident --
+ * measured lock waits average about 1000 ms -- which is why it works at all,
+ * and its variance (max 12.6 s) is why it only works half the time. Pacing the
+ * worker explicitly, on a tick that is not also starving it, makes the whole
+ * call reproducible: 10 runs, all passing, all finishing at the same block.
+ *
+ * The number is empirical. It is also exactly the interval the blob asks for
+ * when it first creates the timer, before OsSetPeriodicTimer lowers it to 20
+ * and then 10 ms, which is the obvious place to look for the reason -- see
+ * docs/timing-investigation.md. HSF_WORKER_MIN_MS=0 restores the unpaced
+ * behaviour.
  */
+#define WORKER_MIN_MS_DEFAULT 1000
 static uint64_t worker_min_us(void)
 {
     const char *v = getenv("HSF_WORKER_MIN_MS");
-    return v && *v ? (uint64_t)strtoul(v, NULL, 10) * 1000 : 0;
+    if (!v || !*v) return (uint64_t)WORKER_MIN_MS_DEFAULT * 1000;
+    return (uint64_t)strtoul(v, NULL, 10) * 1000;   /* 0 disables pacing */
 }
 
 static int lat_threshold_us(void)
