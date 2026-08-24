@@ -590,14 +590,62 @@ Manager** tick. RTMgr is the modem's deferred-call and timeout scheduler --
 what its clients ask for. Every protocol timeout in the modem is an async call
 dispatched from it.
 
-### The open question
+### Why the band is where it is
 
-Why one second? The value is empirical. It is also **exactly the interval the
-blob requests when it first creates the timer** -- the trace shows
-`create delay=1000`, and only later does `OsSetPeriodicTimer` lower it to 20 and
-then 10 ms as RTMgr clients register finer resolutions. Honouring those
-reductions is what puts the worker in the failing region, so the next question
-is whether they should be honoured as literal milliseconds at all.
+It is not 1000 ms, and nothing is special about that value. Refining the sweep
+gives a band with two different failure modes at its edges:
+
+| interval | 500 | 700 | 850 | 1000 | 1200 | 2000 |
+| --- | --- | --- | --- | --- | --- | --- |
+| result | fail | **pass** | **pass** | **pass** | fail | fail |
+
+**The retry sequence is clocked in worker callbacks, not in wall time.** The two
+`DevMgr_ActivateMsParams` activations that every run produces are separated by
+exactly **seven worker callbacks**, whatever the interval is:
+
+| interval | 1st activation | 2nd activation | gap | gap / interval |
+| --- | --- | --- | --- | --- |
+| 500 ms | 5.500 s | 9.001 s | 3.50 s | 7.0 |
+| 700 ms | 5.600 s | 10.501 s | 4.90 s | 7.0 |
+| 1000 ms | 7.001 s | 14.002 s | 7.00 s | 7.0 |
+
+Every activation timestamp is an exact integer multiple of the interval, and
+**`CONNECT` occurs at the same instant as the second activation** -- the second
+attempt is the one that succeeds. So the modem makes an attempt, waits seven
+worker ticks, and attempts again.
+
+That gives two constraints pulling in opposite directions:
+
+* **Lower bound.** The gap has to be long enough in *wall* time for the datapump
+  actually to train. At 500 ms the gap is 3.50 s and the second attempt arrives
+  before training has completed; at 700 ms it is 4.90 s and it works. So training
+  here needs somewhere between 3.5 and 4.9 seconds.
+* **Upper bound.** At 1200 ms and 2000 ms the log shows `NO CARRIER` at the same
+  timestamp as the *first* activation -- the modem abandons the call before the
+  second attempt ever happens. A wall-clock carrier timeout between roughly 7.0 s
+  (which passes at 1000 ms) and 8.4 s (7 x 1200 ms) is expiring first.
+
+Putting those together, `4.9 s <= 7 x interval <= ~8 s`, which is
+`700 ms <= interval <= ~1140 ms` -- exactly the measured band. 1000 ms simply
+sits in the middle of it.
+
+### What that says about the real defect
+
+A callback-clocked retry and a wall-clock timeout only conflict because **the
+datapump is far too slow.** On real hardware the worker runs at the 10 ms the
+blob asks for, so seven callbacks are 70 ms and training completes comfortably
+inside that. Here training needs about 5 seconds, so the retry cadence has to be
+stretched by roughly 70x before the second attempt lands late enough to be
+useful -- and that is all the pacing is doing.
+
+**Worker pacing is therefore a workaround, not a fix.** It is a well
+characterised one, it makes the test deterministic, and it is measured rather
+than guessed, but it compensates for a slow datapump rather than repairing it.
+The same slowness shows up directly in the call flow: the originator's first
+transmitted block arrives 4 to 40 seconds after `ATDT`. Whatever makes the
+datapump take seconds to do what should take milliseconds is the remaining
+defect, and it is upstream of everything else in this note.
+
 `HSF_WORKER_MIN_MS=0` restores the unpaced behaviour for comparison.
 
 ### Where to look next
