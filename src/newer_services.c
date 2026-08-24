@@ -63,6 +63,33 @@ static const char *role_tag(void)
     return r ? r : "?";
 }
 
+/*
+ * The vendor driver's timer is a Linux kernel timer at HZ=100, so every expiry
+ * lands on a 10 ms jiffy boundary and every interval the blob asks for is first
+ * rounded to whole jiffies. Reproducing that is the difference between giving
+ * the blob the rate it requests and giving it something near the rate it
+ * requests at arbitrary phase.
+ *
+ *   osservices.c:
+ *     MSECS_TO_TICKS(m):  t = m/10; if ((!t && m) || (m%10) >= 5) t++;
+ *     TimeOutHandler:     if TASK_QUEUED is already set the expiry is DROPPED,
+ *                         not stacked -- a slow callback loses ticks rather
+ *                         than accumulating a backlog.
+ *     TimerThreadFunction: runs the callback, clears TASK_QUEUED, then rearms
+ *                         mod_timer(jiffies + MSECS_TO_TICKS(mSec)).
+ *     OsImmediateTimeOut:  mod_timer(Timer, jiffies) -- which REPLACES the
+ *                         pending expiry rather than adding to it.
+ */
+#define HSF_HZ    100
+#define JIFFY_MS  (1000 / HSF_HZ)
+
+static long msecs_to_ticks(UINT32 msecs)
+{
+    long ticks = msecs / JIFFY_MS;
+    if ((!ticks && msecs) || (msecs % JIFFY_MS) >= (JIFFY_MS / 2)) ticks++;
+    return ticks;
+}
+
 static pthread_once_t time_once = PTHREAD_ONCE_INIT;
 static uint64_t time_epoch_ms;
 static void init_time_epoch(void) { time_epoch_ms = now_ms(); }
@@ -259,6 +286,9 @@ typedef struct timer {
      * moment it actually starts.  That gap is the timer thread's wait for the
      * scheduler plus its wait for the engine lock, and it is the only
      * run-to-run variable in an otherwise deterministic exchange. */
+    uint64_t expires;                    /* in jiffies, like Timer.expires   */
+    int      queued;                     /* TASK_QUEUED                      */
+    int      deleted;                    /* TASK_DELETE                      */
     uint64_t eligible_us;
     uint64_t last_cb_us;                 /* when the last callback finished  */
     uint64_t dur_sum_us, dur_max_us;     /* how long callbacks take          */
@@ -317,6 +347,18 @@ typedef struct timer {
  * docs/timing-investigation.md. HSF_WORKER_MIN_MS=0 restores the unpaced
  * behaviour.
  */
+/*
+ * HSF_TIMER_MODEL=jiffies runs the kernel contract above: the blob gets exactly
+ * the interval it asks for, quantised to 10 ms, with no imposed floor. `paced`
+ * is the previous model, which honours nothing the blob requests and instead
+ * holds the worker to WORKER_MIN_MS_DEFAULT.
+ */
+static int timer_model_jiffies(void)
+{
+    const char *v = getenv("HSF_TIMER_MODEL");
+    return v && !strcmp(v, "jiffies");
+}
+
 #define WORKER_MIN_MS_DEFAULT 1000
 static uint64_t worker_min_us(void)
 {
@@ -383,9 +425,62 @@ static void lat_account(timer_t_new *t, uint64_t eligible_us,
     }
 }
 
+static uint64_t jiffies_now(void)
+{
+    pthread_once(&time_once, init_time_epoch);
+    return (now_ms() - time_epoch_ms) / JIFFY_MS;
+}
+
+/*
+ * The kernel model: wake on every jiffy, run the callback when the timer has
+ * expired and its work is not already queued, then rearm from the interval the
+ * blob asked for. No floor, no imposed rate.
+ */
+static void *timer_main_jiffies(void *arg)
+{
+    timer_t_new *t = arg;
+
+    for (;;) {
+        struct timespec ts;
+        uint64_t j;
+        int run = 0;
+
+        /* Sleep to the next jiffy boundary. */
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        {
+            long ms_into = (ts.tv_nsec / 1000000L) % JIFFY_MS;
+            usleep((useconds_t)((JIFFY_MS - ms_into) * 1000));
+        }
+
+        pthread_mutex_lock(&t->lock);
+        if (t->stop) { pthread_mutex_unlock(&t->lock); break; }
+        j = jiffies_now();
+        if (!t->deleted && t->armed && !t->queued && (int64_t)(j - t->expires) >= 0) {
+            t->queued = 1;          /* test_and_set_bit(TASK_QUEUED) */
+            run = 1;
+        }
+        pthread_mutex_unlock(&t->lock);
+
+        if (!run || !t->cb) continue;
+
+        t->callbacks++;
+        newer_engine_lock();
+        t->cb(t->ref);
+        newer_engine_unlock();
+
+        pthread_mutex_lock(&t->lock);
+        t->queued = 0;              /* clear_bit(TASK_QUEUED) */
+        if (!t->deleted)
+            t->expires = jiffies_now() + (uint64_t)msecs_to_ticks(t->delay);
+        pthread_mutex_unlock(&t->lock);
+    }
+    return NULL;
+}
+
 static void *timer_main(void *arg)
 {
     timer_t_new *t = arg;
+    if (timer_model_jiffies()) return timer_main_jiffies(arg);
     pthread_mutex_lock(&t->lock);
     while (!t->stop) {
         if (!t->armed) {
@@ -484,6 +579,7 @@ HANDLE F(OsCreatePeriodicTimer)(UINT32 delay, timer_cb cb, timer_alloc a,
     t->delay = delay; t->cb = cb; t->ref = ref;
     /* GPL OsCreatePeriodicTimer queues the first expiry immediately. */
     t->armed = delay != 0;
+    t->expires = jiffies_now();     /* GPL: Timer.expires = jiffies */
     if (t->armed) mark_eligible(t);
     if (sample_timer_clock()) {
         pthread_mutex_lock(&sample_clock_lock);
@@ -530,6 +626,12 @@ BOOL F(OsSetPeriodicTimer)(HANDLE h, UINT32 delay)
                 delay, t->callbacks);
     t->delay = delay;
     t->armed = delay != 0;
+    if (t->armed) {
+        t->deleted = 0;
+        t->expires = jiffies_now() + (uint64_t)msecs_to_ticks(delay);
+    } else {
+        t->deleted = 1;             /* set_bit(TASK_DELETE); del_timer */
+    }
     t->immediate = 0;
     if (sample_timer_clock()) {
         pthread_mutex_lock(&sample_clock_lock);
@@ -546,6 +648,8 @@ void F(OsImmediateTimeOut)(HANDLE h)
     if (!t) return;
     pthread_mutex_lock(&t->lock);
     t->armed = 1;
+    t->deleted = 0;
+    t->expires = jiffies_now();     /* GPL: mod_timer(Timer, jiffies) */
     mark_eligible(t);
     if (sample_timer_clock()) {
         pthread_mutex_lock(&sample_clock_lock);
