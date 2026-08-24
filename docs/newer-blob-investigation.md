@@ -827,3 +827,39 @@ reach `DIAG_TRAINING` (state 9), and both stall there with `TERMINATION_CAUSE`
 of the audio was that "both modems think they're controlling the training
 process", which is consistent with both sitting in TRAINING and neither
 yielding.
+
+### The clicks are relay clicks — deliberately left in place
+
+The single sample of value 20000 that each engine emits when it goes off-hook is
+the **DAA relay click**, and it is real modem behaviour, not a defect. It stays
+in the audio; only the exchange's *interpretation* of it was wrong (see above).
+Anything that inspects the transmit stream for activity must tolerate it.
+
+**Open question: what does hangup look like?** We have never characterised the
+on-hook transition, so we do not know whether it produces a matching click, a
+different marker, or nothing.
+
+### Why one side reported CONNECT 2400 while the other failed
+
+Phil's reading, and it fits the evidence better than a genuine fallback: both
+modems complete V.8/V.8bis, settle on V.34, and then hang in V.34 line training.
+The 2400 was most likely **one modem interpreting the other's steady tone as a
+2400 bps carrier**, not a negotiated V.22bis fallback. That is consistent with
+the asymmetric `connect=1/1 ... data=0/1 reply=1/0` results, with the diagnostic
+showing both ends in `DIAG_TRAINING`, and with the connect disappearing entirely
+once the call sequencing was corrected.
+
+### What each side actually emits during the stall
+
+From `captures/20260824-232400-oem-seqfix` (correct sequencing, V.34 pinned):
+
+- **Caller**: Tone B at 1200 Hz, with **exactly one phase reversal, at t=11.39 s**
+  — i.e. it does perform the spec's `11.2.2.2.2 1st B ->Bbar` transition, once,
+  and then transmits steadily forever.
+- **Answerer**: a multitone with components at 6600 (strongest), 3000, 2400,
+  1200, 5400, 4200, 5800 and 3400 Hz. Tone A at 2400 Hz **is** present (0.68
+  relative). Its dominant component at **6600 Hz is far outside the telephone
+  band** and is the unexplained part.
+- The answerer shows **no overflow signature** — zero isolated spikes, 12321
+  counts of headroom, no `0x8000` samples — so its out-of-band content is a
+  different problem from the caller's Q15 crest overflow.
