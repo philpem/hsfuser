@@ -365,3 +365,82 @@ receives, and the answer child returns `HSF-NEWER-REPLY` which the originator
 receives. A passing run is recorded in the timestamped directory under
 `build/test-results/`; the verified run on 2026-08-20 is
 `newer-20260820T165842Z`.
+
+## Why the newer engine never drives the DAA relay
+
+Answered 2026-08-24. The finding that does not depend on any slot naming:
+
+**Between `Init` and `CONNECT` the newer engine issues no hardware operation at
+all.** The only slots it touches after initialisation are the sample path. The
+legacy engine, by contrast, drives the relay at *call-setup* time
+(`SetDAARelay code=0` then `code=3`, twice each per call).
+
+The two anonymous slots the newer engine does call, 13 and 27, are **not** relay
+operations: both fire immediately after `Create`/`Init` with `a1=0, a2=0`,
+before either modem dials or answers. `hw_new_slot` speculatively tested
+`a1 == DAA_RELAY_OFFHOOK`; that guess is wrong and the argument values disprove
+it.
+
+### The cause: the DAA and country configuration surface is entirely unanswered
+
+The relay codes are not opaque GPIO operations. `configtypes.h` defines them as
+indices into country parameters:
+
+    typedef enum {
+        DEVMGR_GPIO_RELAY_MASK,        /* the legacy code=0 */
+        DEVMGR_GPIO_DEFAULT_STATE,
+        DEVMGR_OFFHOOK_PHONETOLINE,
+        DEVMGR_OFFHOOK_PHONEOFFLINE,   /* the legacy code=3 */
+        ...
+    } DEVMGR_DAA_RELAY_CODE;
+
+and `tagCtryPrmsStruct` carries `DAA_RELAY_TYPE Relays[DEVMGR_LAST_RELAY_ENTRY]`
+("Relay Control Parameters"), populated by `NVM_ReadCountry()` in the GPL
+`osnvm.c`. No country data, no `Relays[]` table, nothing to program.
+
+Tracing `NVM_Read` (142 requests per run, the same walk twice — once per modem)
+shows the engine asks for, and we refuse, every DAA descriptor it looks for:
+
+| code | name | size | our answer |
+|------|------|------|------------|
+| 327 | `CFGMGR_COUNTRY_NAME` | 256 | not found |
+| 328 | `CFGMGR_COUNTRY_CODE_LIST` | 181 | **success, zero-filled** |
+| 344 | `CFGMGR_COUNTRY_CALL_WAITING` | 1 | not found |
+| 405 | `CFGMGR_OEM_DAATYPE` | 99 | not found |
+| 406 | `CFGMGR_OEM_SMARTDAA_PARAMS` | 99 | not found |
+| 407 | `CFGMGR_OEM_SMARTDAA_PARAMSK3` | 99 | not found |
+| 408 | `CFGMGR_OEM_SMARTDAA_PARAMSHAL` | 30 | not found |
+| 409 | `CFGMGR_OEM_SOFT_RING_PARAMS` | 4 | not found |
+
+It never asks for `325 CFGMGR_COUNTRY_CODE`, `329 CFGMGR_COUNTRY_STRUCT`,
+`330 CFGMGR_COUNTRY_BLIST` or `337 CFGMGR_RELAYS` at all.
+
+Notably this is a *silent* path, not a failure one: the blob's
+`"OFF HOOK FAILED"`, `"DAA Fault Signal Detected"` and `"Extension Offhook"`
+strings appear in **none** of the run logs. The engine does not try to take the
+line and fail — with no DAA type and no relay table it has nothing to program,
+so it never tries.
+
+The relay is evidently not load-bearing for the loopback: both newer engines
+still reach `CONNECT 2400` without it. Treat this as a measure of how
+incompletely the engine is initialised, not as the rate blocker.
+
+### Refuted along the way
+
+- **"The empty country list short-circuits the config walk."** It does not. The
+  walk continues normally past 328 (next requests are 408, 400, 403, 404, 409,
+  367...) and runs to 142 requests. Checked before changing anything.
+- **"Monitor codes 27/28 gate hardware capability."** `HSF_HW_CAPABLE` flips
+  that answer; `SetDAARelay calls: 0` either way.
+
+### Caveat on slot naming
+
+`NewExportFunctions` in `src/hwloop.c` names slot 17 `SetDAARelay` by analogy
+with the 24-slot table. **That naming is unverified.** The newer module's
+`hsfpcibasic2306_` vtable does not correlate: its slot 17 (`hsfpcibasic2168_`)
+is a `this += 0x224` adjustor thunk and slot 18 dispatches on codes
+`0x7e5..0x7eb`, neither of which resembles the named legacy
+`SetDAARelay__15CBasic2Hardware14DAA_RELAY_CODEUl` (3 args; `this->[0x204]`,
+`this->[0x164]`, constants `0x8807` and register `0x28`). The conclusion above
+is stated so that it does not rest on the naming: *no* slot is called between
+Init and CONNECT, whichever one the relay occupies.
