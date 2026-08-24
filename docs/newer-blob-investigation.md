@@ -693,3 +693,83 @@ engine, not in our copy.
 being driven wrongly by the newer adapter (`newer_mode.c`, `newer_services.c`,
 and the starved periodic worker), and a stride contract between the engine's
 16 kHz output and our 128-sample pump.
+
+## The corruption mechanism, exactly — and why it is level-marginal
+
+Solved 2026-08-25. This supersedes the "one corrupted sample in every 40"
+description above, which was right about the cadence and wrong about the shape,
+the width and the cause.
+
+### It is a 15-sample burst, not one sample
+
+Fitting a 1200 Hz sine to the period while excluding a widening window:
+
+| excluded | residual rms of the rest |
+|---|---|
+| one sample | 986.6 |
+| \|i\| <= 4 | 228.7 |
+| **\|i\| <= 7** | **1.26** |
+
+So the ring carries an exact 1200 Hz sine of amplitude **13691.9** plus a
+**15-sample even-symmetric burst**. Only its centre is conspicuous.
+
+That burst is **exactly -2x a 16-tap coefficient table** in the blob —
+`hsfengine1982_` at `.data+0xd1e0`:
+
+    [0, 250, -336, -194, 754, 134, -1947, -926, 17635, -926, -1947, 134, 754, -194, -336, 250]
+
+bound as a 16-tap filter in `CTxV34::Init` (`hsfengine4766_`) at `.text+0x91ebe`.
+Tap-by-tap the measured burst divided by the table gives -1.994 ... -2.000.
+
+### The cause is an int16 overflow at the positive crest
+
+Deconvolving the capture through that filter recovers the pre-filter signal: a
+clean **±32768** sine, i.e. full-scale Q15. Two independent routes confirm the
+scale — `H(1200 Hz)` of the raw table is 13691.57 against a measured tone
+amplitude of 13691.886 (0.002 %), and the implied input error is -65537 ≈ -2^16.
+
+`INT16_MAX` is 32767, so the **positive** crest is one count out of range and
+stores as `0x8000`. The negative crest at -32768 is representable, which is
+exactly why one crest per period is hit and not two. The TX filter then smears
+that single out-of-range sample into the 15-tap burst. Predicted centre value
+`13691.57 - 2 x 17635 = -21578.4`, against -21578/-21579 observed.
+
+### The 40-sample cadence is not a counter anywhere
+
+Clear negative: 40 is not a buffer, frame or counter in the blob. It is three
+cycles of the 1200 Hz tone at 16 kHz (16000/1200 = 40/3). Every "one in 40"
+observation follows from the tone's own periodicity, so there was never an
+adapter-side 40-sample counter to find.
+
+### The real defect: the newer engine runs Tone B 10.6 dB hot
+
+Same harness, same capture point:
+
+| | Tone B amplitude | whole-file rms |
+|---|---|---|
+| legacy (reaches CONNECT 33600) | **4040.2** | 2162 |
+| newer OEM | **13691.9** | 8874 |
+
+The tone amplitude immediates are **identical** in both objects
+(`0x45a1e8cd` @1200 Hz, `0x45904d48` @2400 Hz, `0x4510a4ff` @1800 Hz), so this
+is downstream gain, not tone parameters. The newer engine drives Phase 2 at
+0 dBFS internally.
+
+**Therefore the defect is level-marginal, not deterministic.** The phase
+increment is `0x13333333`, and `0x13333333 / 2^22 = 76.79999995`, so the crest
+lands a hair *under* index 256 rather than exactly on it. Whether a given sample
+rounds to 32768 or 32767 is decided by accumulated phase LSBs and by x87
+rounding and precision state — which is why normalising the FPU
+(`OsFloatPrefix`) can move the symptom on its own.
+
+**At HEAD the ring still peaks around 32735: roughly one count of headroom.**
+Treat the current clean result as marginal until the level itself is addressed.
+Anything that shifts TX gain or FPU state by a fraction of an LSB can bring it
+back.
+
+### V.34-specificity is now a measurement
+
+The earlier `x == -21579` test could only ever fire on this tone at this phase,
+so it could not have shown V.21 to be clean. A structural test — 12-tap linear
+predictor, residual binned by `n mod 40` — gives a max/median ratio of **1.9
+(noise)** across the V.21/V.8 region against **33.8** across the tone region.
