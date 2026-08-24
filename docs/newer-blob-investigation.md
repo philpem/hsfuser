@@ -637,3 +637,59 @@ fingerprint against the request sizes:
 **The earlier "supplying OEM board params changes nothing" test is therefore
 invalid** — it fed 404/405 believing they were HWDATA/DAATYPE when they are
 DAATYPE and a Caesar struct.
+
+## The real defect: one corrupted sample in every 40
+
+Found 2026-08-24, and it supersedes the "non-conforming tone set" reading above.
+
+### Correction: legacy DOES reach CONNECT 33600 on this loopback
+
+`captures/20260824-212323-legacy-v34/` contains `+MCR: V34`, `+MRR: 33600, 33600`,
+**`CONNECT 33600`** — over the plain `exchange` path, 3000 blocks. An earlier
+note here said legacy did not complete a call over `exchange`; that was wrong,
+the result was in `err.log` and only `out.log` was checked. **The harness, the
+transport and the 16 kHz rate are all capable of V.34 at 33600.**
+
+### What the originator is actually transmitting
+
+Not a malformed tone set. It is an **exact 1200 Hz sine of amplitude ~14104 —
+the correct V.34 Phase 2 Tone B — with exactly one sample in every 40 replaced
+by a constant −21579.**
+
+    2399 spikes in a 6 s window, 100.0% at phase 39 (mod 40)
+    spacing exactly 40 samples for 2398 of 2399 gaps
+    only 6.3% share a phase mod 128, so it is NOT a block artefact
+
+16000/40 = 400 Hz, and that impulse train **is** the "400 Hz comb with tones to
+6 kHz" reported earlier. Deglitching collapses the comb and leaves a pure
+1200 Hz line. The comb was an artefact of the corruption, not a tone set.
+
+The same spike test over the legacy capture that reached CONNECT 33600 finds
+**zero** spikes. The answering OEM modem shows no spikes either — its symptom is
+different, broadband noise at rms ~10168 with 52.7 % of energy above 4 kHz.
+
+Because 128 and 40 share only a factor of 8, the glitch phase within a block
+cycles with a period of 5 blocks — so whatever produces it maintains a
+**continuous 40-sample counter across block boundaries**. The value is constant
+and reproduces bit-identically across independent runs, which argues systematic
+rather than racy.
+
+### What this rules in and out
+
+The blob's V.34 machinery is **not** at fault, established independently:
+`freqs` (the 21-tone 150 Hz probe set), the phase-inversion flags, `ProbTone`,
+the six symbol rates `2400/2743/2800/3000/3200/3429` and the carrier table are
+all **byte-identical** between the old named `v34module.o` and the new blob, and
+both bind 16000.0f as Fs. The old module's probe synthesis
+(`InitLineProbing__6CTxV34`, `GenToneReal__8CGentone`) and the new blob's
+(`hsfengine4692_`, `hsfengine5074_`) are the same code with the same immediates.
+
+`txLine` is caller-allocated — the engine's own buffer, at a 64 KB-aligned
+address well separated from the other rings — and `hwloop` only ever reads it.
+So the corruption is in what the engine wrote, or in how our adapter drives the
+engine, not in our copy.
+
+**Next: find what has a 40-sample period.** The two candidates are the engine
+being driven wrongly by the newer adapter (`newer_mode.c`, `newer_services.c`,
+and the starved periodic worker), and a stride contract between the engine's
+16 kHz output and our 128-sample pump.
