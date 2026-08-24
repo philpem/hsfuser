@@ -807,3 +807,23 @@ has at least `DIAL_MIN_SAMPLES` = 8 non-zero samples. A DTMF digit runs about
 This is independent of `HSF_DIAL_QUIET_BLOCKS`, which defaults to 0 and
 therefore disabled the existing `dial_done` gate entirely
 (`l[i].dial_done = l[i].dialled`).
+
+### The 2400 connect depended on the broken sequencing
+
+Measured immediately after the off-hook-click fix: **0 of 6** runs connect
+(3 with V.34 pinned, 3 on automode), where before the fix the same
+configuration connected at `CONNECT 2400`.
+
+So the 2400 result was an artefact of the far end answering ~1.5 s before the
+caller dialled. With the correct order the call does not complete at all. That
+is a more honest starting point, not a regression to undo: the previous number
+was never a real V.22bis fallback, it depended on the answerer being already
+off-hook and transmitting when the caller started.
+
+What the modems do now, from the diagnostics: V.8 completes (`CALL_SETUP_RES
+DataAns(7)` on the originator, so it correctly heard a data answer tone), both
+reach `DIAG_TRAINING` (state 9), and both stall there with `TERMINATION_CAUSE`
+0 -- transmitting indefinitely, neither failing nor timing out. Phil's reading
+of the audio was that "both modems think they're controlling the training
+process", which is consistent with both sitting in TRAINING and neither
+yielding.
