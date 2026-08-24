@@ -648,6 +648,53 @@ defect, and it is upstream of everything else in this note.
 
 `HSF_WORKER_MIN_MS=0` restores the unpaced behaviour for comparison.
 
+## The vendor timer contract, and where V.32bis actually fails (2026-08-24)
+
+`HSF_TIMER_MODEL=jiffies` runs the kernel timer the blob was written against
+instead of imposing a rate on it. From `osservices.c`:
+
+* HZ=100, so every expiry lands on a 10 ms boundary and every requested interval
+  is rounded to whole jiffies first --
+  `MSECS_TO_TICKS(m) = m/10`, rounded up when `m%10 >= 5` or `m < 10`.
+* `TimeOutHandler` **drops** an expiry whose work is already queued rather than
+  stacking it: a slow callback loses ticks instead of building a backlog.
+* `OsImmediateTimeOut` is `mod_timer(Timer, jiffies)`, which **replaces** the
+  pending expiry rather than adding to it.
+
+It delivers exactly what the blob asks for -- 89 callbacks by 1991 ms while the
+request is 20 ms (~45/s), then 370 more in 3.7 s once the blob lowers it to
+10 ms (~100/s).
+
+**It does not make training work.** At the blob's own rate nothing trains,
+V.22bis included. The artificial slowdown is still required, so it remains the
+default and this model is opt-in; the default path is unchanged at
+`blocks=4193 connect=1/1`.
+
+### V.32bis does not fail in training
+
+Read off the diagnostics channel, the three cases are quite different:
+
+| configuration | state machine | result |
+| --- | --- | --- |
+| V.22bis | IDLE DIALING CALL_PROGRESS TRAINING PHYS PROT | 2400 |
+| V.32bis, automode on | ... TRAINING ... | **2400** |
+| V.32bis, automode off | IDLE DIALING CALL_PROGRESS **IDLE** | abandoned |
+
+With automode on, V.32bis is **not failing to train -- it is falling back**, and
+the 2400 is V.22bis winning the automode. That is why "force V32B" appeared to
+work: `connect=1/1` with `+MRR: 2400, 2400` is not a V.32bis connection.
+
+With automode off it **never reaches `DIAG_TRAINING` at all**, at 4800, 9600 and
+14400 alike. It abandons at `DIAG_CALL_PROGRESS` and returns to `DIAG_IDLE`.
+
+So the V.32bis problem is in the **pre-training handshake** -- answer-tone
+detection and the V.32 start-up sequence -- not in the equaliser, the
+constellation, or the datapump's signal processing. It is not a level problem
+either: `CHAN_ATTEN_DB` at 6, 12 and 18 dB changes nothing.
+
+That is where to look next, and it is a different subsystem from everything this
+note has been chasing.
+
 ### Where to look next
 
 The one thing that has *not* been checked is what the blob does differently on
