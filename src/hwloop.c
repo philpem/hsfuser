@@ -257,7 +257,7 @@ static int HW_DisableInterrupts(void *self)
 static int HW_SetSpeakerVolume(void *self, unsigned long vol)
 { (void)self; T("SetSpeakerVolume %lu", vol); return 1; }
 
-static int HW_Sleep(void *self)  { (void)self; return 1; }
+static int HW_Sleep(void *self)  { (void)self; T("Sleep"); return 1; }
 
 /*
  * DevMgr_Control(dev, 0x0A, 3) runs SignalMgrReset -> CFifo::Reset, which zeroes
@@ -308,13 +308,13 @@ static int HW_SetDAARelay(void *self, int code, unsigned long arg)
 static int HW_GetDAARelay(void *self, int gpio)
 {
     struct hwloop *h = self;
-    (void)gpio;
+    T("GetDAARelay gpio=%d -> %u", gpio, h ? h->daa_relay : 0);
     return h ? (int)h->daa_relay : 0;
 }
 
-static int HW_SetD3(void *self, int i)        { (void)self; (void)i; return 1; }
-static int HW_SetACPIState(void *self, unsigned long s) { (void)self; (void)s; return 1; }
-static int HW_ArmWakeOnRing(void *self, int i){ (void)self; (void)i; return 1; }
+static int HW_SetD3(void *self, int i)        { (void)self; T("SetD3 %d", i); return 1; }
+static int HW_SetACPIState(void *self, unsigned long s) { (void)self; T("SetACPIState %lu", s); return 1; }
+static int HW_ArmWakeOnRing(void *self, int i){ (void)self; T("ArmWakeOnRing %d", i); return 1; }
 
 static int HW_BufferSwitch(void *self, short s)
 {
@@ -324,9 +324,9 @@ static int HW_BufferSwitch(void *self, short s)
     return 1;
 }
 
-static int HW_Mute(void *self, unsigned long m) { (void)self; (void)m; return 1; }
+static int HW_Mute(void *self, unsigned long m) { (void)self; T("Mute %lu", m); return 1; }
 static int HW_ConnectHandset(void *self, int a, int b)
-{ (void)self; (void)a; (void)b; return 1; }
+{ (void)self; T("ConnectHandset %d %d", a, b); return 1; }
 
 static int HW_VoiceChannelsSupported(void *self, void *a, void *b)
 {
@@ -339,7 +339,7 @@ static int HW_VoiceChannelsSupported(void *self, void *a, void *b)
 }
 
 static int HW_SetMemoryAllocator(void *alloc, void *self, void *freefn)
-{ (void)alloc; (void)self; (void)freefn; return 1; }
+{ (void)alloc; (void)self; (void)freefn; T("SetMemoryAllocator"); return 1; }
 
 /*
  * hsfpcibasic2-i386.O grew this interface to 41 slots.  The first six
@@ -349,22 +349,28 @@ static int HW_SetMemoryAllocator(void *alloc, void *self, void *freefn)
  * blob shifts every call after HW_Init and corrupts its dispatch arguments.
  */
 static int HW_IsSupported(void) { return 1; }
-static int HW_NewNoop(void *self, ...)
+
+/* The 41-entry table added slots the 24-entry one did not have. Give each its
+ * own identity so a call can be attributed to a slot rather than to "one of
+ * the new ones". Slots 27 and 28 resolve to vtable+0x14 and +0x18 in the real
+ * module, between Init and the monitor, and are real operations there. */
+static int hw_new_slot(int slot, void *self, uintptr_t a1, uintptr_t a2)
 {
-    uintptr_t *args = (uintptr_t *)&self;
-    T("new hardware slot self=%p a1=%lu a2=%lu", self,
-      (unsigned long)args[1], (unsigned long)args[2]);
-    /* Some 7.80 builds place the relay operation in one of the newly added
-     * slots.  Preserve the synthetic exchange state when its conventional
-     * relay codes appear, regardless of which wrapper slot dispatched it. */
+    T("SLOT %d self=%p a1=%lu(0x%lx) a2=%lu", slot, self,
+      (unsigned long)a1, (unsigned long)a1, (unsigned long)a2);
     for (int i = 0; i < g_ninstances; i++) {
         if (g_instances[i] == self) {
-            if (args[1] == DAA_RELAY_OFFHOOK) g_instances[i]->offhook = 1;
-            if (args[1] == DAA_RELAY_ONHOOK)  g_instances[i]->offhook = 0;
+            if (a1 == DAA_RELAY_OFFHOOK) g_instances[i]->offhook = 1;
+            if (a1 == DAA_RELAY_ONHOOK)  g_instances[i]->offhook = 0;
         }
     }
     return 1;
 }
+#define NEWSLOT(n) static int HW_Slot##n(void *self, uintptr_t a1, uintptr_t a2) \
+    { return hw_new_slot(n, self, a1, a2); }
+NEWSLOT(12) NEWSLOT(13) NEWSLOT(27) NEWSLOT(28)
+NEWSLOT(32) NEWSLOT(33) NEWSLOT(34) NEWSLOT(35) NEWSLOT(36)
+NEWSLOT(37) NEWSLOT(38) NEWSLOT(39) NEWSLOT(40)
 
 static void *NewExportFunctions[41] = {
     (void *)HW_IsSupported,             /*  0 */
@@ -379,8 +385,8 @@ static void *NewExportFunctions[41] = {
     (void *)HW_EnableInterrupts,        /*  9 */
     (void *)HW_DisableInterrupts,       /* 10 */
     (void *)HW_SetSpeakerVolume,        /* 11 */
-    (void *)HW_NewNoop,                 /* 12: newer hardware operation */
-    (void *)HW_NewNoop,                 /* 13: newer hardware operation */
+    (void *)HW_Slot12,                  /* 12: newer hardware operation */
+    (void *)HW_Slot13,                  /* 13: newer hardware operation */
     (void *)HW_Sleep,                   /* 14 */
     (void *)HW_Wakeup,                  /* 15 */
     (void *)HW_SetExternalSpeaker,      /* 16 */
@@ -394,12 +400,12 @@ static void *NewExportFunctions[41] = {
     (void *)HW_ConnectHandset,          /* 24 */
     (void *)HW_VoiceChannelsSupported,  /* 25 */
     (void *)HW_SetMemoryAllocator,      /* 26 */
-    (void *)HW_NewNoop,                 /* 27 */
-    (void *)HW_NewNoop,                 /* 28 */
+    (void *)HW_Slot27,                  /* 27: real op in the vendor module */
+    (void *)HW_Slot28,                  /* 28: real op in the vendor module */
     NULL, NULL, NULL,                   /* 29..31 */
-    (void *)HW_NewNoop, (void *)HW_NewNoop, (void *)HW_NewNoop,
-    (void *)HW_NewNoop, (void *)HW_NewNoop, (void *)HW_NewNoop,
-    (void *)HW_NewNoop, (void *)HW_NewNoop, (void *)HW_NewNoop /* 32..40 */
+    (void *)HW_Slot32, (void *)HW_Slot33, (void *)HW_Slot34,
+    (void *)HW_Slot35, (void *)HW_Slot36, (void *)HW_Slot37,
+    (void *)HW_Slot38, (void *)HW_Slot39, (void *)HW_Slot40 /* 32..40 */
 };
 
 /* Order is the ExportFunctions table recovered from mod_basic2.o .data+0x20. */

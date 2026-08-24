@@ -18,7 +18,13 @@
 
 #include "newer_abi.h"
 
-#define P cnxthsf_7800205full_
+/* Which blob this adapter is built against. The engine object's symbols carry
+ * a per-release prefix from the vendor's osuniqredef.h, so selecting a
+ * different object means selecting a different prefix. See the Makefile. */
+#ifndef HSF_SYM_PREFIX
+#define HSF_SYM_PREFIX cnxthsf_7800205full_
+#endif
+#define P HSF_SYM_PREFIX
 #define CAT(a, b) CAT1(a, b)
 #define CAT1(a, b) a##b
 #define F(x) CAT(P, x)

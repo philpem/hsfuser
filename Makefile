@@ -13,11 +13,32 @@ BUILD_DIR ?= build
 LEGACY_BIN ?= $(BUILD_DIR)/hsfuser-legacy
 NEWER_BIN ?= $(BUILD_DIR)/hsfuser-newer
 NEWER_OBJ ?= $(BUILD_DIR)/obj-newer
+# Which engine object to link, and the symbol prefix that goes with it.
+#
+#   oem  (default)  hsfengine-i386-oem.O, cnxthsf_7800206oem_
+#                   Linuxant's OEM release. Their own notice says it "does not
+#                   require any license key", so it is not capped: it advertises
+#                   V34/V90/V92 up to 48000/56000.
+#   full            hsfengine-i386.O, cnxthsf_7800205full_
+#                   The licensed-capable build. Without a key it runs in FREE
+#                   mode, limited to V.32bis and 14400. Kept because every
+#                   earlier measurement in docs/ was taken against it.
+# Default is `full` because it is what every measurement in docs/ was taken
+# against and it completes calls; `oem` lifts the rate cap but does not yet
+# connect here (see docs/newer-blob-investigation.md).
+NEWER_ENGINE ?= full
+ifeq ($(NEWER_ENGINE),oem)
+NEWER_BLOB := $(TOP)/third_party/hsfmodem/hsfengine-i386-oem.O
+NEWER_PREFIX := cnxthsf_7800206oem_
+else
 NEWER_BLOB := $(TOP)/third_party/hsfmodem/hsfengine-i386.O
+NEWER_PREFIX := cnxthsf_7800205full_
+endif
 NEWER_LINK_BLOB := $(NEWER_OBJ)/hsfengine-i386.o
 NEWER_CFLAGS := -m32 -g -O1 -fno-strict-aliasing -Wall -Wextra \
                 -Wno-unused-parameter -I$(TOP)/src \
-                -I$(TOP)/third_party/hsfmodem/include
+                -I$(TOP)/third_party/hsfmodem/include \
+                -DHSF_SYM_PREFIX=$(NEWER_PREFIX)
 NEWER_SRCS := src/newer_mode.c src/newer_services.c src/hwloop.c \
               src/link.c src/resample.c src/dmframe.c src/modemlink.c \
               src/impair.c src/linemodel.c src/echo.c src/drift.c \

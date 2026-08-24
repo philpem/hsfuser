@@ -26,6 +26,13 @@
 #include "modemlink.h"
 #include "newer_abi.h"
 
+#ifndef HSF_SYM_PREFIX
+#define HSF_SYM_PREFIX cnxthsf_7800205full_
+#endif
+#define CAT(a, b) CAT1(a, b)
+#define CAT1(a, b) a##b
+#define F(x) CAT(HSF_SYM_PREFIX, x)
+
 typedef struct {
     void *hwDev; void *hwDevLink; void *hwModule; int hwInstNum;
     char hwInstName[50], hwProfile[50], hwRevision[75];
@@ -34,19 +41,28 @@ typedef struct {
     UINT32 *pci_state; struct { void *isr; void *devid; } irq_info;
 } OS_DEVNODE;
 
-extern HANDLE cnxthsf_7800205full_ComCtrl_Create(void);
-extern COM_STATUS cnxthsf_7800205full_ComCtrl_Destroy(HANDLE);
-extern COM_STATUS cnxthsf_7800205full_ComCtrl_Open(HANDLE);
-extern COM_STATUS cnxthsf_7800205full_ComCtrl_Close(HANDLE);
-extern COM_STATUS cnxthsf_7800205full_ComCtrl_Configure(HANDLE, COMCTRL_CONFIG_CODE, PVOID);
-extern COM_STATUS cnxthsf_7800205full_ComCtrl_Control(HANDLE, COMCTRL_CONTROL_CODE, PVOID);
-extern UINT32 cnxthsf_7800205full_ComCtrl_Read(HANDLE, void *, UINT32);
-extern UINT32 cnxthsf_7800205full_ComCtrl_Write(HANDLE, void *, UINT32);
+extern HANDLE F(ComCtrl_Create)(void);
+extern COM_STATUS F(ComCtrl_Destroy)(HANDLE);
+extern COM_STATUS F(ComCtrl_Open)(HANDLE);
+extern COM_STATUS F(ComCtrl_Close)(HANDLE);
+extern COM_STATUS F(ComCtrl_Configure)(HANDLE, COMCTRL_CONFIG_CODE, PVOID);
+extern COM_STATUS F(ComCtrl_Control)(HANDLE, COMCTRL_CONTROL_CODE, PVOID);
+extern UINT32 F(ComCtrl_Read)(HANDLE, void *, UINT32);
+extern UINT32 F(ComCtrl_Write)(HANDLE, void *, UINT32);
 extern int HsfEngineInit(void);
 extern void HsfEngineExit(void);
 extern void newer_engine_lock(void);
 extern void newer_engine_unlock(void);
 extern void newer_time_advance(UINT32 samples);
+
+/* The synthetic DAA has no relay, so the harness forces the hook state. That
+ * also means the engine's own seizure path, if it has one, never has to work.
+ * HSF_NO_FORCE_OFFHOOK=1 removes the crutch to find out whether it does. */
+static int force_offhook_enabled(void)
+{
+    const char *v = getenv("HSF_NO_FORCE_OFFHOOK");
+    return !(v && atoi(v));
+}
 
 static void event_cb(void *ref, UINT32 mask)
 {
@@ -64,32 +80,32 @@ static int open_modem(HANDLE *out, OS_DEVNODE *node)
     snprintf(node->hwProfile, sizeof(node->hwProfile), "pcibasic2");
     snprintf(node->hwRevision, sizeof(node->hwRevision), "virtual");
 
-    HANDLE h = cnxthsf_7800205full_ComCtrl_Create();
+    HANDLE h = F(ComCtrl_Create)();
     if (!h) return -1;
     node->hcomctrl = h;
-    int rc = cnxthsf_7800205full_ComCtrl_Configure(
+    int rc = F(ComCtrl_Configure)(
         h, COMCTRL_CONFIG_DEVICE_ID, node);
     if (rc) return -2;
     PORT_EVENT_HANDLER ev = { node, event_cb };
-    rc = cnxthsf_7800205full_ComCtrl_Configure(
+    rc = F(ComCtrl_Configure)(
         h, COMCTRL_CONFIG_EVENT_HANDLER, &ev);
     if (rc) return -3;
     char port_name[32];
     snprintf(port_name, sizeof(port_name), "ttyHSF0");
-    rc = cnxthsf_7800205full_ComCtrl_Configure(
+    rc = F(ComCtrl_Configure)(
         h, COMCTRL_CONFIG_PORT_NAME, port_name);
     if (rc) return -4;
-    rc = cnxthsf_7800205full_ComCtrl_Open(h);
+    rc = F(ComCtrl_Open)(h);
     if (rc) return -5;
-    rc = cnxthsf_7800205full_ComCtrl_Control(
+    rc = F(ComCtrl_Control)(
         h, COMCTRL_CONTROL_INIT_STATE, NULL);
     if (rc) return -6;
     PORT_CONFIG pc = { 0xffffffffu, 115200, 0, 1, 0, 0, 0, 0, 0, 0,
                        0x11, 0x13, 0, 0 };
-    rc = cnxthsf_7800205full_ComCtrl_Control(
+    rc = F(ComCtrl_Control)(
         h, COMCTRL_CONTROL_PORTCONFIG, &pc);
     if (rc) return -7;
-    rc = cnxthsf_7800205full_ComCtrl_Control(
+    rc = F(ComCtrl_Control)(
         h, COMCTRL_CONTROL_SETDTR, NULL);
     if (rc) return -8;
     *out = h;
@@ -112,7 +128,7 @@ static void engine_write(HANDLE h, const char *s)
     const char *role = getenv("HSF_ROLE");
 
     newer_engine_lock();
-    cnxthsf_7800205full_ComCtrl_Write(h, (void *)s, (UINT32)strlen(s));
+    F(ComCtrl_Write)(h, (void *)s, (UINT32)strlen(s));
     newer_engine_unlock();
     /* Both children share one log: name the sender, and print the command on a
      * line of its own so an interleaved write cannot hide it. */
@@ -224,7 +240,7 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
         newer_engine_lock();
         hwloop_deliver();
         newer_time_advance(LINK_BLOCK_SAMPLES);
-        UINT32 n = cnxthsf_7800205full_ComCtrl_Read(
+        UINT32 n = F(ComCtrl_Read)(
             h, out + out_n, (UINT32)(sizeof(out) - 1 - out_n));
         newer_engine_unlock();
         if (n) {
@@ -263,7 +279,7 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
             /* The synthetic DAA has no physical relay; this is the feedback
              * the GPL hardware callback supplies after answer seizure. */
             newer_engine_lock();
-            hwloop_force_offhook(0, 1);
+            if (force_offhook_enabled()) hwloop_force_offhook(0, 1);
             newer_engine_unlock();
         }
         if (modemlink_hangup_req) {
@@ -277,7 +293,7 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
             engine_write(h, init[init_i++]);
         if (!answer && !connected && !init[init_i] && blocks == 250) {
             newer_engine_lock();
-            hwloop_force_offhook(0, 1);
+            if (force_offhook_enabled()) hwloop_force_offhook(0, 1);
             newer_engine_unlock();
             engine_write(h, "ATDT5551234\r");
         }
@@ -292,8 +308,8 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
     printf("[newer modem] %s exit blocks=%lu connected=%d payload=%d reply=%d\n",
            role, blocks, connected, payload_seen, reply_seen);
     fflush(stdout);
-    cnxthsf_7800205full_ComCtrl_Close(h);
-    cnxthsf_7800205full_ComCtrl_Destroy(h);
+    F(ComCtrl_Close)(h);
+    F(ComCtrl_Destroy)(h);
     HsfEngineExit();
     close(audio_fd);
     close(ctl_fd);
