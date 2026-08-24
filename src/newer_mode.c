@@ -169,6 +169,11 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
     printf("[newer modem] pid %d role=%s\n", (int)getpid(), role);
     fflush(stdout);
 
+    /* Prime the pipeline: the first exchange has to have a block to send. */
+    newer_engine_lock();
+    hwloop_capture();
+    newer_engine_unlock();
+
     static const char *answer_init[] = {
         "ATE0\r", "ATM0\r", "ATW2\r", "AT+MR=1\r", "AT+ER=1\r",
         "AT+DR=1\r", "ATS0=1\r", NULL
@@ -185,17 +190,28 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
             fprintf(stderr, "[newer modem] %s tick %lu\n", role, blocks);
         newer_engine_lock();
         modemlink_service();
-        hwloop_capture();
         newer_engine_unlock();
-        /* The peer round trip is the pacing: it blocks for almost the whole
-         * 8 ms block. Holding the engine lock across it leaves the blob's own
-         * periodic worker -- which is how the engine posts and drains its
-         * work -- only the nanoseconds between this unlock and the next lock
-         * in which to get in, and an unfair mutex means it usually does not.
-         * See docs/timing-investigation.md. */
+        /*
+         * Exchange FIRST, then deliver and capture together.
+         *
+         * The peer round trip blocks for almost the whole 8 ms block, so it
+         * must not hold the engine lock -- that is what starves the worker.
+         * But putting it BETWEEN taking a block's Tx and delivering its Rx,
+         * as the obvious split does, opens a window the previous whole-tick
+         * lock never allowed: the worker entering the engine half way through
+         * a hardware tick. Sweeping the worker rate from nominal down to the
+         * starved rate does not recover the old behaviour, so it is that
+         * window, not the rate, that master's coarse lock was protecting.
+         *
+         * Exchanging first closes it. The wait happens between ticks rather
+         * than inside one, and delivery plus capture are a single locked step.
+         * The cost is that Tx leaves one block later -- 8 ms, which is exactly
+         * the propagation the in-process pair.c always had.
+         */
         hwloop_exchange();
         newer_engine_lock();
         hwloop_deliver();
+        hwloop_capture();
         newer_time_advance(LINK_BLOCK_SAMPLES);
         UINT32 n = cnxthsf_7800205full_ComCtrl_Read(
             h, out + out_n, (UINT32)(sizeof(out) - 1 - out_n));

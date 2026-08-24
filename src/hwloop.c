@@ -496,7 +496,9 @@ static void deliver_one(struct hwloop *h)
      * ring % block == 0. */
     if (h->staged)
         memcpy(h->rxLine + h->staged_pos, h->stage_rx, n * sizeof(uint16_t));
-    h->cursor = (h->cursor + n) % h->ringSamples;
+    /* Advance from the block just delivered, not from wherever the cursor
+     * happens to be: with exchange-first ordering, capture runs after this. */
+    h->cursor = (h->staged_pos + n) % h->ringSamples;
 
     /* One call per interrupt: (ctx, nLineSamples, nVoiceSamples, 0) */
     h->samples(h->ctx, (unsigned short)n, 0, 0);
