@@ -20,6 +20,11 @@ typedef void (*hwloop_transport_fn)(void *ctx, int idx,
 
 void hwloop_set_transport(hwloop_transport_fn fn, void *ctx);
 
+/* Ring delivery is dropped while this returns 0. Used where the engine's
+ * readiness cannot be read from its context directly. */
+typedef int (*hwloop_ready_fn)(void);
+void hwloop_set_ring_gate(hwloop_ready_fn fn);
+
 /*
  * hwloop_tick() = capture, exchange, deliver, per instance.
  *

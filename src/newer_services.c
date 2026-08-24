@@ -347,14 +347,35 @@ void newer_diag_setup(void)
     }
 }
 
+/*
+ * Readiness, from the engine's own diagnostics rather than its internals.
+ *
+ * The legacy path can test the 2000 blob's ring-detector pointer directly
+ * because that layout is known. The newer engine's is not, so readiness is
+ * taken from CSDIAG_MODEM_STATE instead: the engine reports DIAG_INITIALIZING
+ * while it is still coming up and DIAG_IDLE once it is ready to be rung. That
+ * is a documented external code, not a guessed offset.
+ *
+ * The channel is opened whether or not HSF_DIAG is set, because the state is
+ * now load-bearing rather than merely interesting; HSF_DIAG only controls
+ * logging. Measured four ways earlier, opening it changes no outcome.
+ */
+#define DIAG_STATE_INITIALIZING 0
+static int diag_state = -1;
+
+int newer_modem_ready(void)
+{
+    return diag_state >= 0 && diag_state != DIAG_STATE_INITIALIZING;
+}
+
 HANDLE F(OsDiagMgrOpen)(void *sys, void *iface)
 {
-    if (!diag_enabled()) return NULL;
     diag_iface = iface;
     diag_sys = sys;
-    fprintf(stderr, "[hsf-new:diag] role=%s channel open, iface=%p sys=%p\n",
-            role_tag(), iface, sys);
-    if (iface) {
+    if (diag_enabled())
+        fprintf(stderr, "[hsf-new:diag] role=%s channel open, iface=%p sys=%p\n",
+                role_tag(), iface, sys);
+    if (iface && diag_enabled()) {
         UINT32 (**tab)(void) = (UINT32 (**)(void))iface;
         if (tab[0]) {
             UINT32 ver = tab[0]();
@@ -386,6 +407,8 @@ int F(OsDiagMgrNotify)(HANDLE h, UINT32 code, UINT32 data)
 
     if (!h) return 6;   /* COM_STATUS_INVALID_HANDLE */
     name = diag_code_name(code);
+    if (code == CSDIAG_MODEM_STATE_CODE) diag_state = (int)data;
+    if (!diag_enabled()) return COM_STATUS_SUCCESS;
     if (code == CSDIAG_MODEM_STATE_CODE
         && data < sizeof(diag_modem_states)/sizeof(diag_modem_states[0]))
         fprintf(stderr, "[hsf-new:diag] role=%s STATE %s\n",

@@ -60,6 +60,7 @@ extern void newer_engine_unlock(void);
 extern void newer_time_advance(UINT32 samples);
 extern void newer_diag_setup(void);
 extern void newer_diag_poll(void);
+extern int newer_modem_ready(void);
 
 /* The synthetic DAA has no relay, so the harness forces the hook state. That
  * also means the engine's own seizure path, if it has one, never has to work.
@@ -199,6 +200,8 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
     newer_engine_lock();
     hwloop_force_offhook(0, 0);
     newer_engine_unlock();
+    /* Ring delivery happens in this process, so the gate belongs here. */
+    hwloop_set_ring_gate(newer_modem_ready);
     modemlink_init(audio_fd, ctl_fd, MODEMLINK_RAW);
     printf("[newer modem] pid %d role=%s\n", (int)getpid(), role);
     fflush(stdout);
@@ -733,9 +736,27 @@ static int newer_exchange(const char *self)
                 memset(rx[i], 0, sizeof(rx[i]));
         }
         if (!l[1].offhook && l[0].offhook && l[0].dial_done &&
-            (blocks % 24) == 0)
+            (blocks % 3) == 0 && (blocks % 750) < 250)
+            /*
+             * Every 3 blocks is 24 ms, the cycle exchange.c and pair.c use and
+             * the one CRingDetector's acc*14 < elapsed < acc*66 window is
+             * calibrated for; ringing every 24 blocks put the ratio at 64
+             * against a ceiling of 66.
+             *
+             * And in a CADENCE, 2 s on in every 6 s, as pair.c does. The
+             * detector has to see the burst STOP before it will declare a ring
+             * -- an unbroken stream of events never becomes one.
+             */
             link_send_ctl(l[1].ctl, LINK_MSG_RING);
-        if (!answered && blocks >= 300 && l[0].dial_done) {
+        /*
+         * HSF_RING_ONLY=1 withholds the forced ANSWER and makes the callee
+         * answer the way a real one does: its own ring detector accepting the
+         * cadence, then ATS0=1 firing. That is the path
+         * docs/timing-investigation.md recorded as never auto-answering, which
+         * is worth retesting now the cadence is in band.
+         */
+        if (!answered && blocks >= 300 && l[0].dial_done
+            && !(getenv("HSF_RING_ONLY") && atoi(getenv("HSF_RING_ONLY")))) {
             link_send_ctl(l[1].ctl, LINK_MSG_ANSWER);
             answered = 1;
         }

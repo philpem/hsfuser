@@ -78,6 +78,20 @@ int hwloop_trace = 0;
 static hwloop_transport_fn g_transport;
 static void               *g_transport_ctx;
 
+/*
+ * Optional readiness gate for ring delivery.
+ *
+ * The ring detector is a timed state machine, and events delivered before it
+ * exists leave it unable to accept a ring afterwards. For the 2000 blob that is
+ * testable directly, because its context layout is known. For the newer engine
+ * it is not -- the layout differs and guessing at an offset would be inventing
+ * a fact -- so the caller supplies a predicate built on whatever external API
+ * it has.
+ */
+static hwloop_ready_fn g_ring_gate;
+
+void hwloop_set_ring_gate(hwloop_ready_fn fn) { g_ring_gate = fn; }
+
 void hwloop_set_transport(hwloop_transport_fn fn, void *ctx)
 {
     g_transport = fn;
@@ -612,6 +626,9 @@ void hwloop_send_ring(int idx)
             T("-> RING to instance %d DROPPED: ctx->[0x34c] is NULL", idx);
             return;
         }
+    } else if (g_ring_gate && !g_ring_gate()) {
+        T("-> RING to instance %d DROPPED: engine not ready", idx);
+        return;
     }
     /*
      * The third argument is a SAMPLE COUNT, not a flag. CRingDetector's
@@ -633,8 +650,15 @@ void hwloop_send_ring(int idx)
          * cadence so every ring fell below the floor -- 686 rings delivered and
          * the answerer never off-hook.
          */
+        /*
+         * With every exchange now ringing on the same 24 ms cycle, one rule
+         * serves both: quantum 1 puts elapsed/acc at 24, mid-band. The newer
+         * exchange previously rang every 24 BLOCKS -- 192 ms -- and used
+         * quantum 3 to compensate, which lands at 64 against a ceiling of 66,
+         * so any jitter pushed it out of band and the ring was rejected.
+         */
         const char *q = getenv("HSF_RINGQ");
-        int quantum = q ? atoi(q) : (g_legacy_vtable ? 1 : 3);
+        int quantum = q ? atoi(q) : 1;
         h->status(h->ctx, COMMON_STATUS_RING, quantum, 0);
     }
 }
