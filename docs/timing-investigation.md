@@ -811,12 +811,41 @@ underflows the jump-table range so the real hardware declines the call while
 this adapter was reporting success -- and the OEM engine, which fails
 byte-identically.
 
-The engine's own trace is the only instrument left and it is not currently
-reachable: `HSF_DIAG_TRACE` drives the `I_DIAG_MGR` interface correctly
-(version 1, `Create` returns a handle) but `Configure(CSDIAG_CODE_TRACE_MASK)`
-returns 1 where `COM_STATUS_SUCCESS` is 0, and no notification in the 0x6000
-range arrives. Either the mask wants a different form, tracing needs `Open()`
-first, or it is compiled out of this build.
+### The engine's diagnostics, and the end of the instruments
+
+The `I_DIAG_MGR` interface is now driven correctly, after three mistakes each
+found by the previous one failing:
+
+1. **Never call its `Create`.** `OsDiagMgrOpen` *is* the callback the engine
+   makes while constructing its diag block, so calling `Create` from inside it
+   recursed **149531 times** before the run was killed.
+2. **The block handle is a field of the system-instances structure**, not
+   something the OS side creates -- `osdiag.c` calls
+   `pDiagMgrInterface->Monitor(pSys->hDiagMgr, ...)`. The vendored
+   `SYSTEM_INSTANCES_TAG` is `#if`-guarded and its offsets do not match this
+   build, so `pftDiagMgr` is found by searching `pSys` for the interface pointer
+   just handed to us and `hDiagMgr` taken from the next word. Measured at
+   `pSys[13]`, not the header's 15.
+3. **`CSDIAG_CTRL_CODE_TRACE_MASK` is a `Control()` code, not a `Configure()`
+   one.** Passing the `CNXT_DIAG_CODES` value `0x6002` to `Configure` returned
+   `COM_STATUS_FAIL` -- a valid entry point given a code from the wrong enum.
+
+With those right, **`Monitor()` returns `COM_STATUS_SUCCESS`** and the engine can
+be polled. `HSF_DIAG_POLL=1` watches `MODEM_STATE`, `CALL_SETUP_RES`,
+`TERMINATION_CAUSE`, the V.8 CM/JM octets, V.34 INFO, SNR, MSE, EQM, round-trip
+delay and both signal powers.
+
+**And it closes the last avenue.** `Control(CSDIAG_CTRL_CODE_TRACE_MASK)` returns
+`COM_STATUS_CODE_NOT_SUPPORTED` for every mask value tried; the header itself
+calls it "A BLAM code. Keep it here for compatibility." The engine's internal
+trace is compiled out of this blob. There is no deeper view to be had from
+outside it.
+
+What the poll shows for V.32: states run 1 `IDLE`, 4 `DIALING`, 6
+`CALL_PROGRESS`, 9 `TRAINING` on the originator and 1, 9 on the answerer, and
+then nothing changes for the rest of the run. **SNR, MSE, EQM and both signal
+powers stay 0 throughout, and `TERMINATION_CAUSE` is never set.** The engine
+enters training, never runs its DSP, and never decides it has failed.
 
 ### Where to look next
 
