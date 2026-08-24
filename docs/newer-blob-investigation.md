@@ -535,3 +535,49 @@ The legacy 33600 figures in `docs/path-characterisation.md` were measured over
 over plain `exchange` in 3000 or 9000 blocks here. The bandwidth comparison
 above is still sound — it measures the emitted signal, not whether the call
 completed — but do not read it as "legacy trains V.34 on this path".
+
+### V.34 signal forensics, and what the emitted tones actually are
+
+From `captures/latest` (full 33 s run, `HSF_DIAL=1`, V.34 pinned), measured over
+t=12–16 s while both ends sit in V.34:
+
+| | 99 % energy below | above 4 kHz | tone spacing | span |
+|---|---|---|---|---|
+| answerer Tx | 7719 Hz | 53.1 % | **600 Hz** | 600 – 7800 Hz |
+| originator Tx | 7605 Hz | 16.5 % | **400 Hz** | 1200 – 6000 Hz |
+
+**V.34's Phase 2 line probe is specified as 150 Hz spacing confined to
+150–3750 Hz. Neither end matches, in spacing or in extent.** So although both
+signals have clear tonal structure, neither is a conforming V.34 probe. The
+earlier "150 Hz comb present" reading came from a ratio test that is degenerate
+when off-comb energy is near zero — the originator's ratios ran to 10^12,
+which means "sparse line spectrum", not "150 Hz comb".
+
+The two ends are also markedly asymmetric: the answerer emits three times as
+much out-of-band energy as the originator, which is audible — the originator's
+probe repeats steadily while the answerer sounds like hash.
+
+**The transport is exonerated.** The answerer's Tx and the originator's Rx have
+identical spectra (99 % bandwidth, above-4 kHz fraction and comb ratio all
+equal to three significant figures), and likewise in the other direction. The
+channel is a faithful passthrough, so the malformed signal is generated that
+way by the engine, not corrupted in transit.
+
+### Tested and rejected as the cause
+
+| hypothesis | test | result |
+|---|---|---|
+| datapump at half sample rate | 150 Hz comb / decimation | disproved; and the decimation test itself was invalid (no anti-alias filter, so it folds 4–8 kHz down and destroys structure regardless) |
+| missing OEM board params | `HSF_NVM_OK=404,405,406-409` | no change; caveat: reports records present but **zero-filled** |
+| channel not band-limited | `CHAN_LINE=bench` (129-tap, 300–3400 Hz) | no change |
+| zero round-trip delay | `CHAN_DELAY_MS=0/20/50/89` | no change at any value |
+| `ModemConfigure` | compare against legacy | identical codes (90002, 90003) in both |
+| worker pacing | floors 100–2000 ms | only 500 connects at all, and then only V.22bis |
+
+The 89 ms figure was chosen because the legacy 33600 results in
+`docs/path-characterisation.md` were measured on a path with 89–109 ms delay.
+
+**Current state: V.8 completes, V.34 is entered, and the engine emits a
+non-conforming wideband multitone that never converges.** The open question is
+why the datapump produces tones at 400/600 Hz spacing reaching 6–7.8 kHz rather
+than V.34's 150 Hz within 3750 Hz.
