@@ -372,7 +372,22 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
             newer_engine_lock();
             if (force_offhook_enabled()) hwloop_force_offhook(0, 1);
             newer_engine_unlock();
-            engine_write(h, "ATDT5551234\r");
+            /*
+             * Dial the shortest string that still places a call.  The far end
+             * answers on ring, which in this harness happens while the digits
+             * are still going out: with a seven-digit number the originator is
+             * still dialling at 8.06 s while the answerer's ANSam runs from
+             * 6.08 s, so the V.8 invitation is missed and both fall back to
+             * V.22bis.  HSF_DIAL sets the string; empty means blind dial with
+             * no DTMF at all.
+             */
+            {
+                const char *num = getenv("HSF_DIAL");
+                char cmd[64];
+                if (!num) num = "1";
+                snprintf(cmd, sizeof(cmd), "ATDT%s\r", num);
+                engine_write(h, cmd);
+            }
         }
         if (!answer && connected && !payload_sent && blocks > 1500) {
             engine_write(h, "HSF-NEWER-DATA\r\n");
