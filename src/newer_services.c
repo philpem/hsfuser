@@ -277,6 +277,38 @@ HANDLE F(OsDiagMgrOpen)(void *sys, void *iface)
             UINT32 ver = tab[0]();
             fprintf(stderr, "[hsf-new:diag] role=%s diag interface version %u "
                     "(0x%x)\n", role_tag(), ver, ver);
+            /*
+             * HSF_DIAG_TRACE=<mask> drives the interface the way the vendor's
+             * own diag tool does: Create a block, then Configure
+             * CSDIAG_CODE_TRACE_MASK (0x6002) on it. The engine then reports
+             * through OsDiagMgrNotify, which is the only way to see inside a
+             * phase it enters and produces nothing in.
+             *
+             *   diagmgr_ex.h:
+             *     +0x04 HDIAGMGR   Create(pSys)
+             *     +0x18 COM_STATUS Configure(h, CfgCode, pIn, dwSize)
+             *
+             * Separate from HSF_DIAG because it calls INTO the blob through a
+             * layout taken from a vendored header, where HSF_DIAG only answers
+             * calls coming out.
+             */
+            const char *tr = getenv("HSF_DIAG_TRACE");
+            if (tr && *tr && ver == 1) {
+                void *(*create)(void *) = (void *(*)(void *))(void *)tab[1];
+                int (*configure)(void *, unsigned, void *, UINT32) =
+                    (int (*)(void *, unsigned, void *, UINT32))(void *)tab[6];
+                void *h = create ? create(sys) : NULL;
+
+                fprintf(stderr, "[hsf-new:diag] role=%s Create(pSys=%p) -> %p\n",
+                        role_tag(), sys, h);
+                if (h && configure) {
+                    UINT32 mask = (UINT32)strtoul(tr, NULL, 0);
+                    int rc = configure(h, 0x6002 /* CSDIAG_CODE_TRACE_MASK */,
+                                       &mask, sizeof(mask));
+                    fprintf(stderr, "[hsf-new:diag] role=%s Configure("
+                            "TRACE_MASK=0x%x) -> %d\n", role_tag(), mask, rc);
+                }
+            }
         }
     }
     return &diag_token;
