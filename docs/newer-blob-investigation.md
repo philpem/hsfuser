@@ -444,3 +444,65 @@ is a `this += 0x224` adjustor thunk and slot 18 dispatches on codes
 `this->[0x164]`, constants `0x8807` and register `0x28`). The conclusion above
 is stated so that it does not rest on the naming: *no* slot is called between
 Init and CONNECT, whichever one the relay occupies.
+
+## Why V.34 is never entered — and what replaces it as the blocker
+
+Answered 2026-08-24, in two parts.
+
+### Part 1: the originator was still dialling through the V.8 invitation
+
+The far end answers on ring, which in this harness happens while the digits are
+still going out. Captured with `HSF_WAV_DIR` (stereo, ch0=Tx ch1=Rx, 16 kHz):
+
+| time | originator Tx | answerer Tx |
+|------|---------------|-------------|
+| 4.86–8.06 s | DTMF `5551234` (766/697/1336/1477 Hz) | — |
+| 6.08–10.43 s | *still dialling, then silent* | **ANSam** (2100 Hz, 15.1 Hz AM, 23 phase reversals) |
+| ~11.2 s | 1200 Hz | 2400 Hz |
+
+The answerer correctly offers V.8, but the originator is busy dialling for the
+first two seconds of ANSam and silent for the rest, so it never sends CM. Both
+fall back to V.22bis, `CONNECT 2400`.
+
+**Dialling a single digit fixes the V.8 exchange outright.** The originator
+sends **CM** on V.21 channel 1 (977/1180 Hz, 8.32–9.98 s) and the answerer
+replies with **JM** on channel 2 (1648/1867 Hz, 8.96–9.86 s). `HSF_DIAL`
+controls the string; empty dials blind.
+
+### Part 2: the V.34 datapump runs at half the stream's sample rate
+
+V.34 is now entered and still does not train. The reason is measurable. Same
+harness, same `hwloop`, same 16 kHz stream, 99 %-energy bandwidth of the
+transmitted signal:
+
+| engine | 99 % of energy below | energy above 4 kHz |
+|--------|---------------------|--------------------|
+| legacy | **3715 Hz** | **0.0 %** |
+| newer (oem), answer | 7676 Hz | **44.9 %** |
+| newer (oem), originate | 7602 Hz | 15.5 % |
+
+The legacy engine emits a correct voiceband signal through the identical path.
+The newer engine puts nearly half its energy **above 4 kHz**, which no telephone
+channel carries, at almost exactly **twice** the legacy bandwidth
+(3715 x 2 = 7430 = 7676).
+
+It is specific to the datapump, not the engine as a whole: its ANSam measures
+2100 Hz, its V.21 channels 977/1180 and 1648/1867 Hz, and its DTMF 770/1336 Hz
+— all correct at 16 kHz. Only the V.34 phase is doubled, showing a spectrum
+smeared across the whole band with peaks at 3000–3500 Hz and 6500–7000 Hz.
+
+**So the blocker is now: the newer engine's V.34 datapump generates for an 8 kHz
+line while the engine's stream is 16 kHz** (`dmframe.c`: "our engine's stream
+(S16LE mono, 16000 Hz, 128-sample blocks)").
+
+Ruled out as the cause: `ModemConfigure` — both engines send exactly the same
+codes (90002, 90003) and we no-op both identically, yet only the newer one is
+wrong. No hardware call of any kind is made during V.34 entry.
+
+### Caveat on the legacy control
+
+The legacy 33600 figures in `docs/path-characterisation.md` were measured over
+**sip-to-sip at 8 kHz A-law**, not this loopback; legacy did not complete a call
+over plain `exchange` in 3000 or 9000 blocks here. The bandwidth comparison
+above is still sound — it measures the emitted signal, not whether the call
+completed — but do not read it as "legacy trains V.34 on this path".
