@@ -863,3 +863,49 @@ From `captures/20260824-232400-oem-seqfix` (correct sequencing, V.34 pinned):
 - The answerer shows **no overflow signature** — zero isolated spikes, 12321
   counts of headroom, no `0x8000` samples — so its out-of-band content is a
   different problem from the caller's Q15 crest overflow.
+
+## Where the two engines diverge in V.34 Phase 2
+
+Established 2026-08-25 by comparing the *same phase* in a legacy call that
+reached CONNECT 33600 against an OEM call that stalls.
+
+ITU-T V.34 Phase 2, from the spec: the answer modem sends **Tone A (2400 Hz)**
+and a phase reversal; the call modem detects it and answers with a **Tone B
+(1200 Hz) phase reversal**, timed so that receiving A's reversal to emitting
+B's is **40 +/- 1 ms**; it then sends Tone B for 10 ms more, **goes silent**,
+and waits for a **second Tone A reversal**, from which it computes round-trip
+delay as (B reversal -> second A reversal) - 40 ms. Then L1/L2 line probing.
+
+**The caller behaves correctly.** It emits Tone B, performs one phase reversal
+at 10.888 s, and then goes silent -- rms 0 at 20, 50, 100 and 300 ms after the
+reversal -- which is exactly the specified "10 ms more, then silence, condition
+the receiver for the second Tone A reversal". It resumes about 1 s later and
+then transmits indefinitely.
+
+**The answerer's line probe is out of band.** Same phase, same harness:
+
+| | legacy (33600) | OEM (stalls) |
+|---|---|---|
+| INFO0 | multitone 1656-1875 Hz | same |
+| silence | yes | yes |
+| line probe | multitone n=55, peaks 750 / 2250 / 3750 Hz, **all in band** | **wideband, peaks 3000 / 6594 Hz, 46-73 % above 4 kHz** |
+| after | 1797 Hz INFO, then training (n=150-190, peaks <= 3672 Hz) | never progresses |
+
+Legacy keeps everything below ~3750 Hz, the top probe tone. The OEM answerer
+puts about half its energy above 4 kHz, peaking near 6594 Hz.
+
+**Candidate mechanism:** the probe table `hsfengine1576_` (.data+0xcd00) holds
+the 21 real tones (150-3750 on a 150 Hz grid) **followed by 21 mirror entries
+(4250-7850 = 8000 - f)** intended for RX-side DFT bins. A transmit path that
+walks past the first 21 into the mirrors would produce exactly this out-of-band
+energy. Not yet confirmed -- the observed peaks (6600, 5400, 4200) sit close to
+but not exactly on the mirror values (6650, 5450, 4250), and the FFT resolution
+here is 15.6 Hz, so the discrepancy is real and needs explaining.
+
+### Retracted
+
+"The answerer never transmits Tone A" -- measured as zero windows that are a
+clean 2400 Hz tone. **The legacy pair that reached 33600 gives the same answer**
+by that metric, so it does not discriminate; the "clean tone" test (<= 3
+components above 25 %) is too strict for a real signal. Both reach a relative
+E(2400) of 1.00 at some point.
