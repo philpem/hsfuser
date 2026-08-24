@@ -146,6 +146,54 @@ be paced at about a second, and that leaves the originator taking 4 to 40
 seconds to emit its first block. Fixing it would plausibly move calls from 2400
 to 14400. It cannot move them to 33600.
 
+## Datapump: what has been ruled out, and what is left (2026-08-24)
+
+Reaching 14400 needs V.32bis to train, and it will not. The work so far has
+narrowed where that can be coming from without yet fixing it.
+
+**Ruled out: the DMA rings.** `HSF_RING_DEBUG=1` maps which blocks of each ring
+hold non-zero samples against the block the transport is reading and writing. If
+we read Tx at an offset the engine does not write, we would transmit stale
+silence -- which is exactly what a slow datapump looks like. We do not. Before
+the engine transmits the ring is uniformly empty; once it does, the whole ring
+is non-zero with our cursor inside it:
+
+```text
+[hw:ring] 0 blk=8/16 tx[--------.-------] rx[++++++++R+++++++]
+[hw:ring] 0 blk=8/16 tx[++++++++T+++++++] rx[--------.-------]
+```
+
+**Ruled out: the hardware vtable is misaligned.** Every slot of the 41-entry
+table was checked against the real module by resolving each thunk to its C++
+vtable offset. The offsets increase monotonically across all 29 populated slots
+and match our ordering.
+
+**Ruled out: dialling and dial-tone detection.** The *answerer* is just as slow
+to transmit as the originator, and it never dials, so nothing about the dialler
+or the dial tone can explain the delay.
+
+**So the engine is simply producing nothing for seconds**, on both ends, and
+that is upstream of modulation choice.
+
+Two concrete things remain unimplemented and are the next place to look:
+
+1. **The engine never drives the DAA.** A full traced call makes *zero*
+   `SetDAARelay` and `GetDAARelay` calls, and only two `ModemControl code=2002`.
+   Hook state is set entirely by `hwloop_force_offhook`, a harness hack. If the
+   engine believes the line is still on-hook it has no reason to transmit, and a
+   timeout is what eventually moves it on -- which would fit the 4-to-40 second
+   spread. Code 2002 is *below* the real `ModemControl` jump table, whose base is
+   0x7d3 (2003), so it falls through to a generic handler rather than the relay
+   path; what actually seizes the line in this blob is not yet identified.
+2. **Two added hardware operations are no-ops.** Slots 27 and 28 of the 41-entry
+   table resolve to vtable+0x14 and +0x18, sitting between `Init` and the
+   monitor. In the real module they are real: one chains three virtual calls
+   (`[eax+0x38]`, `[eax+0xc]`, `[eax+0x98]`) when `this->[0xc]` is set, the other
+   tail-calls `[edx+0x94]`. The old driver's `mod_basic2.o` has named
+   `Activate__9CHardware` / `Deactivate__9CHardware` methods that were not
+   exported in the old 24-slot table, which is the obvious thing these newly
+   added slots are.
+
 ## Current success criterion
 
 `./test-newer.sh --gdb` now verifies the complete local call: two separate
