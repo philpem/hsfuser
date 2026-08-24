@@ -470,9 +470,43 @@ void *GetNewBasic2Funcs(void)
  * and only by two 256-byte copies, while the blocking part holds nothing.
  * hwloop_tick() runs all three in order for callers that hold no lock.
  */
+/*
+ * Where is the engine actually writing?
+ *
+ * The transport reads the Tx block at the cursor and writes the Rx block at the
+ * same place. That is only right if the engine's own FIFO is at the same offset.
+ * If it is not, we transmit whatever stale part of the ring we happen to be
+ * looking at -- which would look exactly like a datapump that takes seconds to
+ * say anything. HSF_RING_DEBUG=1 reports which blocks of each ring hold
+ * non-zero samples, against the block we are reading and writing.
+ */
+static void ring_debug(struct hwloop *h, int idx)
+{
+    static unsigned long tick;
+    unsigned n = h->blockSamples, ring = h->ringSamples, nb = ring / n;
+    char tmap[64], rmap[64];
+    unsigned b, i, ours = (h->cursor % ring) / n;
+
+    if (!getenv("HSF_RING_DEBUG") || (tick++ % 125) != 0) return;
+    if (nb > sizeof(tmap) - 1) nb = sizeof(tmap) - 1;
+    for (b = 0; b < nb; b++) {
+        unsigned tnz = 0, rnz = 0;
+        for (i = 0; i < n; i++) {
+            if (h->txLine && h->txLine[b * n + i]) tnz++;
+            if (h->rxLine && h->rxLine[b * n + i]) rnz++;
+        }
+        tmap[b] = tnz ? (b == ours ? 'T' : '+') : (b == ours ? '.' : '-');
+        rmap[b] = rnz ? (b == ours ? 'R' : '+') : (b == ours ? '.' : '-');
+    }
+    tmap[nb] = rmap[nb] = 0;
+    fprintf(stderr, "[hw:ring] %d blk=%u/%u tx[%s] rx[%s]\n",
+            idx, ours, nb, tmap, rmap);
+}
+
 static void capture_one(struct hwloop *h)
 {
     unsigned n = h->blockSamples;
+    ring_debug(h, 0);
 
     h->staged_pos = h->cursor % h->ringSamples;
     h->staged = g_transport && h->txLine && h->rxLine
@@ -558,10 +592,20 @@ int hwloop_is_offhook(int idx)
     return g_instances[idx]->offhook;
 }
 
+/*
+ * Force the hook state, standing in for the relay the synthetic DAA does not
+ * have. Set daa_relay to match: HW_GetDAARelay reports that field, and leaving
+ * it at zero while offhook is set would have the two disagree about the same
+ * line. Nothing in the newer blob polls it today -- a traced call makes no
+ * SetDAARelay or GetDAARelay calls at all -- but the inconsistency is real and
+ * would read as on-hook if anything ever did.
+ */
 void hwloop_force_offhook(int idx, int on)
 {
-    if (idx >= 0 && idx < g_ninstances && g_instances[idx])
+    if (idx >= 0 && idx < g_ninstances && g_instances[idx]) {
         g_instances[idx]->offhook = on != 0;
+        g_instances[idx]->daa_relay = on ? DAA_RELAY_OFFHOOK : DAA_RELAY_ONHOOK;
+    }
 }
 
 int hwloop_is_running(int idx)
