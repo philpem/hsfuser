@@ -762,6 +762,40 @@ correctly, training entered at both ends, and then nothing is sent. That is the
 same "the engine produces nothing" signature this note keeps returning to, now
 isolated to V.32 training entry.
 
+### V.32 training entry: everything tried so far
+
+With `HSF_DIAL_QUIET_BLOCKS=200` both ends reach `DIAG_TRAINING`. Neither then
+transmits anything -- line 0 stays at its 89 blocks of DTMF, line 1 at its 4.2 s
+of ANS -- and both return to `DIAG_IDLE`. Tone generation works (DTMF and a
+clean 2100 Hz ANS) and the V.22bis modulator works, so it is specifically the
+V.32 modulator that produces no output.
+
+Tried, and none of it changes that:
+
+| | tried | result |
+| --- | --- | --- |
+| worker rate | jiffy model (blob's own), 100, 300, 1000 ms | identical |
+| echo path | `CHAN_ECHO_MS` 2/6/10 at 12/18/24 dB | identical |
+| delay, level | `CHAN_DELAY_MS=8`, `CHAN_ATTEN_DB` 6/12/18 | identical |
+| rate | V.32bis fixed 4800, 9600, 14400; plain V.32 | identical |
+| automode floor | `V32B,1,4800,14400` and `9600,9600` -- excludes the V.22bis fallback | no connection, no `+MCR` |
+| digital delay | monitor 2015 = -17000, -7000, 7000, and 0..5 | message persists |
+| gain table | monitor 2012 = count + the real table | no change |
+
+The echo hypothesis deserved the test -- V.32 is echo-cancelled where V.22bis is
+frequency-division duplex, and the exchange gives each side only the peer's
+signal -- but supplying a hybrid reflection makes no difference.
+
+`branch exp/digital-delay` holds the 2012 and 2015 implementations. They are
+faithful to the real module and they take the default path from 4/4 to 0/4, so
+they are parked rather than landed -- the same pattern as the recursive locks and
+the lock split.
+
+**V.32 has still never established a connection.** The remaining question is why
+the V.32 modulator emits nothing once training is entered, which is the same
+"the engine produces nothing" signature as the rest of this note, now narrowed
+to one modulation and one phase.
+
 ### Where to look next
 
 The one thing that has *not* been checked is what the blob does differently on
