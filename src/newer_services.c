@@ -263,14 +263,97 @@ static char diag_token;   /* a stable non-NULL handle */
  * header describes this build before anything else is called through it.
  */
 static void *diag_iface;
+static void *diag_sys;
+static void *diag_block;
+
+/*
+ * Driving the engine's diagnostics interface.
+ *
+ * NOT by calling its Create: that re-enters OsDiagMgrOpen, because
+ * OsDiagMgrOpen IS the callback the engine makes while constructing its diag
+ * block. Doing so recursed 149531 times before the run was killed.
+ *
+ * The GPL driver shows the real contract (osdiag.c):
+ *     pDiagMgrInterface->Monitor  (pSys->hDiagMgr, code, buf, &size)
+ *     pDiagMgrInterface->Configure(pSys->hDiagMgr, code, buf,  size)
+ * The block handle is a FIELD of the system-instances structure the engine
+ * hands us, not something the OS side creates.
+ *
+ * SYSTEM_INSTANCES_TAG (osdiag.h) is a run of interface/handle pairs, so with
+ * USE_MEM_MGR and diag support enabled hDiagMgr lands at word 16 and its
+ * interface pointer pftDiagMgr at word 15. Word 15 must therefore equal the
+ * interface we were passed, which is a cheap way to prove the offset before
+ * dereferencing anything.
+ */
+#define SYS_PFT_DIAGMGR 15
+#define SYS_H_DIAGMGR   16
+
+void newer_diag_setup(void)
+{
+    void **sys = diag_sys;
+    void **tab = diag_iface;
+    void *h;
+    const char *tr = getenv("HSF_DIAG_TRACE");
+
+    if (!sys || !tab || !tr || !*tr) return;
+    /*
+     * The vendored header's SYSTEM_INSTANCES_TAG is guarded by several #ifs
+     * (USE_MEM_MGR, NO_DIAGMGR_SUPPORT, ...) so its field offsets need not match
+     * this build -- and measured, they do not. Locate pftDiagMgr by looking for
+     * the interface pointer we were just handed, which cannot be mistaken for
+     * anything else, and take hDiagMgr from the word after it. That is the
+     * pairing the whole structure is built from.
+     */
+    {
+        int idx = -1;
+        for (int k = 0; k < 64; k++)
+            if (sys[k] == diag_iface) { idx = k; break; }
+        if (idx < 0) {
+            fprintf(stderr, "[hsf-new:diag] iface %p not found in pSys -- "
+                    "not touching hDiagMgr\n", diag_iface);
+            return;
+        }
+        fprintf(stderr, "[hsf-new:diag] role=%s pftDiagMgr at pSys[%d]\n",
+                role_tag(), idx);
+        h = sys[idx + 1];
+    }
+    fprintf(stderr, "[hsf-new:diag] role=%s layout confirmed, hDiagMgr=%p\n",
+            role_tag(), h);
+    if (!h) return;
+    diag_block = h;
+    {
+        int (*configure)(void *, unsigned, void *, UINT32) =
+            (int (*)(void *, unsigned, void *, UINT32))(void *)tab[6];
+        int (*monitor)(void *, unsigned, void *, UINT32 *) =
+            (int (*)(void *, unsigned, void *, UINT32 *))(void *)tab[5];
+        UINT32 mask = (UINT32)strtoul(tr, NULL, 0), val = 0, sz = sizeof(val);
+
+        int (*control)(void *, unsigned, void *, UINT32) =
+            (int (*)(void *, unsigned, void *, UINT32))(void *)tab[7];
+        (void)configure;
+        /*
+         * CSDIAG_CTRL_CODE_TRACE_MASK is index 42 of CNXT_DIAG_CTRL_CODES and
+         * belongs to Control(), not Configure(). Passing the CNXT_DIAG_CODES
+         * value 0x6002 to Configure returned COM_STATUS_FAIL, which is what a
+         * valid entry point given a code from the wrong enum looks like.
+         */
+        if (control)
+            fprintf(stderr, "[hsf-new:diag] role=%s Control(TRACE_MASK=0x%x)"
+                    " -> %d\n", role_tag(), mask,
+                    control(h, 42, &mask, sizeof(mask)));
+        if (monitor)
+            fprintf(stderr, "[hsf-new:diag] role=%s Monitor(MODEM_STATE) -> %d,"
+                    " val=%u\n", role_tag(), monitor(h, 41, &val, &sz), val);
+    }
+}
 
 HANDLE F(OsDiagMgrOpen)(void *sys, void *iface)
 {
-    (void)sys;
     if (!diag_enabled()) return NULL;
     diag_iface = iface;
-    fprintf(stderr, "[hsf-new:diag] role=%s channel open, iface=%p\n",
-            role_tag(), iface);
+    diag_sys = sys;
+    fprintf(stderr, "[hsf-new:diag] role=%s channel open, iface=%p sys=%p\n",
+            role_tag(), iface, sys);
     if (iface) {
         UINT32 (**tab)(void) = (UINT32 (**)(void))iface;
         if (tab[0]) {
@@ -292,23 +375,6 @@ HANDLE F(OsDiagMgrOpen)(void *sys, void *iface)
              * layout taken from a vendored header, where HSF_DIAG only answers
              * calls coming out.
              */
-            const char *tr = getenv("HSF_DIAG_TRACE");
-            if (tr && *tr && ver == 1) {
-                void *(*create)(void *) = (void *(*)(void *))(void *)tab[1];
-                int (*configure)(void *, unsigned, void *, UINT32) =
-                    (int (*)(void *, unsigned, void *, UINT32))(void *)tab[6];
-                void *h = create ? create(sys) : NULL;
-
-                fprintf(stderr, "[hsf-new:diag] role=%s Create(pSys=%p) -> %p\n",
-                        role_tag(), sys, h);
-                if (h && configure) {
-                    UINT32 mask = (UINT32)strtoul(tr, NULL, 0);
-                    int rc = configure(h, 0x6002 /* CSDIAG_CODE_TRACE_MASK */,
-                                       &mask, sizeof(mask));
-                    fprintf(stderr, "[hsf-new:diag] role=%s Configure("
-                            "TRACE_MASK=0x%x) -> %d\n", role_tag(), mask, rc);
-                }
-            }
         }
     }
     return &diag_token;
@@ -770,3 +836,45 @@ HANDLE F(DcpCreate)(HANDLE h) { (void)h; return NULL; }
 void F(DcpDestroy)(HANDLE h) { (void)h; }
 void F(DcpSetVolume)(HANDLE h, int v) { (void)h; (void)v; }
 void F(DcpCallback)(HANDLE h, void *p, UINT32 n) { (void)h; (void)p; (void)n; }
+
+
+/*
+ * Poll the engine's diagnostics.
+ *
+ * Monitor() through pSys->hDiagMgr returns COM_STATUS_SUCCESS, so the engine's
+ * own view of a call can be read directly rather than waited for: not just the
+ * state, but why it gave up (TERMINATION_CAUSE), what it measured on the line
+ * (SNR, MSE, EQM, signal powers, round-trip delay) and what it negotiated
+ * (V.8 CM/JM, V.34 INFO). Only changes are logged, so a poll can sit in the
+ * sample loop without drowning it.
+ */
+void newer_diag_poll(void)
+{
+    static const struct { unsigned code; const char *name; } watch[] = {
+        { 41, "MODEM_STATE" },      { 43, "CALL_SETUP_RES" },
+        { 45, "TERMINATION_CAUSE" },{ 6,  "V8_CM" },
+        { 7,  "V8_JM" },            { 10, "V34_INFO" },
+        { 18, "SNR" },              { 19, "MSE" },
+        { 20, "EQM" },              { 23, "ROUND_TRIP_DELAY" },
+        { 24, "TX_SIGNAL_POWER" },  { 25, "RX_SIGNAL_POWER" },
+    };
+    static UINT32 last[sizeof(watch)/sizeof(watch[0])];
+    static int primed;
+    void **tab = diag_iface;
+    int (*monitor)(void *, unsigned, void *, UINT32 *);
+
+    if (!diag_block || !tab || !getenv("HSF_DIAG_POLL")) return;
+    monitor = (int (*)(void *, unsigned, void *, UINT32 *))(void *)tab[5];
+    if (!monitor) return;
+
+    for (unsigned i = 0; i < sizeof(watch)/sizeof(watch[0]); i++) {
+        UINT32 val = 0, sz = sizeof(val);
+        if (monitor(diag_block, watch[i].code, &val, &sz) != COM_STATUS_SUCCESS)
+            continue;
+        if (primed && val == last[i]) continue;
+        last[i] = val;
+        fprintf(stderr, "[hsf-new:poll] role=%s %s = %u (0x%x)\n",
+                role_tag(), watch[i].name, val, val);
+    }
+    primed = 1;
+}

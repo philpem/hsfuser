@@ -58,6 +58,8 @@ extern void HsfEngineExit(void);
 extern void newer_engine_lock(void);
 extern void newer_engine_unlock(void);
 extern void newer_time_advance(UINT32 samples);
+extern void newer_diag_setup(void);
+extern void newer_diag_poll(void);
 
 /* The synthetic DAA has no relay, so the harness forces the hook state. That
  * also means the engine's own seizure path, if it has one, never has to work.
@@ -193,6 +195,7 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
         return 3;
     }
 
+    newer_diag_setup();
     newer_engine_lock();
     hwloop_force_offhook(0, 0);
     newer_engine_unlock();
@@ -265,6 +268,7 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
          * See docs/timing-investigation.md. */
         hwloop_exchange();
         newer_engine_lock();
+        if ((blocks % 25) == 0) newer_diag_poll();
         hwloop_deliver();
         newer_time_advance(LINK_BLOCK_SAMPLES);
         UINT32 n = F(ComCtrl_Read)(
