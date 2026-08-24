@@ -762,10 +762,21 @@ rounds to 32768 or 32767 is decided by accumulated phase LSBs and by x87
 rounding and precision state — which is why normalising the FPU
 (`OsFloatPrefix`) can move the symptom on its own.
 
-**At HEAD the ring still peaks around 32735: roughly one count of headroom.**
-Treat the current clean result as marginal until the level itself is addressed.
-Anything that shifts TX gain or FPU state by a fraction of an LSB can bring it
-back.
+**Headroom at HEAD, measured (3 runs per arm, deterministic):**
+
+| `HSF_MON_2015` | connect | rate | spikes | ring peak | headroom |
+|---|---|---|---|---|---|
+| **1 (default)** | **3/3** | CONNECT 2400 | **0** | 28661-28891 | **~3900** |
+| 0 | 0/3 | no-connect | 2400 | 27613 | 5154 |
+
+So in the *connecting* configuration the ring peaks near 28900 with roughly
+3900 counts of headroom, not the ~1 count measured in a non-connecting
+configuration. The marginality warning is therefore **not** live on the working
+path -- but the mechanism is still level-dependent, so keep it in mind if TX
+gain or FPU handling changes.
+
+The A/B also confirms monitor 2015 is the lever at HEAD and deterministically
+so: 3/3 connect with 0 spikes against 0/3 with 2400 spikes.
 
 ### V.34-specificity is now a measurement
 
