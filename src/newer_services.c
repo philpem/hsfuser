@@ -887,6 +887,13 @@ void newer_diag_poll(void)
         { 18, "SNR" },              { 19, "MSE" },
         { 20, "EQM" },              { 23, "ROUND_TRIP_DELAY" },
         { 24, "TX_SIGNAL_POWER" },  { 25, "RX_SIGNAL_POWER" },
+        /* What the datapump believes it is transmitting.  With V.34 entered
+         * but emitting a non-conforming wideband multitone, the symbol rate
+         * and carrier the engine thinks it has chosen are the two numbers that
+         * distinguish "wrong parameters" from "correct parameters, broken
+         * output".  cnxt_diag_codes_ex.h enumerates from 0. */
+        { 30, "TX_SYMBOL_RATE" },   { 31, "RX_SYMBOL_RATE" },
+        { 32, "TX_CARRIER_FREQ" },  { 33, "RX_CARRIER_FREQ" },
     };
     static UINT32 last[sizeof(watch)/sizeof(watch[0])];
     static int primed;

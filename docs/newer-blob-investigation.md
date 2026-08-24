@@ -581,3 +581,59 @@ The 89 ms figure was chosen because the legacy 33600 results in
 non-conforming wideband multitone that never converges.** The open question is
 why the datapump produces tones at 400/600 Hz spacing reaching 6–7.8 kHz rather
 than V.34's 150 Hz within 3750 Hz.
+
+### What the engine thinks it is doing during V.34
+
+Read through the diagnostics channel (`HSF_DIAG=1 HSF_DIAG_POLL=1
+HSF_DIAG_TRACE=0xffffffff` — note `diag_block` is only set when
+`HSF_DIAG_TRACE` is present, so the poll is silent without it):
+
+- Both modems reach **`DIAG_TRAINING` (MODEM_STATE 9) and stay there**
+  indefinitely. `TERMINATION_CAUSE` stays 0: they never fail and never time
+  out, they simply transmit forever.
+- `TX_SYMBOL_RATE`, `RX_SYMBOL_RATE`, `TX_CARRIER_FREQ` and `RX_CARRIER_FREQ`
+  are **all 0 on both ends** throughout. The engine is transmitting without
+  having selected any V.34 parameters. (These may legitimately read 0 until
+  training completes, so this is corroborating rather than conclusive.)
+- `CALL_SETUP_RES` on the originator reads `DataAns(7)`, so it did detect a
+  data answer.
+
+### Round-trip delay: properly tested, and a clean negative
+
+`CHAN_DELAY_MS` applies to each direction, so 50 gives a 100 ms round trip.
+Verified in the capture rather than assumed — measured during the **V.8** phase,
+because the V.34 signal has an exact 40-sample period and 800 samples (50 ms) is
+exactly 20 periods, so correlation on the V.34 phase cannot distinguish it from
+zero delay:
+
+    answerer TX  -> originator RX: +800 samples = 50.0 ms
+    originator TX -> answerer RX: +800 samples = 50.0 ms
+
+Still `connect=0/0` at 0, 20, 50 and 89 ms.
+
+### The 16 kHz rate is the blob's own, not ours
+
+`../hsfmodem/modules/imported/include/testdebug.h:1495` names the V.34 QAM
+transmitter's fifth stage `V34QamTx5_InterpTo16K` — the datapump interpolates
+**to** 16 kHz internally, and the receiver runs at 8 K decimating to 9.6 K.
+Nothing in the GPL half, the NVM surface or ComCtrl carries a sample rate; the
+driver's own `rates = {16000}` entries mirror what the blob programs. So 16 kHz
+is correct and not configurable, which closes the rate question for good.
+
+### The CFGMGR code numbering in the blob is off by one
+
+`docs/reference/cfgmgr-codes.txt` was compiled with **our** `#ifdef` set, not
+the blob's. From ~403 onward the blob's numbering is one lower. By struct
+fingerprint against the request sizes:
+
+| blob code | size | record |
+|---|---|---|
+| 400 | 2 | `BUFFERS_DELAY` |
+| 403 | 8 | `OEM_HWDATA` (`HW_DATA` is 8 bytes) |
+| 404 | 1 | `OEM_DAATYPE` (BYTE) |
+| 405-407 | 99 | the three `CAESAR_PARAMS` |
+| 409 | 4 | `HW_ADAPTER_TYPE` |
+
+**The earlier "supplying OEM board params changes nothing" test is therefore
+invalid** — it fed 404/405 believing they were HWDATA/DAATYPE when they are
+DAATYPE and a Caesar struct.
