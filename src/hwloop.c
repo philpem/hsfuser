@@ -449,8 +449,14 @@ static void *ExportFunctions[24] = {
     (void *)HW_SetMemoryAllocator,     /* 23 */
 };
 
+/* Which generation of engine is bound. The two blobs have different context
+ * layouts, so anything that reaches into ctx must know which one it is looking
+ * at. Set when the engine asks for a vtable. */
+static int g_legacy_vtable;
+
 void *GetBasic2Funcs(void)
 {
+    g_legacy_vtable = 1;
     return ExportFunctions;
 }
 
@@ -586,9 +592,27 @@ void hwloop_send_ring(int idx)
     if (idx < 0 || idx >= g_ninstances || !g_instances[idx]) return;
     struct hwloop *h = g_instances[idx];
     if (!h->inited || !h->status) return;
-    /* The newer engine has a different context layout from the 2000 blob;
-     * ring detection is private to the status callback consumer, so do not
-     * inspect the old context offsets here. */
+    /*
+     * The 2000 blob drops a ring silently unless its ring detector exists:
+     * HWEventDetected reads ctx->[0x34c] and returns if it is NULL
+     * (mod_dev_mgr 0x506: mov 0x34c(%eax),%edx; test %edx,%edx; je done).
+     * Delivering rings before then is not harmless -- the detector is a timed
+     * state machine, and events arriving before it is constructed leave it
+     * unable to accept a ring afterwards. Measured: the legacy answerer takes
+     * 686 rings and never goes off-hook.
+     *
+     * That guard was removed with 61f42c1 while adapting hwloop for the newer
+     * engine, whose context layout is different and must NOT be inspected at
+     * these offsets. It is restored here for the legacy vtable only, which is
+     * what regressed tools/exchangetest.py from 33600 to no connect.
+     */
+    if (g_legacy_vtable) {
+        void *ringdet = *(void **)((char *)h->ctx + 0x34c);
+        if (!ringdet) {
+            T("-> RING to instance %d DROPPED: ctx->[0x34c] is NULL", idx);
+            return;
+        }
+    }
     /*
      * The third argument is a SAMPLE COUNT, not a flag. CRingDetector's
      * SM_LOOK4RINGON accumulates it (this->[0xc4] += arg3) and then accepts the
@@ -599,8 +623,18 @@ void hwloop_send_ring(int idx)
      * accumulator at zero, so `elapsed >= 0` rejected every ring.
      */
     {
+        /*
+         * The quantum is the SAMPLE COUNT the detector accumulates, and it only
+         * accepts a ring when acc*14 < elapsed_ms < acc*66. So it has to match
+         * the cadence the exchange actually rings at: the newer adapter raises
+         * one event per 3-block (24 ms) cycle, the legacy exchange one per
+         * cycle. 61f42c1 changed the default from 1 to 3 for the newer path and
+         * took the legacy path with it, tripling acc against an unchanged
+         * cadence so every ring fell below the floor -- 686 rings delivered and
+         * the answerer never off-hook.
+         */
         const char *q = getenv("HSF_RINGQ");
-        int quantum = q ? atoi(q) : 3;   /* 3 blocks = one 24 ms ring cycle */
+        int quantum = q ? atoi(q) : (g_legacy_vtable ? 1 : 3);
         h->status(h->ctx, COMMON_STATUS_RING, quantum, 0);
     }
 }
