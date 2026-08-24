@@ -957,6 +957,33 @@ the DAA -- a full traced call makes zero `SetDAARelay` calls -- so nothing seize
 the line and the exchange never cuts through. That gap is unchanged and separate
 from ring detection.
 
+### Readiness: one mechanism, no internal state
+
+`DIAG_IDLE` cannot serve the legacy path. The 2000-era driver **predates
+DiagMgr entirely** -- no diag symbols defined or imported in any of its modules,
+and no `CSDIAG` strings at all. `DevMgr_Monitor` is exported and named, but its
+dispatch returns bare status codes for almost every input and the single arm
+that produces output returns an unrelated field, so it is not a readiness query
+either.
+
+That left the question of whether the legacy `ctx->[0x34c]` check was needed at
+all. **It is not.** Restoring it was a plausible story rather than a measured
+one: `61f42c1` changed two things, and the guard was put back alongside the
+quantum without being tested separately. Tested separately -- quantum correct,
+no guard -- five consecutive `exchangetest.py` runs give V.34 33600 and V.32bis
+14400, `VERIFIED` in both directions every time. **The regression was the ring
+quantum alone.**
+
+So readiness is now expressed once, as an optional predicate the caller
+supplies:
+
+| path | readiness source |
+| --- | --- |
+| newer | `CSDIAG_MODEM_STATE` -- `DIAG_INITIALIZING` vs `DIAG_IDLE`, a documented external code |
+| legacy | none needed |
+
+and neither path reaches into engine context any more.
+
 ### Where to look next
 
 The one thing that has *not* been checked is what the blob does differently on
