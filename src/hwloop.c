@@ -243,7 +243,25 @@ static int HW_NewModemMonitor(void *self, unsigned long code, void *a, void *b)
         if (b) *(unsigned long *)b = (cap && atoi(cap)) ? 1 : 0;
         return 1;
     }
-    if (code == 2015 || code == 2017) {
+    /*
+     * 2015 is asked once, immediately after Init, and its answer is
+     * load-bearing per tick: the blob tests it with `dec %eax; je`, and the
+     * return-1 path sets ctx[0x944]=1 / ctx[0x948]=0.  ctx[0x944] is then read
+     * and written inside the per-tick DSP handler as a three-state variable,
+     * so answering 0 makes that handler take a different branch on every
+     * interrupt for the whole call.
+     *
+     * Answering success is what the hardware does and it is load-bearing:
+     * with 0 the originator's V.34 Tone B carries one corrupted sample every
+     * 40 (one per tone-phase cycle) and the call never connects; with 1 the
+     * corruption vanishes entirely and the call connects.  HSF_MON_2015=0
+     * restores the old answer for comparison.
+     */
+    if (code == 2015) {
+        const char *v = getenv("HSF_MON_2015");
+        return (v && !atoi(v)) ? 0 : 1;
+    }
+    if (code == 2017) {
         return 0;
     }
     /* Other monitor codes have no synthetic PCI status to report. */
@@ -266,6 +284,16 @@ static int HW_ModemControl(void *self, unsigned long code, void *a, void *b)
      * only two ModemControl calls a whole call makes.
      */
     if (code == 2002) return 0;
+    /*
+     * 2000 (0x7d0) is below the same 0x7d3 jump-table base, so the real module
+     * declines it exactly as it declines 2002 -- and unlike 2002 this one is
+     * called from inside the per-tick DSP handler.  HSF_CTL_2000=1 restores
+     * the old blanket success for comparison.
+     */
+    if (code == 2000) {
+        const char *v = getenv("HSF_CTL_2000");
+        return (v && atoi(v)) ? 1 : 0;
+    }
     if (code == 2007 && a) {
         uintptr_t v = (uintptr_t)a;
         for (int i = 0; i < g_ninstances; i++) if (g_instances[i] == self) {

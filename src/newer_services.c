@@ -180,8 +180,43 @@ int F(OsSprintf)(char *d, char *fmt, ...)
 {
     va_list ap; va_start(ap, fmt); int r = vsprintf(d, fmt, ap); va_end(ap); return r;
 }
-int F(OsFloatPrefix)(void) { return 0; }
-BOOL F(OsFloatSuffix)(int id) { (void)id; return 1; }
+/*
+ * The engine brackets its entire per-tick datapump with these two calls, and
+ * GPL osfloat.c does real work in them: fxsave, then fninit to reset the x87
+ * stack, control word and precision/rounding fields, and load_mxcsr(0x1f80);
+ * fxrstor on the way out.  Ours normalised nothing, so the blob's DSP ran in
+ * whatever FPU state the C library and our own code happened to leave behind.
+ *
+ * Userspace does not need to save the context the way a kernel driver does --
+ * nothing else runs on this thread between the two calls -- but the blob is
+ * entitled to the *normalised* state the real driver guarantees, so reset the
+ * x87 and MXCSR on entry and restore on exit.
+ */
+static __thread unsigned char float_state[512] __attribute__((aligned(16)));
+static __thread int float_saved;
+
+int F(OsFloatPrefix)(void)
+{
+#if defined(__i386__) || defined(__x86_64__)
+    unsigned int mxcsr = 0x1f80;
+    __asm__ __volatile__("fxsave %0" : "=m"(float_state));
+    __asm__ __volatile__("fninit");
+    __asm__ __volatile__("ldmxcsr %0" : : "m"(mxcsr));
+    float_saved = 1;
+#endif
+    return 0;
+}
+BOOL F(OsFloatSuffix)(int id)
+{
+    (void)id;
+#if defined(__i386__) || defined(__x86_64__)
+    if (float_saved) {
+        __asm__ __volatile__("fxrstor %0" : : "m"(float_state));
+        float_saved = 0;
+    }
+#endif
+    return 1;
+}
 
 void F(OsDebugPrintf)(const char *fmt, ...)
 {
@@ -197,8 +232,17 @@ int F(OsMemDMAAllocate)(UINT32 pages, uint16_t **phys, HANDLE *handle,
                         uint16_t **buffer)
 {
     void *p = NULL;
-    size_t n = (size_t)pages * 4096;
-    if (!pages || posix_memalign(&p, 65536, n) != 0) return 0;
+    /*
+     * The argument is a page ORDER, not a page count.  GPL osmemory.c calls
+     * __get_dma_pages(gfp, nPages), whose second argument is an order, so the
+     * real allocation is 4096 << n -- which is what our own legacy path does
+     * (kstubs.c, `size_t sz = 4096UL << order`).  Treating it as a count gave
+     * 4096 bytes where the driver and the legacy adapter both hand over 8192.
+     * The engine currently asks for order 1 and uses only 0x800 samples, so
+     * this was a lost safety margin rather than a live overflow.
+     */
+    size_t n = (size_t)4096 << pages;
+    if (posix_memalign(&p, 65536, n) != 0) return 0;
     memset(p, 0, n);
     if (phys) *phys = (uint16_t *)(uintptr_t)p;
     if (handle) *handle = p;
