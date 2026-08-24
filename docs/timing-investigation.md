@@ -918,6 +918,45 @@ the master buffers and stalls the DTE, which looks exactly like a training
 failure". The newer child had a version of that bug -- `out_n` only ever grew,
 so after 2047 bytes it stopped draining the modem entirely -- now fixed.)
 
+### The same ring fault on the newer path, checked without guessing at offsets
+
+The legacy guard reads the 2000 blob's ring-detector pointer at `ctx->[0x34c]`.
+That offset is known for that blob and **not** known for the newer engine, so
+reusing it there would be inventing a fact. `hwloop` therefore takes a pluggable
+readiness predicate: the legacy path keeps its direct check, the newer path
+supplies one built on a **documented external code**.
+
+That code is `CSDIAG_MODEM_STATE` from the diagnostics channel --
+`DIAG_INITIALIZING` while the engine is still coming up, `DIAG_IDLE` once it can
+be rung. No internal layout is involved.
+
+Two cadence errors on the newer path fall straight out of the detector's
+acceptance window, `acc*14 < elapsed_ms < acc*66`:
+
+| | was | now |
+| --- | --- | --- |
+| ring period | 24 **blocks** = 192 ms, quantum 3 -> ratio **64** (ceiling 66) | 3 blocks = 24 ms, quantum 1 -> ratio **24** |
+| burst | continuous | 2 s in every 6 s, as `pair.c` |
+
+The first was in band only until the first jitter. The second matters because
+`link.h` says the detector must see the burst **stop** before it declares a
+ring -- an unbroken stream never becomes one. With the ratio unified at 24 the
+per-vtable quantum is gone; one rule now serves both builds.
+
+Measured on the ring-only path (`HSF_RING_ONLY=1` withholds the forced ANSWER so
+the callee must answer on its own detector -- the path this note recorded as
+never auto-answering), RING result codes reaching the DTE went:
+
+```text
+none  ->  1 (cadence fixed)  ->  10 (burst cadence as well)
+```
+
+So ring detection on the newer path was broken in the same way, and is now
+working. It still does not complete the answer: the newer engine never drives
+the DAA -- a full traced call makes zero `SetDAARelay` calls -- so nothing seizes
+the line and the exchange never cuts through. That gap is unchanged and separate
+from ring detection.
+
 ### Where to look next
 
 The one thing that has *not* been checked is what the blob does differently on
