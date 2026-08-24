@@ -21,7 +21,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "drift.h"
+#include "echo.h"
 #include "hwloop.h"
+#include "impair.h"
+#include "linemodel.h"
 #include "link.h"
 #include "modemlink.h"
 #include "newer_abi.h"
@@ -202,7 +206,12 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
     const char **init = answer ? answer_init : orig_init;
     int init_i = 0;
     {
-        const char *ex = getenv("HSF_AT_EXTRA");
+        /* Role-specific overrides, so the two ends can be configured
+         * differently -- which is how you tell a tone that is not generated
+         * from a tone that is not recognised. */
+        const char *ex = getenv(answer ? "HSF_AT_EXTRA_ANSWER"
+                                       : "HSF_AT_EXTRA_ORIGINATE");
+        if (!ex || !*ex) ex = getenv("HSF_AT_EXTRA");
         int n = 0;
         while (init[n] && n < 16) { init_buf[n] = init[n]; n++; }
         if (ex && *ex) {
@@ -323,6 +332,130 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
     return ok ? 0 : 4;
 }
 
+/*
+ * Channel model between the two lines -- PASSIVE BY DEFAULT.
+ *
+ * With no CHAN_* variable in the environment nothing is allocated and both
+ * hooks below return immediately, so the exchange stays the plain lossless,
+ * zero-delay cross-connect it has always been and earlier results stay
+ * comparable. The model only exists once it is asked for.
+ *
+ * That default is deliberate rather than convenient. This exchange is used to
+ * test the modem, and a channel that quietly imposes loss, delay or a frequency
+ * response would make every failure ambiguous between the modem and the
+ * harness. It is also the open question: `newer_mode.c` cross-connects with
+ * zero propagation delay and no response at all, where the legacy `exchange.c`
+ * that reached V.34 33600 has a line model, impairments, echo and drift, and
+ * even the older in-process `pair.c` had one block of delay each way. So the
+ * knobs need to exist, and they need to be off unless set.
+ *
+ * The objects, the environment names and the order of application are the ones
+ * `exchange.c` already uses, so a channel described for one exchange means the
+ * same thing in the other. Impairments and the line response are per DIRECTION
+ * -- indexed by the sender -- while echo is per LINE, because it is a line's
+ * own transmit coming back at it.
+ */
+static struct impair    *ch_imp[2];    /* what the sender's audio suffers   */
+static struct linemodel *ch_line[2];   /* the sender's frequency response   */
+static struct drift     *ch_drift[2];  /* the sender's clock offset         */
+static struct echo      *ch_echo[2];   /* the listener's own reflection     */
+static int               ch_active;
+
+extern char **environ;
+
+static void *ch_alloc(size_t n)
+{
+    void *p = calloc(1, n);
+    if (!p) {
+        fprintf(stderr, "[newer exchange] out of memory for channel model\n");
+        _exit(1);
+    }
+    return p;
+}
+
+static void channel_init(void)
+{
+    for (char **e = environ; *e; e++)
+        if (strncmp(*e, "CHAN_", 5) == 0) { ch_active = 1; break; }
+    if (!ch_active) return;
+
+    for (int i = 0; i < 2; i++) {
+        char pfx[16];
+
+        /* Heap: the delay/jitter ring makes this tens of kilobytes. */
+        ch_imp[i] = ch_alloc(sizeof *ch_imp[i]);
+        impair_init(ch_imp[i], LINK_RATE);
+        impair_env(ch_imp[i], "CHAN_");
+        snprintf(pfx, sizeof(pfx), "CHAN_L%d_", i);
+        if (impair_env_overlay(ch_imp[i], pfx) > 0)
+            printf("[newer exchange] modem %d TRANSMIT impaired by %s* "
+                   "(asymmetric channel)\n", i, pfx);
+
+        ch_echo[i] = ch_alloc(sizeof *ch_echo[i]);
+        echo_init(ch_echo[i], LINK_RATE);
+        echo_env(ch_echo[i], "CHAN_");
+        if (echo_active(ch_echo[i]) && i == 0) {
+            char d[128];
+            echo_describe(ch_echo[i], d, sizeof(d));
+            printf("[newer exchange] hybrid echo: %s\n", d);
+        }
+
+        if (getenv("CHAN_SMOOTH_PPM")) {
+            /* Opposite signs: the two ends are offset from each other, not
+             * both from some absolute reference. */
+            double ppm = atof(getenv("CHAN_SMOOTH_PPM")) * (i ? -1.0 : 1.0);
+            ch_drift[i] = ch_alloc(sizeof *ch_drift[i]);
+            drift_init(ch_drift[i], LINK_RATE, ppm);
+            if (i == 0)
+                printf("[newer exchange] smooth clock offset: +/-%.1f ppm\n",
+                       fabs(ppm));
+        }
+
+        if (getenv("CHAN_LINE")) {
+            double tilt = getenv("CHAN_TILT") ? atof(getenv("CHAN_TILT")) : 0.0;
+            ch_line[i] = ch_alloc(sizeof *ch_line[i]);
+            /* CHAN_LINE names the curve: "vg204" for the original, anything
+             * else for the one measured on this bench. */
+            linemodel_curve(getenv("CHAN_LINE"));
+            linemodel_init(ch_line[i], LINK_RATE, tilt);
+            if (i == 0)
+                printf("[newer exchange] line response: %s, tilt %.1f dB\n",
+                       linemodel_curve_name(), tilt);
+        }
+    }
+    printf("[newer exchange] channel model ACTIVE (CHAN_* set); "
+           "unset every CHAN_* for the plain cross-connect\n");
+    fflush(stdout);
+}
+
+/* Line `i` has just transmitted this block: the only thing that needs it is
+ * that line's own echo history. */
+static void channel_transmit(int i, const int16_t *tx)
+{
+    if (ch_echo[i]) echo_push(ch_echo[i], tx, LINK_BLOCK_SAMPLES);
+}
+
+/*
+ * `rx` is what line `i` is about to hear, having been sent by `peer`. The order
+ * is the physical one and matches exchange.c: the signal crosses the line,
+ * picks up a clock offset and then impairments on the way, and finally the
+ * listener's own hybrid reflection is mixed in at its end of all of it.
+ */
+static void channel_receive(int i, int peer, int16_t *rx)
+{
+    if (!ch_active) return;
+    if (ch_line[peer])
+        linemodel_process(ch_line[peer], rx, LINK_BLOCK_SAMPLES);
+    if (ch_drift[peer]) {
+        drift_push(ch_drift[peer], rx, LINK_BLOCK_SAMPLES);
+        drift_pull(ch_drift[peer], rx, LINK_BLOCK_SAMPLES);
+    }
+    if (ch_imp[peer] && impair_active(ch_imp[peer]))
+        impair_process(ch_imp[peer], rx, LINK_BLOCK_SAMPLES);
+    if (ch_echo[i] && echo_active(ch_echo[i]))
+        echo_apply(ch_echo[i], rx, LINK_BLOCK_SAMPLES);
+}
+
 struct line {
     pid_t pid;
     int audio, ctl, offhook, dialled, connected, data, reply;
@@ -334,6 +467,60 @@ static int nonzero(const int16_t *p)
 {
     for (unsigned i = 0; i < LINK_BLOCK_SAMPLES; i++) if (p[i]) return 1;
     return 0;
+}
+
+static int peak(const int16_t *p)
+{
+    int m = 0;
+    for (unsigned i = 0; i < LINK_BLOCK_SAMPLES; i++) {
+        int v = p[i] < 0 ? -p[i] : p[i];
+        if (v > m) m = v;
+    }
+    return m;
+}
+
+/*
+ * Per-line transmit activity, seen from the exchange.
+ *
+ * "the answerer's burst is short" needs a measurement rather than a sampled
+ * ring map: when each side starts transmitting, how continuously, at what
+ * level, and when it stops. HSF_TXLOG=1 reports each stretch of blocks with
+ * transmit, which is what distinguishes a modem pausing between handshake
+ * segments from one that has stopped for good.
+ */
+struct txact {
+    unsigned long blocks_tx, first, last, run_start;
+    int run_active, run_peak, runs;
+};
+
+static void txact_update(struct txact *a, int i, const int16_t *tx,
+                         unsigned long blocks, int log)
+{
+    int nz = nonzero(tx);
+
+    if (nz) {
+        int pk = peak(tx);
+        a->blocks_tx++;
+        if (!a->first) a->first = blocks;
+        a->last = blocks;
+        if (!a->run_active) {
+            a->run_active = 1;
+            a->run_start = blocks;
+            a->run_peak = 0;
+        }
+        if (pk > a->run_peak) a->run_peak = pk;
+    } else if (a->run_active && blocks > a->last + 12) {
+        /* A modulated carrier has zero crossings, so only a sustained gap --
+         * about 100 ms -- ends a run. */
+        a->run_active = 0;
+        a->runs++;
+        if (log) {
+            printf("[newer exchange] line %d TX run %d: blocks %lu-%lu "
+                   "(%.2f s) peak=%d\n", i, a->runs, a->run_start, a->last,
+                   (a->last - a->run_start + 1) * 0.008, a->run_peak);
+            fflush(stdout);
+        }
+    }
 }
 
 static void dialtone(struct line *l, int16_t *p)
@@ -395,6 +582,7 @@ static int newer_exchange(const char *self)
     struct line l[2];
     setvbuf(stdout, NULL, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
+    channel_init();
     if (spawn_line(&l[0], self, "originate") ||
         spawn_line(&l[1], self, "answer")) return 1;
     printf("[newer exchange] line 0 pid %d, line 1 pid %d\n",
@@ -417,6 +605,8 @@ static int newer_exchange(const char *self)
                   : (1000000L / LINK_RATE) * LINK_BLOCK_SAMPLES;
     const long block_ns = block_us * 1000L;
     unsigned long blocks = 0;
+    struct txact act[2] = {{0,0,0,0,0,0,0},{0,0,0,0,0,0,0}};
+    const int txlog = getenv("HSF_TXLOG") && atoi(getenv("HSF_TXLOG"));
     const unsigned long max_blocks = run_blocks();
     int answered = 0;
 
@@ -430,12 +620,15 @@ static int newer_exchange(const char *self)
             service_ctl(&l[i], i);
             if (l[i].offhook && nonzero(tx[i])) l[i].dialled = 1;
             memcpy(l[i].last, tx[i], sizeof(tx[i]));
+            txact_update(&act[i], i, tx[i], blocks, txlog);
+            channel_transmit(i, tx[i]);
         }
         for (int i = 0; i < 2; i++) {
             int peer = i ^ 1;
-            if (l[i].offhook && l[peer].offhook)
+            if (l[i].offhook && l[peer].offhook) {
                 memcpy(rx[i], l[peer].last, sizeof(rx[i]));
-            else if (l[i].offhook && !l[i].dialled)
+                channel_receive(i, peer, rx[i]);
+            } else if (l[i].offhook && !l[i].dialled)
                 dialtone(&l[i], rx[i]);
             else
                 memset(rx[i], 0, sizeof(rx[i]));
@@ -460,6 +653,12 @@ static int newer_exchange(const char *self)
         clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
     }
 done:
+    if (txlog)
+        for (int i = 0; i < 2; i++)
+            printf("[newer exchange] line %d TX total %lu blocks (%.2f s), "
+                   "first=%lu last=%lu runs=%d\n", i, act[i].blocks_tx,
+                   act[i].blocks_tx * 0.008, act[i].first, act[i].last,
+                   act[i].runs + (act[i].run_active ? 1 : 0));
     printf("[newer exchange] blocks=%lu connect=%d/%d data=%d/%d reply=%d/%d\n",
            blocks, l[0].connected, l[1].connected, l[0].data, l[1].data,
            l[0].reply, l[1].reply);
