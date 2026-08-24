@@ -909,3 +909,40 @@ clean 2400 Hz tone. **The legacy pair that reached 33600 gives the same answer**
 by that metric, so it does not discriminate; the "clean tone" test (<= 3
 components above 25 %) is too strict for a real signal. Both reach a relative
 E(2400) of 1.00 at some point.
+
+## The answerer's line probe is generated 4x too high in frequency
+
+Measured 2026-08-25. Testing each of the 21 ITU-T probe tones at its correct
+frequency and at 4x (folding anything above 8 kHz):
+
+    14 of 21 predicted 4x positions carry energy > 2%
+    control:  3 of 21 CORRECT probe positions carry energy > 2%
+
+Tone by tone: 150->600, 300->1200, 600->2400, 750->3000, 1050->4200,
+1350->5400, 1500->6000, **1650->6600** (the strongest component in the whole
+signal), 1950->7800. The apparent "600 Hz grid" is simply the 150 Hz grid
+multiplied by four, and the out-of-band energy is the upper part of that
+stretched comb.
+
+**Not an interpolation image.** Tested explicitly: ratios of S(f) to S(8000-f)
+range from 0.46 to 195 and the log-spectrum correlation between 250-3750 Hz and
+the mirrored 4250-7750 Hz band is **0.129**. A missing anti-image filter would
+give a consistent ratio; this is a straight frequency scaling with no mirror.
+
+**Not the mirror table either.** `hsfengine4692_` (InitLineProbing) at
+`.text+0xb4930` loops exactly 21 times -- `cmp esi,0x14; jle` -- and indexes
+`freqs`, the 21-entry table at `.data+0x100a0`, not the 42-entry `ProbTone`
+mirror table at `.data+0xcd00`. It cannot walk into the mirrors.
+
+**And the sample rate passed in is correct.** `CTxV34::Init` (`hsfengine4766_`)
+takes Fs as its third argument (`edi = [ebp+0x10]`) and stores it at
+`this+0x2e3c`, which is exactly what InitLineProbing reads back and passes to
+the tone generator. Both call sites push `0x467a0000` = **16000.0f**.
+
+So: correct table, correct loop bound, correct Fs argument, and yet the emitted
+tones are 4x high. The remaining candidates are the object identity of the
+`this` InitLineProbing reads `+0x2e3c` from (a different or uninitialised
+instance would hold a stale rate), and the sample-consumption rate of the
+generated probe buffer -- generating at 4 kHz and emitting at 16 kHz multiplies
+every frequency by 4 **without** producing images, which matches what is
+measured.
