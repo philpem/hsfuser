@@ -87,6 +87,65 @@ The newer adapter now follows that contract independently of the legacy build:
 This is the same process/IPC boundary used by the original source, and keeps
 the newer blob's singleton state private to each modem process.
 
+## The rate ceiling is a licence, not a bug (2026-08-24)
+
+The newer blob will not exceed **14.4 kbps**, and no amount of work on this
+adapter will change that. Asked directly, with `HSF_AT_EXTRA`:
+
+```text
+newer   AT+MS?   ->  +MS: V32B, 1, 75,14400, 75,14400
+        AT+MS=?  ->  +MS: (B103,B212,V21,V22,V22B,V23C,V32,V32B),(0,1),(75-14400),...
+
+legacy  AT+MS?   ->  +MS: V90, 1, 75,33600, 75,56000
+        AT+MS=?  ->  +MS: (...,V32B,V34,K56,V90),(0,1),(75-33600),(75-56000),...
+```
+
+V.34 is not failing to train; it is **not offered**. The capability is present in
+the object -- the string
+`(B103,B212,V21,V22,V22B,V23C,V32,V32B,V34,V90,V92),(0,1),(75-48000)...` is in
+`hsfengine-i386.O` -- so the advertised list is computed at run time and capped.
+
+The cap is licensing, stated plainly by the distribution the blob came from,
+`../hsfmodem/scripts/cnxtconfig.in`:
+
+> Without one, the modem operates in FREE mode (max 14.4Kbps data only, no fax)
+>
+> This is the free version of the driver, limited to 14.4Kbps data only.
+
+The key lives in NVM at `<nvmdir>/dynamic/<hwInstName>/LICENSE_KEY` -- which is
+why `osnvm.c` builds its paths from `hwInstName` -- and this adapter reports
+every NVM record missing, so the engine runs unlicensed.
+`imported/include/configcodes.h` carries the matching `CFGMGR_LICENSE_OWNER`,
+`CFGMGR_LICENSE_KEY` and `CFGMGR_LICENSE_STATUS`.
+
+**So the 33600 that the legacy path reaches is not a target this blob can meet.**
+The Olitec `HSF_V1.01.02` driver is an OEM-licensed build shipped with hardware;
+this one is the free Linuxant release. Comparing their connect rates compares
+two licences, not two integrations.
+
+Two things were tested and are *not* the cause, so they need not be retried:
+
+* **Hardware capability gates.** Monitor codes 27/28, 2015, 2017 and 2038 are
+  device-id range checks in the real module. Answering them as a capable device
+  leaves the advertised list unchanged.
+* **Blanket NVM presence.** `HSF_NVM_OK=all` reports every record present; the
+  engine then fails to initialise at all, and the list never appears. A missing
+  record must select the compiled default, as the existing stub comment says.
+
+### 2400 is a second, lower wall
+
+The 14.4k ceiling does not explain why calls negotiate **2400**. That is a
+training failure underneath it: forcing `AT+MS=V32B,0,14400,...` and
+`AT+MS=V32B,1,2400,14400,...` both give `connect=0/0` with no rate report at
+all. V.32bis will not train in this harness, so automode falls to V.22bis, the
+most robust modulation on the list.
+
+That is the slow-datapump problem documented in
+`docs/timing-investigation.md` -- the same one that forces the RTMgr worker to
+be paced at about a second, and that leaves the originator taking 4 to 40
+seconds to emit its first block. Fixing it would plausibly move calls from 2400
+to 14400. It cannot move them to 33600.
+
 ## Current success criterion
 
 `./test-newer.sh --gdb` now verifies the complete local call: two separate
