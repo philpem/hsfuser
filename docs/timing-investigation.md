@@ -1115,3 +1115,55 @@ changes, a callback after destruction, or recursive immediate callbacks would
 be evidence against the current contract. A clean timer trace with failed
 training points to the blob state, monitor contract, synthetic hardware, or
 sample/IPC path instead.
+
+## Does the blob tell us what the worker interval should be?
+
+Asked 2026-08-24. **Yes, and giving it exactly that does not work** — which is
+the useful part of the answer.
+
+Traced with `HSF_TRACE=1`, both newer engines call
+`OsCreatePeriodicTimer(delay=1000)` once per modem and **never call
+`OsSetPeriodicTimer` at all**. There is no schedule to discover and nothing that
+later lowers the interval. (An earlier note in this file said the blob lowers it
+to 20 ms then 10 ms; that is the **legacy** path and does not apply here.)
+
+So the blob asks for 1000 ms. Honouring that literally fails in both clock
+domains we can offer it:
+
+| model | what the blob gets | OEM | full |
+|-------|--------------------|-----|------|
+| `HSF_TIMER_MODEL=jiffies`, `WORKER_MIN_MS=0` | exactly 1000 ms of **wall** time | 0/0 | — |
+| `HSF_TIMER_CLOCK=sample`, `WORKER_MIN_MS=0` | exactly 1000 ms of **sample** time | 0/0 | 0/0 |
+| paced (default) + wall-clock floor | an imposed minimum, request ignored | **500 ms works** | **1000 ms works** |
+
+The harness runs the sample clock at a measured **2.02x** real time (2366 blocks
+= 37.9 s of modem time in 18.8 s wall; the full engine gives the same ratio over
+4193 blocks). Converting the floors through that ratio:
+
+- OEM at 500 ms wall = **1010 ms of modem time** — the blob's request, near exactly.
+- full at 1000 ms wall = **2020 ms of modem time** — twice its request.
+
+That OEM's working value lands on the blob's own request is suggestive, but it
+is not a theory yet: driving the timer directly off the sample clock at 1000 ms
+should then be equivalent, and it gives 0/0.
+
+**Conclusion: `HSF_WORKER_MIN_MS` is a workaround for an integration defect, not
+a tuning parameter.** The blob's requested rate is known and honouring it fails,
+so the floor is compensating for something else — most plausibly the
+interleaving between the worker and the sample path, which is what the original
+starvation finding pointed at. Fitting a per-engine constant is treating the
+symptom. Do not present a swept value as a fix.
+
+### OEM engine status
+
+- Pacing band is engine-specific: `HSF_WORKER_MIN_MS=500` connects, while
+  0/750/1000/1250/1500/2000 all give 0/0. The 1000 ms default was derived for
+  the full engine and leaves OEM connecting at nothing.
+- At 500 the OEM engine reaches **`CONNECT 2400`** — the same wall as the full
+  engine. The licence ceiling was never what held the rate down.
+- `AT+MS=V34,1,300,33600,300,33600` is accepted (`OK`) and changes nothing:
+  identical rate and identical block count (2366). V.34 is not being entered
+  even when explicitly requested.
+- Ruled out as red herrings: `DevMgr_ActivateMsParams - DigitalDelay not
+  CALCULATED (0)` is emitted by the **full** engine too, which connects, so it
+  is informational.
