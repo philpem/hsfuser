@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include "hwloop.h"
+#include "wavio.h"
 
 /* --------------------------------------------------------------- types */
 
@@ -63,6 +64,10 @@ struct hwloop {
     /* DAA / call state */
     int       offhook;
     unsigned  daa_relay;
+
+    /* HSF_WAV_DIR: stereo line recording, ch0=Tx ch1=Rx (see wavio.h). */
+    struct wavwriter wav;
+    int       wav_state;      /* 0 unopened, 1 open, -1 failed/disabled */
 };
 
 static struct hwloop *g_instances[HWLOOP_MAX_INSTANCES];
@@ -578,14 +583,47 @@ static void exchange_one(struct hwloop *h, int idx)
                     h->blockSamples);
 }
 
-static void deliver_one(struct hwloop *h)
+/*
+ * Record the line as this instance's engine experiences it: what it emitted and
+ * what it was given, on one timebase.  The offset between the channels is the
+ * round-trip delay and is deliberately not compensated (wavio.h).  Opt-in, so
+ * the legacy build that shares this file is unaffected unless asked.
+ */
+static void wav_tick(struct hwloop *h, int idx, unsigned n)
+{
+    const char *dir = getenv("HSF_WAV_DIR");
+    if (!dir || !*dir) return;
+    if (h->wav_state == 0) {
+        char path[512];
+        /* Each modem is a separate child with its own instance 0, so the role
+         * is what distinguishes the two recordings, not the instance index. */
+        const char *role = getenv("HSF_ROLE");
+        if (role && *role)
+            snprintf(path, sizeof(path), "%s/%s.wav", dir, role);
+        else
+            snprintf(path, sizeof(path), "%s/line%d-%d.wav", dir, idx,
+                     (int)getpid());
+        h->wav_state = wav_create_rate(&h->wav, path, 16000) == 0 ? 1 : -1;
+        if (h->wav_state == 1)
+            fprintf(stderr, "[hw] recording line %d to %s\n", idx, path);
+        else
+            fprintf(stderr, "[hw] cannot record to %s\n", path);
+    }
+    if (h->wav_state == 1)
+        wav_write(&h->wav, (const int16_t *)h->stage_tx,
+                  (const int16_t *)h->stage_rx, (int)n);
+}
+
+static void deliver_one(struct hwloop *h, int idx)
 {
     unsigned n = h->blockSamples;
 
     /* The rings are circular and a block never straddles the end when
      * ring % block == 0. */
-    if (h->staged)
+    if (h->staged) {
         memcpy(h->rxLine + h->staged_pos, h->stage_rx, n * sizeof(uint16_t));
+        wav_tick(h, idx, n);
+    }
     h->cursor = (h->cursor + n) % h->ringSamples;
 
     /* One call per interrupt: (ctx, nLineSamples, nVoiceSamples, 0) */
@@ -601,11 +639,11 @@ static void deliver_one(struct hwloop *h)
 
 void hwloop_capture(void)  { HWLOOP_EACH(capture_one(h)) }
 void hwloop_exchange(void) { HWLOOP_EACH(exchange_one(h, i)) }
-void hwloop_deliver(void)  { HWLOOP_EACH(deliver_one(h)) }
+void hwloop_deliver(void)  { HWLOOP_EACH(deliver_one(h, i)) }
 
 void hwloop_tick(void)
 {
-    HWLOOP_EACH(capture_one(h); exchange_one(h, i); deliver_one(h))
+    HWLOOP_EACH(capture_one(h); exchange_one(h, i); deliver_one(h, i))
 }
 
 int hwloop_instance_count(void) { return g_ninstances; }

@@ -35,6 +35,11 @@ static uint16_t get16(const uint8_t *p)
 
 int wav_create(struct wavwriter *w, const char *path)
 {
+    return wav_create_rate(w, path, WAV_RATE);
+}
+
+int wav_create_rate(struct wavwriter *w, const char *path, int rate)
+{
     memset(w, 0, sizeof(*w));
     w->f = fopen(path, "wb");
     if (!w->f) return -1;
@@ -47,8 +52,8 @@ int wav_create(struct wavwriter *w, const char *path)
     put32(w->f, 16);                       /* PCM fmt chunk size */
     put16(w->f, 1);                        /* PCM */
     put16(w->f, WAV_CH);
-    put32(w->f, WAV_RATE);
-    put32(w->f, WAV_RATE * WAV_CH * 2);    /* byte rate */
+    put32(w->f, rate);
+    put32(w->f, rate * WAV_CH * 2);    /* byte rate */
     put16(w->f, WAV_CH * 2);               /* block align */
     put16(w->f, 16);
     fwrite("data", 1, 4, w->f);

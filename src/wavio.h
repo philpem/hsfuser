@@ -39,6 +39,11 @@ struct wavwriter {
 /* Create a 2-channel 8 kHz 16-bit file. Returns 0 on success. */
 int  wav_create(struct wavwriter *w, const char *path);
 
+/* As wav_create, but for a stream that is not 8 kHz.  The HSF engine's line
+ * stream is 16 kHz (see dmframe.c); writing it with an 8 kHz header halves
+ * every frequency in the file and makes 2100 Hz ANSam read as 1050 Hz. */
+int  wav_create_rate(struct wavwriter *w, const char *path, int rate);
+
 /* Append one frame slot: `n` TX samples and `n` RX samples, interleaved. */
 int  wav_write(struct wavwriter *w, const int16_t *tx, const int16_t *rx, int n);
 

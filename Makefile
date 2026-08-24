@@ -40,7 +40,7 @@ NEWER_CFLAGS := -m32 -g -O1 -fno-strict-aliasing -Wall -Wextra \
                 -I$(TOP)/third_party/hsfmodem/include \
                 -DHSF_SYM_PREFIX=$(NEWER_PREFIX)
 NEWER_SRCS := src/newer_mode.c src/newer_services.c src/hwloop.c \
-              src/link.c src/resample.c src/dmframe.c src/modemlink.c \
+              src/link.c src/resample.c src/dmframe.c src/modemlink.c src/wavio.c \
               src/impair.c src/linemodel.c src/echo.c src/drift.c \
               src/hwloop.h src/link.h src/modemlink.h src/newer_abi.h \
               src/dmframe.h src/resample.h \
