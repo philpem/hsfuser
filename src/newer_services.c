@@ -233,7 +233,7 @@ int F(OsMemDMAFree)(HANDLE h, UINT32 pages)
 static const char *diag_code_name(unsigned code)
 {
     for (unsigned i = 0; i < sizeof(diag_code_names)/sizeof(diag_code_names[0]); i++)
-        if (diag_code_names[i].code == code) return diag_code_names[i].name;
+        if (diag_code_names[i].v == code) return diag_code_names[i].name;
     return NULL;
 }
 
@@ -243,7 +243,16 @@ static int diag_enabled(void)
     return v && atoi(v);
 }
 
-#define CSDIAG_MODEM_STATE_CODE 41
+#define CSDIAG_MODEM_STATE_CODE      41
+#define CSDIAG_CALL_SETUP_RES_CODE   43
+#define CSDIAG_TERMINATION_CAUSE_CODE 45
+
+static const char *diag_lookup(const diag_name_t *tab, unsigned n, unsigned v)
+{
+    for (unsigned i = 0; i < n; i++) if (tab[i].v == v) return tab[i].name;
+    return v == 0 ? "None" : "?";
+}
+#define DIAG_LOOKUP(tab, v) diag_lookup((tab), sizeof(tab)/sizeof((tab)[0]), (v))
 static char diag_token;   /* a stable non-NULL handle */
 
 HANDLE F(OsDiagMgrOpen)(void *sys, void *iface)
@@ -264,6 +273,12 @@ int F(OsDiagMgrNotify)(HANDLE h, UINT32 code, UINT32 data)
         && data < sizeof(diag_modem_states)/sizeof(diag_modem_states[0]))
         fprintf(stderr, "[hsf-new:diag] role=%s STATE %s\n",
                 role_tag(), diag_modem_states[data]);
+    else if (code == CSDIAG_CALL_SETUP_RES_CODE)
+        fprintf(stderr, "[hsf-new:diag] role=%s CALL_SETUP_RES %s(%u)\n",
+                role_tag(), DIAG_LOOKUP(diag_setup_res, data), data);
+    else if (code == CSDIAG_TERMINATION_CAUSE_CODE)
+        fprintf(stderr, "[hsf-new:diag] role=%s TERMINATION %s(0x%x)\n",
+                role_tag(), DIAG_LOOKUP(diag_term_cause, data), data);
     else
         fprintf(stderr, "[hsf-new:diag] role=%s %s(%u) = %u (0x%x)\n",
                 role_tag(), name ? name : "code", code, data, data);
