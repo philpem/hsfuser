@@ -678,19 +678,38 @@ Read off the diagnostics channel, the three cases are quite different:
 | --- | --- | --- |
 | V.22bis | IDLE DIALING CALL_PROGRESS TRAINING PHYS PROT | 2400 |
 | V.32bis, automode on | ... TRAINING ... | **2400** |
-| V.32bis, automode off | IDLE DIALING CALL_PROGRESS **IDLE** | abandoned |
+| V.32bis, automode off | IDLE DIALING CALL_PROGRESS **(stalls)** | no result code |
 
 With automode on, V.32bis is **not failing to train -- it is falling back**, and
 the 2400 is V.22bis winning the automode. That is why "force V32B" appeared to
 work: `connect=1/1` with `+MRR: 2400, 2400` is not a V.32bis connection.
 
 With automode off it **never reaches `DIAG_TRAINING` at all**, at 4800, 9600 and
-14400 alike. It abandons at `DIAG_CALL_PROGRESS` and returns to `DIAG_IDLE`.
+14400 alike. It does not abandon either -- an earlier note said it returned to
+`DIAG_IDLE`, which was `grep | tail -3` picking up the two IDLE states from the
+start of the run. It **stalls**: the originator sits in `DIAG_CALL_PROGRESS`,
+the answerer in `DIAG_TRAINING`, neither terminates, and no result code is ever
+emitted.
 
-So the V.32bis problem is in the **pre-training handshake** -- answer-tone
-detection and the V.32 start-up sequence -- not in the equaliser, the
-constellation, or the datapump's signal processing. It is not a level problem
-either: `CHAN_ATTEN_DB` at 6, 12 and 18 dB changes nothing.
+Decoding `CSDIAG_CALL_SETUP_RES` through the `UD_CallSetupInfo_*` table makes
+the gate exact:
+
+```text
+V.22bis  originate  UnknownSignal(4) ... -> DataAns(7) -> TRAINING -> PHYS -> PROT
+V.32bis  originate  UnknownSignal(4) ... -> (nothing more)
+```
+
+**Entry to training is the originator's call-progress detector reporting
+`DataAns(7)`, the data answer tone.** Under V.32bis it never leaves
+`UnknownSignal(4)`.
+
+Both ends do transmit under V.32bis, but far less. Counting blocks with non-zero
+Tx content over an identical run: **V.32bis 4, V.22bis 40**. The answerer emits
+a short burst and stops rather than sustaining an answer tone.
+
+So the failure is in answer-tone generation or detection, ahead of training --
+not the equaliser, the constellation, or the datapump's signal processing, and
+not a level problem either: `CHAN_ATTEN_DB` at 6, 12 and 18 dB changes nothing.
 
 That is where to look next, and it is a different subsystem from everything this
 note has been chasing.
