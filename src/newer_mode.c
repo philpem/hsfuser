@@ -299,6 +299,25 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
                 printf("[newer modem] %s DATA-REPLY\n", role);
                 fflush(stdout);
             }
+            /*
+             * Keep the buffer drainable. out_n only ever grew, so once 2047
+             * bytes of DTE output had accumulated the read length went to zero
+             * and ComCtrl_Read was asked for nothing on every subsequent tick
+             * -- the child stopped draining the modem permanently, and the
+             * engine's DTE output backed up behind it. docs/running-tests.md
+             * warns about exactly this for the legacy harness: a DTE that is
+             * not read "fills the master buffers and stalls the DTE, which
+             * looks exactly like a training failure".
+             *
+             * Compact instead, keeping a short tail so a token split across the
+             * compaction is still matched.
+             */
+            if (out_n > (int)sizeof(out) - 256) {
+                const int keep = 64;
+                memmove(out, out + out_n - keep, (size_t)keep);
+                out_n = keep;
+                out[out_n] = 0;
+            }
         }
         if (answer && payload_seen && !reply_sent) {
             engine_write(h, "HSF-NEWER-REPLY\r\n");
