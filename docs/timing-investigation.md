@@ -847,7 +847,53 @@ then nothing changes for the rest of the run. **SNR, MSE, EQM and both signal
 powers stay 0 throughout, and `TERMINATION_CAUSE` is never set.** The engine
 enters training, never runs its DSP, and never decides it has failed.
 
-### The legacy build does not reach 33600 either, right now
+## V.32 connects (2026-08-24)
+
+`HSF_MS='V32B,1,4800,14400,4800,14400' python3 tools/exchangetest.py`:
+
+```text
++MCR: V32B    +MRR: 14400, 14400   CONNECT 14400   VERIFIED both directions
+```
+
+and plain V.32, and the default automode:
+
+| pinned modulation | carrier | rate | data |
+| --- | --- | --- | --- |
+| `V32B,1,4800,14400,...` | **V32B** | 14400 | VERIFIED both ways |
+| `V32,1,4800,9600,...` | **V32** | 9600 | VERIFIED both ways |
+| default automode | V34 | 33600 | VERIFIED both ways |
+
+The 4800 floors put the fallback above V.22bis, so these are genuine V.32bis and
+V.32 connections and not automode quietly dropping to 2400 -- which is the trap
+every "forced V32B" result on the newer path fell into. Training takes about
+20 s and repeats.
+
+### What was actually wrong
+
+Not the modulation, and nothing this note had been chasing. `61f42c1`, "Use GPL
+ComCtrl headers in newer adapter", changed `src/hwloop.c` -- which **both**
+builds compile -- in two ways for the newer engine and took the legacy path with
+it:
+
+1. **It removed the ring-detector guard.** The 2000 blob drops a ring silently
+   unless `ctx->[0x34c]` is non-NULL (`mod_dev_mgr` 0x506). Delivering rings
+   before that object exists is not harmless: the detector is a timed state
+   machine, and events arriving before construction leave it unable to accept a
+   ring afterwards.
+2. **It changed the default ring quantum from 1 to 3.** That value is the sample
+   count the detector accumulates, and it accepts a ring only when
+   `acc*14 < elapsed_ms < acc*66`. The newer adapter raises one event per
+   3-block (24 ms) cycle; the legacy exchange raises one per cycle. Tripling
+   `acc` against an unchanged cadence put every ring below the floor.
+
+The symptom was the answerer taking **686 rings without ever going off-hook**,
+and a call that never got past training -- which reads exactly like a modulation
+or datapump failure, and is why it was chased as one.
+
+Both are now conditional on which vtable the engine asked for, so the two builds
+no longer share a setting that only suits one of them.
+
+### Superseded: the legacy build does not reach 33600 either, right now
 
 `docs/running-tests.md` documents `tools/exchangetest.py` as reaching
 `+MRR: 33600, 33600`, and `captures/` holds 53 recorded 33600 results from
