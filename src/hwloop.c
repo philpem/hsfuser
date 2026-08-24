@@ -225,6 +225,19 @@ static int HW_NewModemMonitor(void *self, unsigned long code, void *a, void *b)
 static int HW_ModemControl(void *self, unsigned long code, void *a, void *b)
 {
     T("ModemControl code=%lu a=%p b=%p", code, a, b);
+    /*
+     * Report failure for codes the real hardware does not handle, rather than
+     * blanket success.
+     *
+     * hsfpcibasic2129_ dispatches 0x7d3..0x7f5 from a jump table and sends
+     * everything else to hsfpcibasic2255_, whose own range check is
+     * `eax -= 0x7dd; if (eax > 0x1a) return 0`. Code 2002 is 0x7d2, so the
+     * subtraction underflows, the check fails, and the genuine module returns
+     * 0. This adapter returned 1, telling the engine a control operation had
+     * succeeded when the hardware had in fact declined it -- and 2002 is one of
+     * only two ModemControl calls a whole call makes.
+     */
+    if (code == 2002) return 0;
     if (code == 2007 && a) {
         uintptr_t v = (uintptr_t)a;
         for (int i = 0; i < g_ninstances; i++) if (g_instances[i] == self) {

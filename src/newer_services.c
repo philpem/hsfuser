@@ -255,11 +255,30 @@ static const char *diag_lookup(const diag_name_t *tab, unsigned n, unsigned v)
 #define DIAG_LOOKUP(tab, v) diag_lookup((tab), sizeof(tab)/sizeof((tab)[0]), (v))
 static char diag_token;   /* a stable non-NULL handle */
 
+/*
+ * The engine hands us its diagnostics interface so the OS side can drive the
+ * diag block -- diagmgr_ex.h I_DIAG_MGR_TAG, whose first member is
+ * UINT32 GetInterfaceVersion(void). That call takes no arguments and cannot
+ * misuse a wrong layout, so it is the safe way to find out whether the vendored
+ * header describes this build before anything else is called through it.
+ */
+static void *diag_iface;
+
 HANDLE F(OsDiagMgrOpen)(void *sys, void *iface)
 {
-    (void)sys; (void)iface;
+    (void)sys;
     if (!diag_enabled()) return NULL;
-    fprintf(stderr, "[hsf-new:diag] role=%s channel open\n", role_tag());
+    diag_iface = iface;
+    fprintf(stderr, "[hsf-new:diag] role=%s channel open, iface=%p\n",
+            role_tag(), iface);
+    if (iface) {
+        UINT32 (**tab)(void) = (UINT32 (**)(void))iface;
+        if (tab[0]) {
+            UINT32 ver = tab[0]();
+            fprintf(stderr, "[hsf-new:diag] role=%s diag interface version %u "
+                    "(0x%x)\n", role_tag(), ver, ver);
+        }
+    }
     return &diag_token;
 }
 int F(OsDiagMgrClose)(HANDLE h) { (void)h; return COM_STATUS_SUCCESS; }
