@@ -784,3 +784,26 @@ The earlier `x == -21579` test could only ever fire on this tone at this phase,
 so it could not have shown V.21 to be clean. A structural test — 12-tap linear
 predictor, residual binned by `n mod 40` — gives a max/median ratio of **1.9
 (noise)** across the V.21/V.8 region against **33.8** across the tone region.
+
+## The exchange rang before the caller had dialled
+
+Found 2026-08-25 by listening to `captures/latest`, not by measurement — the
+audible order in `originate.wav` was dial tone, a click, the far end's ANSam,
+and only then the DTMF digits.
+
+The cause: the engine emits a **single sample of value 20000** when it goes
+off-hook — an off-hook click. The exchange decided dialling had begun with
+`nonzero(tx)`, which is true for one non-zero sample, so that click latched
+`dialled` and started the ring cadence. The far end then answered roughly
+**1.5 s before the caller sent any digits**.
+
+    before: originator dials 4.86 s, answerer off-hook 3.33 s, ANSam 3.46 s
+    after:  originator dials 4.86 s, answerer off-hook 5.89 s, ANSam 6.02 s
+
+Fixed by requiring two consecutive *voiced* blocks (32 ms) where a voiced block
+has at least `DIAL_MIN_SAMPLES` = 8 non-zero samples. A DTMF digit runs about
+100 ms (six blocks), so the margin against a one-sample click is wide.
+
+This is independent of `HSF_DIAL_QUIET_BLOCKS`, which defaults to 0 and
+therefore disabled the existing `dial_done` gate entirely
+(`l[i].dial_done = l[i].dialled`).

@@ -545,6 +545,7 @@ struct line {
     pid_t pid;
     int audio, ctl, offhook, dialled, connected, data, reply;
     unsigned long quiet;        /* consecutive silent blocks since dialling  */
+    unsigned long dial_run;     /* consecutive voiced blocks, see voiced()   */
     int dial_done;              /* the digits have finished                  */
     double phase[2];
     int16_t last[LINK_BLOCK_SAMPLES];
@@ -553,6 +554,23 @@ struct line {
 static int nonzero(const int16_t *p)
 {
     for (unsigned i = 0; i < LINK_BLOCK_SAMPLES; i++) if (p[i]) return 1;
+    return 0;
+}
+
+/*
+ * Dialling has to be told apart from the engine's off-hook click, which is a
+ * SINGLE sample of value 20000 -- nonzero() cannot do it, and treating that
+ * click as the start of dialling made the exchange ring immediately and the
+ * far end answer roughly 1.5 s BEFORE the caller sent its digits.  A DTMF
+ * digit runs about 100 ms (six blocks), so requiring a decently populated
+ * block separates them with a wide margin.
+ */
+#define DIAL_MIN_SAMPLES 8
+static int voiced(const int16_t *p)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < LINK_BLOCK_SAMPLES; i++)
+        if (p[i] && ++n >= DIAL_MIN_SAMPLES) return 1;
     return 0;
 }
 
@@ -757,7 +775,12 @@ static int newer_exchange(const char *self)
                 goto done;
         for (int i = 0; i < 2; i++) {
             service_ctl(&l[i], i);
-            if (l[i].offhook && nonzero(tx[i])) l[i].dialled = 1;
+            /* Two consecutive voiced blocks (32 ms) -- see voiced(). */
+            if (l[i].offhook && voiced(tx[i])) {
+                if (++l[i].dial_run >= 2) l[i].dialled = 1;
+            } else {
+                l[i].dial_run = 0;
+            }
             if (!dial_quiet) {
                 l[i].dial_done = l[i].dialled;   /* gate disabled */
             } else if (l[i].dialled && !l[i].dial_done) {
