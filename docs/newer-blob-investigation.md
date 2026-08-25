@@ -1738,3 +1738,47 @@ sides walk the whole Phase 2 + Phase 3 sequence twice before stopping.
 Residual corruption is intermittent rather than gone: at gain 1.5 the answerer
 still shows 3918 spikes in the t=38 s window while every other sampled window on
 both sides is clean.
+
+## Round 4 and what the audio shows
+
+Phil's three observations from listening, all confirmed by measurement.
+
+### The modems do hang up
+
+Two `NO CARRIER` results in the run. The AT-level hangup happens exactly as
+expected. Note the engine reports `NO CARRIER` **without ever driving the DAA
+relay**, consistent with the relay finding earlier in this document -- there is
+no hardware on-hook behind the result code.
+
+### The level is about half, and that is inherent to the workaround
+
+Measured against the DTMF dialling on the originator's transmit channel:
+
+| phase | rms | dB rel. DTMF |
+|---|---|---|
+| DTMF dial | 6014 | 0.0 |
+| V.34 Tone B | 9995 | +4.4 |
+| **V.34 probe** | 2506 | **-7.6** |
+| **V.34 late** | 2236 | **-8.6** |
+
+The usable gain ceiling is ~1.5 (native `sqrt(10)` = 3.1623 overflows, and 2.0
+regresses to `AnsABar`), which is **-6.5 dB below native**. So clamping the gain
+costs about half the level by construction. **This is a workaround, not a fix**:
+the real defect is that the crest wraps instead of saturating, and the only
+lever we have is to back the whole V.34 output away from full scale.
+
+### Four training attempts, all dying in the same place
+
+`AnsA` entries: 5 on the answerer, 4 on the originator; `TxReTrainWait75ms`: 4
+and 3 respectively; then `DEMY`. Every attempt walks the **complete** Phase 2
+and Phase 3 sequence and stops at the same state:
+
+    AnsA -> AnsABar -> AnsABarCount40 -> AnsSecondA -> AnsL1 -> AnsL2
+     -> AnsThirdA -> AnsSecondABar -> AnsWaitPR -> ANS_L1PROBING
+     -> ANS_L2PROBING -> ANS_INFO1C -> AnsFourthA -> ANS_INIT_FOR_PH_3
+     -> Tx_Info1 -> ANS_WAIT_FOR_INFO1A -> AnsWait70ms -> Tx_MD
+     -> ANS_ABSTRACTSTATE -> TxReTrainWait75ms -> (retry)
+
+**`Tx_MD` -- modulation determination -- is the consistent failure point**, and
+it is invariant across gains 0.31623, 1.0, 1.5 and block counts 12000-45000. So
+the remaining blocker is neither level nor time.
