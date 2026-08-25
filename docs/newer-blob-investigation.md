@@ -1493,3 +1493,34 @@ scaling being linear: at some reduced level the corruption disappears entirely
 (100 % clean samples at both 0.5 and 0.25) and the state machines progress
 further than they ever do as shipped. The level is still implicated; the
 quantitative relationship is not yet established.
+
+### The gain field is not the lever, but the doubling is quantified
+
+`HSF_TXGAIN` sets `CTxV34+0x2e34` absolutely, and the write **persists** --
+readback confirms the new value, and the following transition reads it back
+unchanged:
+
+    [hsf-new:gain] role=originate wrote 1.5000 readback 1.5000 (was 3.1623)
+    [hsf-new:gain] role=originate wrote 1.5000 readback 1.5000 (was 1.5000)
+
+Yet the emitted Tone B is **byte-identical** at 3.1623, 2.5, 2.0 and 1.5
+(amplitude 13872.6, peak 21578, 92.5 % clean). **So `+0x2e34` is not the gain
+that reaches the emitted tone**, and the earlier identification of it as "the
+transmit gain" is withdrawn -- as is the `HSF_TXGAIN`/`HSF_TXGAIN_SCALE` lever,
+which is inert.
+
+The arithmetic nevertheless pins the doubling:
+
+    emitted Tone B (robust fit)  = 13872.6
+    16-tap filter gain @ 1200 Hz = 0.4178
+    => pre-filter signal         = 33203      (INT16_MAX = 32767)
+    designed tone amplitude      = 5181.1
+    => effective gain            = 6.4085
+    gain field CTxV34+0x2e34     = 3.1623 = sqrt(10)
+    ratio                        = 2.03
+
+The signal reaching the int16 conversion is **~33203, just over full scale**,
+and the effective gain is **almost exactly twice** the sqrt(10) in the gain
+field. So the doubling is real and measured -- but it is applied somewhere other
+than the `fmul [esi+0x2e34]` in `hsfengine4699_`, since overwriting that field
+changes nothing.

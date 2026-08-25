@@ -216,9 +216,13 @@ char *F(OsStrnCpy)(char *d, char *s, size_t n)
              */
             const char *sc = getenv("HSF_TXGAIN");
             if (sc && *sc && gain != 0.0f) {
-                float ng = (float)atof(sc);
+                float ng = (float)atof(sc), back = 0.0f;
                 memcpy((unsigned char *)base + 0x2e34, &ng, sizeof ng);
-                gain = ng;
+                memcpy(&back, base + 0x2e34, sizeof back);
+                fprintf(stderr, "[hsf-new:gain] role=%s wrote %.4f readback %.4f "
+                        "(was %.4f)\n", role_tag(), (double)ng, (double)back,
+                        (double)gain);
+                gain = back;
             }
         }
         fprintf(stderr, "[hsf-new:state] role=%s #%lu %-18s "
