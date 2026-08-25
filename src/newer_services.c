@@ -214,6 +214,18 @@ char *F(OsStrnCpy)(char *d, char *s, size_t n)
              * version multiplied it, which compounded across transitions and
              * made the results uninterpretable -- do not reintroduce that.
              */
+            /*
+             * HSF_TONE_AMP sets the active gentone's amplitude field
+             * (CGentone+0x14, i.e. CTxV34+0x2e18), which GenToneReal provably
+             * multiplies by.  If the emitted tone tracks this, the path is
+             * live and its total gain can be measured end to end.
+             */
+            const char *ta = getenv("HSF_TONE_AMP");
+            if (ta && *ta && amp != 0.0f) {
+                float na = (float)atof(ta);
+                memcpy((unsigned char *)base + 0x2e04 + 0x14, &na, sizeof na);
+                amp = na;
+            }
             const char *sc = getenv("HSF_TXGAIN");
             if (sc && *sc && gain != 0.0f) {
                 float ng = (float)atof(sc), back = 0.0f;

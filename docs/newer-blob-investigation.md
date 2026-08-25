@@ -1524,3 +1524,45 @@ and the effective gain is **almost exactly twice** the sqrt(10) in the gain
 field. So the doubling is real and measured -- but it is applied somewhere other
 than the `fmul [esi+0x2e34]` in `hsfengine4699_`, since overwriting that field
 changes nothing.
+
+## The CTxV34 tone path is eliminated as the source of the level
+
+Two independent in-place writes, both verified to persist, both with **zero**
+effect on the emitted signal:
+
+| lever | field | values tried | emitted Tone B |
+|---|---|---|---|
+| `HSF_TXGAIN` | `CTxV34+0x2e34` (the `fmul` in `hsfengine4699_`) | 3.1623, 2.5, 2.0, 1.5 | 13872.6 every time |
+| `HSF_TONE_AMP` | `CGentone+0x14` = `CTxV34+0x2e18` (the `fmul [ebx+0x14]` in `GenToneReal`) | 5181.1, 2590.5, 1295.3 | 13872.6 every time |
+
+Peak 21578 and 92.5 % clean samples in **all seven runs**, byte-identical.
+
+The object is definitely the right one: `GotoState` passes `d = this+0xa18`
+(`.text+0x90a64: add ecx,0xa18`), and reading back through that base gives
+exactly the expected layout -- `+0x2e34` = 3.1623, `+0x2e04+0x4` decodes to
+1200.0 Hz, `+0x2e18` = 5181.1, `+0x2e4c` = the role flag. The writes read back
+correctly and survive to the following transition.
+
+**So the emitted 1200 Hz tone is not produced through the CTxV34 gentone path
+at all**, and neither the gentone amplitude nor the `hsfengine4699_` gain is the
+"excessive transmit gain". The whole chain
+`GenToneReal -> SM_CallB -> hsfengine4699_ scale loop` is eliminated as the
+source of the level, and with it the arithmetic built on it -- the "designed
+5181.1", the "amp x gain = 16384 = 2^14", and the "effective gain 6.4 = 2 x
+sqrt(10)" -- which described a path the signal does not take.
+
+### What is still solid
+
+The *symptom* is unchanged and independently measured: the caller emits a clean
+1200 Hz tone of amplitude ~13872.6 carrying a 15-sample burst every 40 samples,
+7.5 % of samples corrupted, longest clean run 35 against a far-end detector that
+needs 160 consecutive. That is what stops V.34, and it does not depend on any of
+the withdrawn arithmetic.
+
+### Where to look next
+
+Since the state machine announces `CallB` while the audio does not respond to
+`CallB`'s generator, the next step is to find what else writes the transmit
+buffer -- a second CTxV34-family instance (`hsfengine4791_` @ `0x8f720` is a
+field-by-field clone, so a template/working-copy split is plausible), or a
+separate emission path that bypasses the Phase 2 state generators entirely.
