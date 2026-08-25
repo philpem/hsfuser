@@ -1782,3 +1782,36 @@ and Phase 3 sequence and stops at the same state:
 **`Tx_MD` -- modulation determination -- is the consistent failure point**, and
 it is invariant across gains 0.31623, 1.0, 1.5 and block counts 12000-45000. So
 the remaining blocker is neither level nor time.
+
+## The OEM connection is physical-layer only -- no LAPM
+
+Reading the DTE dialogue properly (the logs use CR line endings, so `grep` with
+`$` anchors silently misses content -- use `tr '\r' '\n'` first):
+
+    +MCR: V34
+    +MRR: 33600, 33600
+    +ER: NONE
+    +DR: NONE
+    CONNECT 33600
+    [newer modem] answer CONNECT
+    <binary garbage>
+    NO CARRIER
+    NO CARRIER
+
+Against the legacy pair that reaches the same rate:
+
+| | `+ER` | `+DR` | CONNECT |
+|---|---|---|---|
+| legacy (works) | **LAPM** | **V.42B** | **both sides** |
+| OEM | **NONE** | **NONE** | answerer only |
+
+So the OEM link negotiates **no error correction and no compression**, where
+legacy gets LAPM and V.42bis on both ends. That is consistent with the rest of
+the picture: the answerer completes the modulation, reports `CONNECT 33600`,
+receives garbage because the far end is not in data mode, and drops to
+`NO CARRIER`. V.42 requires both ends, so a one-sided physical connect cannot
+produce it.
+
+This makes the remaining defect sharper: it is not that the modem fails to
+train -- it demonstrably reaches V.34 at 33600 -- but that only one end
+completes, so nothing above the physical layer can come up.
