@@ -353,7 +353,7 @@ static int HW_Wakeup(void *self)
 }
 
 static int HW_SetExternalSpeaker(void *self, int on)
-{ (void)self; (void)on; return 1; }
+{ (void)self; T("SetExternalSpeaker %d", on); return 1; }
 
 /*
  * DAA_RELAY_CODE, decoded from DevMgr_Control(dev,10,code) which computes
@@ -464,7 +464,8 @@ static int hw_new_slot(int slot, void *self, uintptr_t a1, uintptr_t a2)
 }
 #define NEWSLOT(n) static int HW_Slot##n(void *self, uintptr_t a1, uintptr_t a2) \
     { return hw_new_slot(n, self, a1, a2); }
-NEWSLOT(12) NEWSLOT(13) NEWSLOT(27) NEWSLOT(28)
+NEWSLOT(12) NEWSLOT(13) NEWSLOT(18) NEWSLOT(19) NEWSLOT(20)
+NEWSLOT(21) NEWSLOT(22) NEWSLOT(23) NEWSLOT(27) NEWSLOT(28)
 NEWSLOT(32) NEWSLOT(33) NEWSLOT(34) NEWSLOT(35) NEWSLOT(36)
 NEWSLOT(37) NEWSLOT(38) NEWSLOT(39) NEWSLOT(40)
 
@@ -485,14 +486,34 @@ static void *NewExportFunctions[41] = {
     (void *)HW_Slot13,                  /* 13: newer hardware operation */
     (void *)HW_Sleep,                   /* 14 */
     (void *)HW_Wakeup,                  /* 15 */
-    (void *)HW_SetExternalSpeaker,      /* 16 */
-    (void *)HW_SetDAARelay,             /* 17 */
-    (void *)HW_GetDAARelay,             /* 18 */
-    (void *)HW_SetD3,                   /* 19 */
-    (void *)HW_SetACPIState,            /* 20 */
-    (void *)HW_ArmWakeOnRing,           /* 21 */
-    (void *)HW_BufferSwitch,            /* 22 */
-    (void *)HW_Mute,                    /* 23 */
+    /*
+     * Slot 16 is SetDAARelay, not SetExternalSpeaker.  Proven at runtime:
+     * breakpoints on the two `call *0x40(%eax)` sites in DevMgr_Control
+     * (hsfengine644_) show the engine calling this slot with code=5
+     * (ONHOOK_PHONETOLINE_NOCALLID) at device open and code=3
+     * (OFFHOOK_PHONEOFFLINE) on ATDT -- the same shape as the legacy engine.
+     * Statically: slot 16's thunk resolves to vtable+0x5c = hsfpcibasic2121_,
+     * which is unmistakably SetDAARelay (3 args, code==0 stores at this+0x2b4,
+     * DaaType check at +0x68, GPIO regs 0x24/0x28).  Slot 17 is vtable+0x60 =
+     * GetDAARelay.
+     *
+     * The old naming put SetDAARelay at 17 by analogy with the 24-slot table,
+     * so every relay call landed on SetExternalSpeaker -- which was also the
+     * only entry here without a trace, so it vanished silently and produced
+     * the long-held and wrong belief that this engine never drives the relay.
+     *
+     * Slots 18-23 were derived from the same bad analogy.  Rather than shift
+     * them by one on another guess, they are generic traced slots until each
+     * is verified individually; none of them is load-bearing here.
+     */
+    (void *)HW_SetDAARelay,             /* 16: VERIFIED */
+    (void *)HW_GetDAARelay,             /* 17: VERIFIED */
+    (void *)HW_Slot18,                  /* 18: unverified */
+    (void *)HW_Slot19,                  /* 19: unverified */
+    (void *)HW_Slot20,                  /* 20: unverified */
+    (void *)HW_Slot21,                  /* 21: unverified, maybe BufferSwitch */
+    (void *)HW_Slot22,                  /* 22: unverified */
+    (void *)HW_Slot23,                  /* 23: unverified */
     /*
      * 24 and 25 are swapped relative to the 24-slot table.
      *

@@ -1899,3 +1899,63 @@ of it -- four times -- before giving up with `NO CARRIER`.
 (`ANS_WAIT2`, `ANS_INFO1C`, `ANS_ABSTRACTSTATE`, ...) was reading gain, role and
 gentone from unrelated memory. Those columns were meaningless on RX lines. The
 hook now validates the role flag before trusting the base.
+
+# CORRECTION: the newer engine DOES drive the DAA relay
+
+2026-08-25. The long-held finding that "the newer engine never drives the DAA
+relay" was **an artefact of our own hardware table**, not a property of the
+engine.
+
+## The bug
+
+The engine calls hardware-table **slot 16** for relay operations. Our
+`NewExportFunctions` had `HW_SetExternalSpeaker` there --
+`{ (void)self; (void)on; return 1; }` -- which was **the only entry in the
+41-slot table without a `T()` trace**. Every relay call landed on it and
+vanished silently. `HW_SetDAARelay` sat at slot 17, where the engine expects
+`GetDAARelay`, which it never calls.
+
+Proven at runtime with gdb (`set follow-fork-mode child`, because the modems are
+forked children -- which is why earlier breakpoint attempts caught nothing):
+breakpoints on the two `call *0x40(%eax)` sites in `DevMgr_Control`
+(`hsfengine644_`) show
+
+    code=5 (ONHOOK_PHONETOLINE_NOCALLID) at device open
+    code=3 (OFFHOOK_PHONEOFFLINE)        on ATDT
+
+the same `SetDAARelay(hw,0,relays[0])` then `SetDAARelay(hw,code,...)` shape the
+legacy engine uses. Statically, slot 16's thunk resolves to `vtable+0x5c` =
+`hsfpcibasic2121_`, unmistakably `SetDAARelay` (3 args, `code==0` stores at
+`this+0x2b4`, DaaType check at `+0x68`, GPIO regs `0x24`/`0x28`). Slot 17 is
+`vtable+0x60` = `GetDAARelay`.
+
+**After the fix, the relay calls appear immediately** -- 14 per run, including
+`code=3 [OFF-HOOK]` at dial.
+
+## What this retracts
+
+Everything in this document derived from "the engine never drives the relay" is
+wrong, including the reasoning that the DAA/country configuration surface must
+be gating it. `CFGMGR_RELAYS`, `OEM_DAATYPE`, `OEM_HWDATA` and
+`SMARTDAA_PARAMS` are **clear negatives** for this symptom -- the relay never
+needed them. The earlier claim that slot 17 resolves to an adjustor thunk was
+also wrong: it assumed sequential vtable entries instead of reading the thunk
+bodies.
+
+## Remaining slot uncertainty
+
+Slots 18-23 came from the same bad analogy and are now **generic traced slots**
+rather than renamed on another guess. Measured: the engine **never calls any of
+them**, so nothing is lost. Two cautions recorded for later:
+
+- Slot 21 may be `BufferSwitch` (its target takes a 16-bit argument, the
+  signature of `BufferSwitch(this, short)`); `hwloop.c` had it at 22. One cue,
+  not proof.
+- **`HW_Wakeup`'s ring-cursor reset has never fired for the newer engine.** It
+  sits at slot 15 and no engine call site uses that slot. Its comment says the
+  reset exists to stay in sync with `SignalMgrReset` at call setup -- that sync
+  has never happened here.
+
+Fixing the relay does **not** change the outcome: still `connect=0/1` with the
+data-mode retrain. It is a correctness fix and the removal of a false belief,
+not a fix for the remaining defect.
