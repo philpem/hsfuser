@@ -1424,3 +1424,44 @@ spike instead of a flattened peak.
 The state driver itself is clean: `ebx` is reset to the current output index at
 the top of each outer iteration (`0x90965`), so only newly written samples are
 scaled and there is no double-application of the gain.
+
+## The doubling, and the off-by-one at full scale
+
+Confirmed by the gain-scaling experiment plus the state traces.
+
+The design puts Tone B at `amp x gain = 5181.1 x 3.1623 = 16384` -- exactly
+2^14, half scale. The signal is then **doubled** somewhere downstream, giving
+**32768 -- exactly one count above `INT16_MAX`**. Because the float-to-int
+conversion on this path does **not saturate** (`hsfengine2509_` does
+`fistp QWORD`, caller takes the low 16 bits), 32768 wraps to **-32768**, and the
+16-tap TX filter smears that single wrapped sample into the 15-sample burst.
+
+The arithmetic is confirmed by which scales work:
+
+| scale | product | doubled | result |
+|---|---|---|---|
+| 1.0 (shipped) | 16384 | **32768** | **overflows by exactly 1** |
+| 0.9 | 14746 | 29492 | clean |
+| 0.5 | 8192 | 16384 | clean, but too quiet to detect |
+
+So the transmit path targets **exactly full scale** and lands one count over.
+
+### The handshake progresses once the overflow is gone
+
+State traces with the gain scaled to 0.9 -- both sides advance far beyond the
+shipped behaviour:
+
+    ANSWER    (shipped): AnsA -> ANS_WAIT1 -> ANS_BDETECT1 -> Tx_Info0 -> restart
+    ANSWER    (0.9x):    AnsA -> ANS_WAIT1 -> AnsABar -> ANS_WAIT2 -> ANS_B_BBARDETECT1
+    ORIGINATE (0.9x):    CallB -> CALL_A_AbarDetect1 -> CALL_WAIT1 -> CallBCount40
+                          -> CallBBAR -> CallWaitAAbar -> CALL_Abar_ADetect1
+
+The caller now detects **A -> Abar**, counts the specified 40 ms, emits
+**B -> Bbar**, and waits for **Abar -> A** -- the exact ITU-T V.34 section
+11.2.2.2 sequence, which never happened at the shipped level. The answerer
+correspondingly reaches `AnsABar` and waits on the caller's B reversal.
+
+At 0.5x the caller stalls after five states: the tone is clean but too quiet for
+the far end's detector. **The usable window is narrow and sits just below the
+shipped level**, which is consistent with a design that intends to run at full
+scale and is defeated by a one-count overshoot.
