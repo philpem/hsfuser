@@ -1674,3 +1674,35 @@ entry wrongly doubted.)
 needs considerably longer. Any conclusion about whether the call "never
 completes" drawn from a 33 s capture is unsafe -- it may simply have been cut
 off mid-retrain.
+
+# THE OEM ENGINE REACHES CONNECT 33600
+
+2026-08-25. First V.34 connection from the newer blob in this harness.
+
+    CONNECT 33600
+    +MRR: 33600, 33600
+    [newer exchange] line 1 CONNECT
+    [newer modem] answer CONNECT
+    [newer exchange] blocks=18000 connect=0/1 data=0/0 reply=0/0
+
+Capture: `captures/20260825-123720-oem-minus10dB-long`, 143.6 s.
+
+Two things were needed, and Phil identified both from listening to the audio:
+
+1. **A sane transmit level.** `HSF_TXGAIN=0.31623` (-10 dB) instead of the
+   engine's `sqrt(10)` (+10 dB). At the shipped gain the Tone B crest wraps and
+   the far end's tone detector can never confirm it, so Phase 2 never starts.
+2. **A long enough capture.** The default `NEWER_BLOCKS=4193` is **33.5 s**, and
+   this negotiation goes through **7 `TxReTrainWait75ms` cycles** before
+   succeeding. Every previous "it never connects" conclusion was drawn from a
+   capture that stopped mid-retrain.
+
+**Status: `connect=0/1`.** The answerer reports `CONNECT 33600`; the originator
+has not yet, and no data was exchanged (`data=0/0 reply=0/0`). So this is a
+one-sided V.34 connection at the target rate, not a completed bidirectional
+session -- but the rate ceiling that defined this whole investigation is gone.
+
+`HSF_TXGAIN` remains a **diagnostic**: it writes the engine's gain field from
+outside and reaches only the V.34 path, leaving a ~17 dB step against the
+untouched DTMF and V.8 stages. A real fix must set the transmit level
+consistently across every transmit path.
