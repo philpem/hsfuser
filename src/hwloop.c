@@ -377,6 +377,27 @@ static int HW_SetDAARelay(void *self, int code, unsigned long arg)
         h->daa_relay = (unsigned)code;
         if (code == DAA_RELAY_OFFHOOK)      h->offhook = 1;
         else if (code == DAA_RELAY_ONHOOK)  h->offhook = 0;
+        /*
+         * The newer engine NEVER calls slot 15 (HW_Wakeup), so the ring-cursor
+         * reset that exists to stay in sync with SignalMgrReset at call setup
+         * has never fired for it -- exactly the free-running desynchronisation
+         * HW_Wakeup's comment warns about.  Going off-hook is the call-setup
+         * marker, so do it here.  Training is self-synchronising and tolerates
+         * a cursor offset; data mode does not.
+         * TESTED AND REJECTED: applying it makes things strictly worse --
+         * connect drops to 0/0 and Tx_Data is never reached at all, against
+         * 0/1 with six Tx_Data entries when disabled.  So either the engine
+         * does not want the cursor reset here, or off-hook is the wrong
+         * moment.  Left in place, DISABLED by default, as a documented
+         * negative; HSF_OFFHOOK_RESET=1 re-enables it.
+         */
+        if (code == DAA_RELAY_OFFHOOK) {
+            const char *v = getenv("HSF_OFFHOOK_RESET");
+            if (v && atoi(v)) {
+                h->cursor = 0;
+                T("  (ring cursor reset at off-hook)");
+            }
+        }
     }
     T("SetDAARelay code=%d arg=%lu%s", code, arg,
       code == DAA_RELAY_OFFHOOK ? "  [OFF-HOOK]" :

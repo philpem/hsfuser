@@ -331,6 +331,15 @@ static const char *tx_state_name(unsigned idx)
     }
 }
 
+/* 1 once the TX state machine is actually in data mode (Tx_Data, 0x2d). */
+int newer_in_data_mode(void)
+{
+    unsigned idx = 0;
+    if (!newer_tx_obj) return 0;
+    memcpy(&idx, newer_tx_obj + 0xa14, sizeof idx);
+    return idx == 0x2d;
+}
+
 void newer_state_poll(void)
 {
     static unsigned last = 0xffffffff;
@@ -343,8 +352,15 @@ void newer_state_poll(void)
     memcpy(&lim,  newer_tx_obj + 0x2d88, sizeof lim);
     memcpy(&cont, newer_tx_obj + 0xa4c, sizeof cont);
     const char *nm = tx_state_name(idx);
-    fprintf(stderr, "[hsf-new:txstate] role=%s idx=0x%02x %-22s "
-            "cnt=%u lim=%u cont=0x%02x\n", role_tag(), idx,
+    static struct timespec t0, tprev;
+    struct timespec tn;
+    clock_gettime(CLOCK_MONOTONIC, &tn);
+    if (t0.tv_sec == 0) { t0 = tn; tprev = tn; }
+    double tsec = (tn.tv_sec - t0.tv_sec) + (tn.tv_nsec - t0.tv_nsec) / 1e9;
+    double dwell = (tn.tv_sec - tprev.tv_sec) + (tn.tv_nsec - tprev.tv_nsec) / 1e9;
+    tprev = tn;
+    fprintf(stderr, "[hsf-new:txstate] t=%8.3f dwell=%7.3f role=%s idx=0x%02x %-22s "
+            "cnt=%u lim=%u cont=0x%02x\n", tsec, dwell, role_tag(), idx,
             nm ? nm : "(sample-rate state)", cnt, lim, cont);
 }
 

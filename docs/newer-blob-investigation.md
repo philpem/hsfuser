@@ -1959,3 +1959,49 @@ them**, so nothing is lost. Two cautions recorded for later:
 Fixing the relay does **not** change the outcome: still `connect=0/1` with the
 data-mode retrain. It is a correctness fix and the removal of a false belief,
 not a fix for the remaining defect.
+
+## Why they retrain after data mode: what is established, and two rejected causes
+
+Data mode is entered and held for a **measured 1.048 s** (originate) / 1.190 s
+(answer), reproducibly, then both retrain:
+
+    originate Tx_Data  t=11.841 -> TxReTrainWait75ms t=12.888   (1.048 s)
+    answer    Tx_Data  t=12.412 -> TxReTrainWait75ms t=13.602   (1.190 s)
+    originate Tx_Data  t=24.364 -> TxReTrainWait75ms t=25.411   (1.048 s)
+    answer    Tx_Data  t=24.935 -> TxReTrainWait75ms t=26.125   (1.190 s)
+
+Identical to the millisecond across attempts, so it is a deterministic timeout,
+not a quality-dependent decision.
+
+### The DTE never learns the call connected
+
+The originator reaches `Tx_Data` internally but **never reports `CONNECT` to its
+DTE**; only the answerer does. Writing DTE data while in data mode
+(`HSF_FORCE_DATA`, gated on the engine actually being in `Tx_Data`) causes an
+**immediate `NO CARRIER` on both ends** rather than a retrain -- because from the
+AT layer's point of view the modem is still in command mode, so the payload is
+parsed as a bad AT command and aborts the call. That is a clear signal the
+AT/DTE layer is not being told the datapump connected.
+
+### Rejected: the ring-cursor reset at call setup
+
+`HW_Wakeup` (slot 15) resets the ring cursor and its comment warns that without
+it "we desynchronise from the engine at exactly the moment a call starts". The
+newer engine **never calls slot 15**, so that reset has never fired -- an
+attractive explanation, since training is self-synchronising and tolerant of a
+cursor offset while data mode is not. Applying the reset at the off-hook relay
+call (the natural call-setup marker) makes things **strictly worse**:
+
+| `HSF_OFFHOOK_RESET` | connect | `Tx_Data` entries | retrains |
+|---|---|---|---|
+| 1 (applied) | **0/0** | **0** | 0 |
+| 0 (default) | 0/1 | 6 | 14 |
+
+With the reset the engine never reaches data mode at all. **Rejected**, left in
+place disabled as a documented negative.
+
+### Rejected: giving the DTE traffic to carry
+
+Sending a payload at a fixed block count disrupts training outright
+(`connect=0/0`, no `Tx_Data`); sending it gated on real data mode disconnects
+both ends immediately, as above. Neither keeps the modems in data mode.

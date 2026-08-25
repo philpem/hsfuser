@@ -61,6 +61,7 @@ extern void newer_time_advance(UINT32 samples);
 extern void newer_diag_setup(void);
 extern void newer_diag_poll(void);
 extern void newer_state_poll(void);
+extern int newer_in_data_mode(void);
 extern int newer_modem_ready(void);
 
 /* The synthetic DAA has no relay, so the harness forces the hook state. That
@@ -394,9 +395,27 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
                 engine_write(h, cmd);
             }
         }
-        if (!answer && connected && !payload_sent && blocks > 1500) {
-            engine_write(h, "HSF-NEWER-DATA\r\n");
-            payload_sent = 1;
+        /*
+         * The originator reaches data mode internally (Tx_Data) but never
+         * reports CONNECT to its DTE, so gating the payload on `connected`
+         * means no DTE data ever reaches the modem while it is in data mode --
+         * and both ends retrain out of data mode about a second after entering
+         * it.  HSF_FORCE_DATA drops the `connected` gate and lets BOTH sides
+         * send, to test whether having traffic to carry keeps them there.
+         */
+        {
+            const char *fd = getenv("HSF_FORCE_DATA");
+            int force = fd && atoi(fd);
+            /* Gate on the engine actually being in Tx_Data rather than on a
+             * block count: writing to the DTE while the modem is still in
+             * command or training mode disrupts it (connect drops to 0/0). */
+            int may = force ? newer_in_data_mode()
+                            : (!answer && connected && blocks > 1500);
+            if (may && !payload_sent) {
+                engine_write(h, answer ? "HSF-NEWER-ANSW\r\n"
+                                       : "HSF-NEWER-DATA\r\n");
+                payload_sent = 1;
+            }
         }
         blocks++;
     }
