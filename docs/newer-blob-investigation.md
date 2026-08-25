@@ -1279,3 +1279,75 @@ populate after training completes.
 
 So the 2.6x is real, measured against the blob's own design constant, and not
 reachable through any configuration surface found so far.
+
+# THE MECHANISM: an over-large transmit gain in the TX state driver
+
+Found 2026-08-25. This is the specific instruction and field.
+
+## The gain, and where it is applied
+
+The V.34 TX state driver `hsfengine4699_` (`.text+0x90950`) runs the current
+state -- which writes raw samples into the output buffer -- and then **rescales
+every sample it just wrote**:
+
+    9096d:  call  DWORD PTR [eax+0xc]      ; run TX state, writes samples
+    90980:  fild  WORD PTR [edi+ebx*2]     ; reload sample
+    90983:  fmul  DWORD PTR [esi+0x2e34]   ; * TRANSMIT GAIN
+    9098f:  call  <float -> int>
+    90997:  mov   WORD PTR [edi+ebx*2],ax  ; store back
+    9099b:  inc   ebx                      ; ... for every sample
+
+So `CTxV34+0x2e34` is a blanket transmit gain over everything Phase 2 and Phase 3
+emit -- tones, probes and INFO alike.
+
+## Where the gain comes from
+
+`CTxV34::Init` sources it from a second object:
+
+    91d17:  mov  eax,[esi+0x8b8]
+    91d20:  mov  eax,[eax+0xb4]
+    91d26:  mov  [esi+0x2e34],eax     ; gain = *(*(this+0x8b8) + 0xb4)
+
+## The measurement
+
+Everything upstream is verified correct, so the gain can be read off the wire.
+The caller's Tone B is designed at **5181.1** (`CTxV34::Init` pushes
+`0x45a1e8cd` with `0x44960000` = 1200.0 Hz at `.text+0x91f30`), `CGentone::Init`
+stores that amplitude **unchanged** at `CGentone+0x14` (`mov [ebx+0x14],eax`),
+`GenToneReal` multiplies by exactly that field (`fmul [ebx+0x14]`) after a
+correctly-scaled Taylor interpolation (`0x30c90fdb` = 1.4629e-9 = 2*pi/2^32,
+verified), and `SM_CallB` stores the result with no scaling of its own.
+
+| | emitted Tone B | designed | implied gain |
+|---|---|---|---|
+| **OEM** | ~14050 | 5181.1 | **2.712** |
+| **legacy (reaches CONNECT 33600)** | ~4040 | 5181.1 | **0.780** |
+
+**The OEM build's transmit gain is 3.48x the legacy build's**, and it is the
+only stage between a verified-correct generator and the wire.
+
+## The complete chain
+
+1. Transmit gain `CTxV34+0x2e34` is **2.712** where legacy uses **0.780**.
+2. `hsfengine4699_` applies it to every emitted sample, driving Tone B from its
+   designed 5181 to ~14050 and putting the pre-filter signal at full-scale Q15.
+3. The positive crest overflows int16 -- wants +32768, `INT16_MAX` is 32767 --
+   and stores as `0x8000`. The negative crest at -32768 is representable, so
+   exactly one crest per period is hit.
+4. The 16-tap TX filter `hsfengine1982_` (`.data+0xd1e0`) smears that single bad
+   sample into a **15-sample burst** of -2x its taps.
+5. 1200 Hz at 16 kHz repeats every **40 samples**, so this recurs every 40:
+   measured **7.50 % of samples corrupted, longest clean run 35**.
+6. The far end's tone detector `hsfengine4449_` needs **160 consecutive hits and
+   resets on any miss**. 35 < 160, so **Tone B can never be confirmed**.
+7. The answerer never leaves `AnsA`, restarts Phase 2, and cycles
+   `ANS_BDETECT1 <-> ANS_WAIT1`; the caller stays in `SM_CallB` forever.
+8. **No Phase 2 state has a timeout**, so `TERMINATION_CAUSE` stays 0 and both
+   modems transmit indefinitely. V.34 can never train, and the only "connects"
+   ever seen were a steady tone mistaken for a 2400 bps carrier.
+
+## What is left to fix it
+
+Identify what populates `*(CTxV34+0x8b8) + 0xb4`. It is not the country
+transmit level (`CFGMGR_TXLEVELS`, never requested), not S91 (`ERROR`), and not
+monitor code 2013 (`HSF_GAIN_IDX` swept 0..4, bit-identical output).
