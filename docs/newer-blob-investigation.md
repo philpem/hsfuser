@@ -1566,3 +1566,62 @@ Since the state machine announces `CallB` while the audio does not respond to
 buffer -- a second CTxV34-family instance (`hsfengine4791_` @ `0x8f720` is a
 field-by-field clone, so a template/working-copy split is plausible), or a
 separate emission path that bypasses the Phase 2 state generators entirely.
+
+## THE CAUSE: the transmit gain is +10 dB where it should be -10 dB
+
+Established 2026-08-25, and proved causal by pass rate rather than a single run.
+
+### The gain field is the lever -- deterministically
+
+An earlier entry withdrew this on the strength of audio measurements that could
+not distinguish the two outcomes. That withdrawal was wrong. Counting how deep
+the answerer's state machine gets, four runs per arm:
+
+| `HSF_TXGAIN` | reached `AnsL1` |
+|---|---|
+| default (3.1623) | **0 / 4** |
+| 1.5 | **4 / 4** |
+
+Deterministic in both directions. The audio comparison failed because the
+captures are **bimodal** -- seven runs produced only two distinct files, and the
+steady-state windows sampled at t=13-17 s are identical in both modes -- so
+identical rms/peak figures did not mean identical runs.
+
+At 1.5 the answerer completes the whole Phase 2 sequence, states never reached
+as shipped:
+
+    AnsABarCount40 -> AnsSecondA -> AnsL1 -> AnsL2 -> ANS_BDETECT2
+    -> ANS_WAIT4 -> AnsThirdA -> AnsSecondABar -> AnsWaitPR -> ANS_WAIT5
+
+### Why the value is wrong
+
+The gain is **3.1622777 = sqrt(10) = 10^(+10/20)**, i.e. **+10 dB**. The
+constant `0x404a62c2` appears as an immediate six times in the blob, alongside
+`0x40c00000` (6.0) and `0x41400000` (12.0) -- plainly dB values feeding a
+dB-to-linear conversion.
+
+A modem transmit level is conventionally expressed in **-dBm**. The correct
+linear gain for a 10 dB level is `10^(-10/20) = 0.31623`, and
+`0x3ea1e89b` is that value. **The engine is applying +10 dB where -10 dB is
+intended: a sign inversion on the level, a factor of 10 (20 dB) too hot.**
+
+That is what puts the signal past full scale, and because the float-to-int
+conversion on this path does not saturate (`hsfengine2509_` does `fistp QWORD`
+and the caller keeps the low 16 bits), the crest **wraps** instead of clipping,
+producing the 15-sample burst every 40 samples that defeats the far end's
+160-consecutive-sample tone detector.
+
+### The chain, end to end
+
+1. Transmit gain = `sqrt(10)` (+10 dB) instead of `1/sqrt(10)` (-10 dB).
+2. The V.34 Phase 2 tone therefore exceeds full scale.
+3. The non-saturating conversion wraps the positive crest to `0x8000`.
+4. The 16-tap TX filter smears it into a 15-sample burst.
+5. 1200 Hz at 16 kHz repeats every 40 samples, so the burst recurs every 40:
+   7.5 % of samples corrupted, longest clean run **35**.
+6. The far end's detector needs **160 consecutive** clean samples and resets on
+   any miss, so Tone B is never confirmed.
+7. The answerer never leaves `AnsA`, restarts Phase 2 and cycles; the caller
+   stays in `SM_CallB`. With no Phase 2 timeouts, both transmit forever.
+8. V.34 never trains, and the only "connects" were a steady tone mistaken for a
+   2400 bps carrier.
