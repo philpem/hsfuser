@@ -1090,3 +1090,34 @@ does not suffer the degenerate-threshold problem):
 | HEAD | 1.63 | **7.56** | 4x grid |
 | earlier seqfix capture | 1.63 | 7.56 | identical, deterministic |
 | legacy (reached 33600) | **1.09** | 0.60 | correct grid |
+
+### The reported sample count does not drive the probe frequency either
+
+`HSF_SAMPLES_N_MUL` scales the count handed to the engine's samples callback
+without changing how many samples actually move. On-grid/off-grid medians:
+
+| MUL | 150 Hz grid | 600 Hz grid (4x) |
+|---|---|---|
+| 1 (baseline) | 1.52 | **6.85** |
+| 0.25 | 1.11 | 0.93 |
+| 0.5 | 1.03 | 0.95 |
+| 2 | 0.93 | 0.91 |
+
+If `n` drove the tone phase advance, `MUL=0.25` would have moved the comb onto
+the correct 150 Hz grid. It does not: every non-unity value simply destroys the
+comb (both ratios ~1, no structure). **Negative.**
+
+### Status of the 4x defect
+
+Confirmed, deterministic, reproducible at HEAD, and specific to the newer blob
+(legacy on the same harness is on the correct grid). Eliminated so far: the
+`freqs` table, the 21-iteration loop bound, the `ProbTone` mirror table,
+`CGentone`/`CTone::Init` and the 2^32 scale, the sine table, the `Fs` argument
+at all four call sites, object identity, per-call sample emission, and the
+reported sample count.
+
+Still unexplained. The most promising remaining threads are the two secondary
+defects above -- particularly the answer-side L1 counter that is never reset,
+which would make `SM_AnsL1` fall through to `SM_AnsL2` after a single sample and
+leave the answerer probing indefinitely, which is exactly the observed
+behaviour.
