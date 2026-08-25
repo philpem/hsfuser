@@ -2121,3 +2121,59 @@ killed the modem child mid-call (run ended at block 1911 of 12000). The RX
 *pre-symbol* machine is reachable: `CRxV34::GotoState` passes `d = this+0x5d60`
 with the live index at `this+0x5d58`, giving originator states 0x05-0x15 and
 answerer states 0x17-0x28.
+
+## The retrain trigger: a CFredMachine receive-quality watchdog
+
+Found 2026-08-25. Not a timer, not V.42, and not in the TX machine.
+
+`CFredMachine::DiscretiseInput` = `hsfengine3170_` @ `.text+0xc9640`:
+
+    c9666:  mov eax,[ebx+0x4]            ; FRED state
+    c966c:  mov eax,[ebx+eax*4+0x528]    ; hang[state]        <-- LIMIT
+    c9698:  mov edi,[ebx+0x518]          ; state entry time
+    c96a1:  sub esi,edi                  ; now - entry        <-- COUNTER
+    c96a6:  setge al                     ; -> timeout
+
+`now` is `[CRxV34Sym+0x4]`, the RX **symbol** counter. Limits are filled by
+`SetHangTimes` (`hsfengine3162_` @ `.text+0xca1d0`) from `V34Config+0x16c/0x170/
+0x174`, whose compiled defaults are **Freeze = 0.2 f** (`0x3e4ccccd`) and
+LowMse/HighMse = 1.5 f -- in force precisely because our `NVM_Read` reports every
+record missing.
+
+**Condition:** in state 5 FREEZE, `timeout=1` and event in {1,2,3} ->
+`TransitionToTraining` -> `OnRetrain` -> CMsg event 1 -> `CTxV34::StartRetrain`
+(TX to 0x19) **and** `CRxV34::AcknowledgeRetrain` (RX to `CALL_ADETECT1` /
+`ANS_ABSTRACTSTATE`) -- exactly the simultaneous pair the trace shows. Event 3 is
+"MSE above the top threshold"; events 1/2 are received power outside
+P-5 dB..P+6 dB.
+
+That the TX cannot self-exit is confirmed three ways: `SM_Tx_Data` has no
+counter, limit or compare; `CTxV34+0xa4c` (the `cont` column in our trace) says
+the programmed successor to `Tx_Data` is `0x2a` (`Tx_MP`) while the observed
+successor is `0x19`; so the TX was forced out from outside.
+
+**So it is a receive-quality watchdog**: "MSE stayed above the retrain threshold
+for 0.2 s while frozen". It only looks unconditional because MSE is pinned high
+from the first evaluation -- `event 0` at timeout would return to NORMAL instead.
+MSE is accumulated in `SM_DATA` (`hsfengine5278_` @ `.text+0x58f40`) over
+1024-symbol windows into `[CRxV34Sym+0x4648]`.
+
+**The asymmetry is one constant, not two.** Measured from the capture audio
+independently of the state log: the symbol rate is **3429 baud in both
+directions**, which kills any rate-scaling explanation; data-mode end boundaries
+are originate 36.53 s and answer 36.80 s, and the starts differ by 0.128 s.
+`0.270 - 0.128 = 0.142 = 1.190 - 1.048`. The originator decides first; the
+answerer then loses the originator's carrier and follows 0.2 s (FREEZE) plus
+~0.07 s later.
+
+### This agrees with the receiver finding
+
+The originator's receiver never raises `RX_STARTED_DATA`, and FRED retrains
+because its MSE never drops. Same fault seen from two directions: **the
+originator's receiver cannot decode the answerer's data-mode signal.** The
+equaliser trains fine -- all of Phase 3/4 completes -- so the fault is in the
+data-mode datapath itself, not in training.
+
+Raising `V34Config+0x16c` only postpones the retrain; clearing the
+retrain-enable flag at `CFredMachine+0x3fc` suppresses the symptom, not the
+cause.
