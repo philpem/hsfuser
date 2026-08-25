@@ -2177,3 +2177,66 @@ data-mode datapath itself, not in training.
 Raising `V34Config+0x16c` only postpones the retrain; clearing the
 retrain-enable flag at `CFredMachine+0x3fc` suppresses the symptom, not the
 cause.
+
+# WHY THE RECEIVER NEVER ENTERS DATA MODE, AND HOW TO RESOLVE IT
+
+## The mechanism, established
+
+1. `CONNECT` is gated on **both** modem events: 1000 `TX_STARTED_DATA`
+   (`elem+0x94`) and 1001 `RX_STARTED_DATA` (`elem+0x90`), tested at
+   `.text+0x22c15`. Only then is 1002 `STARTED_DATA` posted, which drives
+   `DevMgr` 0x39 -> `DataSessionEventHandler` -> `UpdateCarrierInfo(fNotify=1)`
+   -> AT 0x10008 -> `+MCR:`/`+MRR:`/`+ER:`/`+DR:`/`CONNECT`.
+2. **The originator raises 1000 but never 1001.** Its V.34 receiver never enters
+   data mode, so the gate never opens and `UpdateCarrierInfo` is never called.
+3. The retrain is not a timeout but `CFredMachine`'s **receive-quality
+   watchdog**: MSE above the top threshold (or received power outside
+   P-5..P+6 dB) for the FREEZE hang of 0.2 s. So the receiver is not achieving a
+   decodable constellation.
+4. The equaliser trains correctly -- all of Phase 3/4 completes, `Tx_S`,
+   `Tx_PP`, `Tx_Trn_Phase3`, `Tx_J`, `Tx_Trn_Phase4`, `Tx_MP`, `Tx_B1`,
+   `Tx_Data` -- so **the fault is in the data-mode datapath, after training**.
+
+## Eliminated, all by measurement
+
+| candidate | test | result |
+|---|---|---|
+| transmit level | gain 0.31623 / 1.0 / 1.414 / 1.5 / 3.1623 | invariant |
+| V.34 rate | max 4800 / 9600 / 19200 / 33600 | **identical** in all four |
+| round-trip delay | 0 / 8 / 25 / 50 ms per leg | **identical** in all four |
+| worker pacing | 125 / 250 / 500 / 1000 ms | 125 & 250 sustain data mode with **zero** retrains, but RX still never starts |
+| V.42 / EC config | blob's `EC_ERROR` string | never printed in any capture |
+| clipping | scan of both Tx channels | **no sample above 32000** anywhere |
+
+Every condition gives the same `Tx_Data=6, retrains=7, connect=0/1`. That
+invariance is the strongest evidence that the fault is **structural**, not a
+signal-quality or timing problem.
+
+Also confirmed: without `CONNECT` the DTE path is unusable regardless of the
+datapump. Forcing a payload while genuinely in sustained data mode
+(worker=250, zero retrains) still gives `NO CARRIER`, because the AT layer is in
+command mode and parses it as a bad command.
+
+## Potential resolutions, ranked
+
+1. **Read the receiver's MSE directly.** It is accumulated in `SM_DATA`
+   (`hsfengine5278_` @ `.text+0x58f40`) over 1024-symbol windows into
+   `[CRxV34Sym+0x4648]`; the FRED state is `[fred+0x4]` and its hang table
+   `[fred+0x528]`. This turns "the receiver cannot decode" from inference into a
+   number, and says whether MSE is marginal or catastrophic.
+   **A safe route to `CRxV34Sym` is still needed** -- deriving it as
+   `CTxV34+0x2e00 - 0x388c` is WRONG and killed the modem child. The verified
+   anchor is `CRxV34 = d - 0x5d60` from RX state names; find `CRxV34Sym` from a
+   confirmed field of `CRxV34` rather than by guessing an offset.
+2. **Confirm FRED is the actuator** by supplying `V34Config+0x16c` (Freeze,
+   compiled default 0.2 f) through NVM so the hang is not the compiled default.
+   This postpones rather than fixes, but proves the path.
+3. **Check whether `Tx_E` is genuinely skipped.** It is never observed even
+   polling every block (8 ms), and the sequence runs `Tx_MP -> Tx_B1 ->
+   Tx_Data`. V.34's E sequence can be ~6 ms, so sampling cannot exclude it --
+   a non-sampling method is needed. If it really is skipped, the far end's
+   `E_DET` cannot complete, which would explain the receiver never reaching
+   DATA.
+4. **Mask, for diagnosis only**: clearing the retrain-enable flag at
+   `CFredMachine+0x3fc` suppresses the retrain. Useful only to test whether the
+   link is otherwise usable; it does not address the cause.

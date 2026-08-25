@@ -277,7 +277,7 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
         /* Recover the training states the OsStrnCpy hook cannot see: the
          * symbol-rate state machine discards its name, but both machines
          * maintain the live index at CTxV34+0xa14. */
-        if ((blocks % 2) == 0) newer_state_poll();
+        newer_state_poll();   /* every block (8 ms): Tx_E may be only a few ms */
         hwloop_deliver();
         newer_time_advance(LINK_BLOCK_SAMPLES);
         UINT32 n = F(ComCtrl_Read)(
