@@ -1351,3 +1351,47 @@ only stage between a verified-correct generator and the wire.
 Identify what populates `*(CTxV34+0x8b8) + 0xb4`. It is not the country
 transmit level (`CFGMGR_TXLEVELS`, never requested), not S91 (`ERROR`), and not
 monitor code 2013 (`HSF_GAIN_IDX` swept 0..4, bit-identical output).
+
+## What populates the gain field — and why it is NOT the defect
+
+Read at runtime 2026-08-25, without a debugger. `GotoState` passes
+`d = this+0xa18` to `OsStrnCpy`, which is our function, so the `CTxV34` base is
+`d - 0xa18` and every field can be read from the adapter as the state machine
+runs. `HSF_STATE_TRACE=1` now prints the transmit gain, the active gentone and
+the role flag at each transition:
+
+    role=originate CallB  txgain=3.1623 tone=1200.0Hz amp=5181.1 product=16384.1 roleflag=1
+    role=answer    AnsA   txgain=3.1623 tone=2400.0Hz amp=4617.7 product=14602.3 roleflag=0
+
+**The gain is 3.1623 = sqrt(10) = +10.00 dB exactly**, identical on both modems,
+present from the first Phase 2 state and constant thereafter. It is zero before
+Phase 2 and is populated when Phase 2 begins.
+
+**It is sourced from a constructor argument.** `CTxV34::Init` reads it as
+`*(*(this+0x8b8) + 0xb4)` (`.text+0x91d17`), and `this+0x8b8` is written in
+exactly two places -- `hsfengine4792_+0x1c9` and `hsfengine4794_+0x1c9`, the
+CTxV34 constructors -- both as `mov eax,[ebp+0x30]; mov [esi+0x8b8],eax`, i.e.
+straight from the 11th constructor argument. So the gain lives in a
+shared parameters object handed to CTxV34 at construction, not in anything the
+adapter answers. The setters for that field (`hsfengine918_/920_/921_`, all
+`mov [edx+0xb4],eax` differing only in `+0xb0`) have a single reachable caller
+in `hsfengine966_`, and no float near 2.7 or 0.78 exists anywhere in `.data` or
+`.rodata` in either blob, so the value is computed rather than compiled in.
+
+### Correction: the gain is correct, and the earlier "2.712 vs 0.780" was wrong
+
+**`5181.1 x 3.1623 = 16384.1 = 2^14` exactly -- precisely half full scale.** The
+tone amplitude constant is evidently chosen so that the +10 dB gain lands on
+half scale with 6 dB of headroom. The gain is by design, not a misconfiguration,
+and the "implied gain 2.712 against legacy's 0.780" figure recorded above was
+inferred from an emitted amplitude rather than read, and is **withdrawn**.
+
+The measured emission is consistent with the design: the 16-tap TX filter
+`hsfengine1982_` has a peak gain of 26717/32768 = 0.815, so 16384 x 0.815 =
+13355 against the ~13692 measured. Nothing in this path is 2.6x hot.
+
+**So the open question narrows sharply.** The design puts Tone B at 16384, but
+deconvolving the captured burst through the TX filter recovers a pre-filter
+signal of **+/-32768** -- exactly **2x** the design. Something doubles the
+signal between the state driver's scale loop and the filter. That doubling, not
+the gain, is what removes the headroom and overflows the crest.

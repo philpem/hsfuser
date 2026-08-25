@@ -185,8 +185,26 @@ char *F(OsStrnCpy)(char *d, char *s, size_t n)
 {
     if (n == 50 && s && *s && getenv("HSF_STATE_TRACE")) {
         static unsigned long seq;
-        fprintf(stderr, "[hsf-new:state] role=%s #%lu %s\n",
-                role_tag(), ++seq, s);
+        /*
+         * GotoState passes d = this+0xa18, so the CTxV34 base is d-0xa18 and
+         * the transmit gain the TX state driver applies to every emitted
+         * sample (hsfengine4699_: fmul [esi+0x2e34]) can be read directly --
+         * no debugger, and without needing to find the object any other way.
+         * +0x2e4c is the role flag (1 = originate).
+         */
+        const unsigned char *base = (const unsigned char *)d - 0xa18;
+        float gain = 0.0f; unsigned long role = 0;
+        memcpy(&gain, base + 0x2e34, sizeof gain);
+        memcpy(&role, base + 0x2e4c, sizeof role);
+        /* CGentone at +0x2e04: acc +0x0, inc +0x4, table +0x10, amp +0x14. */
+        float amp = 0.0f; unsigned int inc = 0;
+        memcpy(&inc, base + 0x2e04 + 0x04, sizeof inc);
+        memcpy(&amp, base + 0x2e04 + 0x14, sizeof amp);
+        double f = (double)inc / 4294967296.0 * 16000.0;
+        fprintf(stderr, "[hsf-new:state] role=%s #%lu %-18s "
+                "txgain=%.4f tone=%.1fHz amp=%.1f product=%.1f roleflag=%lu\n",
+                role_tag(), ++seq, s, (double)gain, f, (double)amp,
+                (double)amp * (double)gain, role);
     }
     return strncpy(d, s, n);
 }
