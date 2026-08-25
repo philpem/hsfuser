@@ -1648,3 +1648,29 @@ V.34 Phase 2 cannot even begin; at a sane transmit level it runs to completion.*
 is at least one further defect behind this one. That is a separate problem from
 the transmit level, and it was previously invisible because nothing ever got
 past Phase 2 to expose it.
+
+### Two limitations of the HSF_TXGAIN diagnostic
+
+**It only reaches the V.34 path.** Writing `CTxV34+0x2e34` attenuates what the
+V.34 state machine emits and nothing else. Measured on the -10 dB capture:
+
+| phase | rms | dB rel. DTMF |
+|---|---|---|
+| DTMF dialling | 7765 | 0.0 |
+| V.34 Tone B | 9994 | +2.2 |
+| V.34 late (20-22 s) | 1130 | **-16.7** |
+| V.34 end (30-32 s) | 1147 | **-16.6** |
+
+So the capture has an unrealistic ~17 dB step between the dialling/V.8 portion
+and the V.34 datapump. This is an artefact of the lever, not a property of the
+engine, and a real fix must set the level consistently across all transmit
+paths rather than override one field. (Usefully, the asymmetry is itself
+confirmation that the V.34 path *does* consume that gain field, which an earlier
+entry wrongly doubted.)
+
+**The default capture is far too short for V.34.** `NEWER_BLOCKS=4193` is
+4193 x 128 / 16000 = **33.5 s**, and with the observed retrain loop
+(`TxReTrainWait75ms` then a restart from `ANS_BDETECT1`) a full negotiation
+needs considerably longer. Any conclusion about whether the call "never
+completes" drawn from a 33 s capture is unsafe -- it may simply have been cut
+off mid-retrain.
