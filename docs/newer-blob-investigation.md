@@ -1625,3 +1625,26 @@ producing the 15-sample burst every 40 samples that defeats the far end's
    stays in `SM_CallB`. With no Phase 2 timeouts, both transmit forever.
 8. V.34 never trains, and the only "connects" were a steady tone mistaken for a
    2400 bps carrier.
+
+### Validation: reducing the gain lets Phase 2 complete
+
+`Tx_Info1` is the **exit** from Phase 2 (`AnsFourthA -> [ev8] -> Tx_Info1`), so
+reaching it means the whole of Phase 2 succeeded. Deepest answerer state
+reached, two runs per level, identical in both:
+
+| `HSF_TXGAIN` | deepest ANS state | Phase 2 |
+|---|---|---|
+| **3.1623 (shipped, +10 dB)** | `AnsA` | **never starts** |
+| 2.0 | `AnsABar` | partial |
+| 1.5 | **`Tx_Info1`** | **completes** |
+| 1.0 | **`Tx_Info1`** | **completes** |
+| **0.31623 (-10 dB)** | **`Tx_Info1`** | **completes** |
+
+Monotonic in the gain, and the -10 dB value predicted by the sign-inversion
+reading works. This is the validation of the diagnosis: **at the shipped gain
+V.34 Phase 2 cannot even begin; at a sane transmit level it runs to completion.**
+
+**Still `connect=0/0` at every level** -- Phase 3 does not complete -- so there
+is at least one further defect behind this one. That is a separate problem from
+the transmit level, and it was previously invisible because nothing ever got
+past Phase 2 to expose it.
