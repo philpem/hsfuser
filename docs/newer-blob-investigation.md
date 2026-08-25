@@ -1706,3 +1706,35 @@ session -- but the rate ceiling that defined this whole investigation is gone.
 outside and reaches only the V.34 path, leaving a ~17 dB step against the
 untouched DTMF and V.8 stages. A real fix must set the transmit level
 consistently across every transmit path.
+
+## Getting both sides to connect: current state
+
+`tools`-style helper: `scratchpad/round.sh <blocks> <gain> <tag>` runs one
+negotiation into `captures/`, updates the `latest` symlink and reports the
+outcome plus each side's final states.
+
+| round | blocks | gain | result | originator ends | answerer ends |
+|---|---|---|---|---|---|
+| r1 | 30000 | 0.31623 | `connect=0/1`, `CONNECT 33600` | `Tx_MD` | `DEMY` |
+| r2 | 20000 | 1.5 | `CONNECT 33600` | `Tx_MD` | `Tx_MD` |
+| r3 | 45000 | 1.5 | `connect=0/1`, `CONNECT 33600` | `Tx_MD` | `DEMY` |
+
+**Longer runs do not help, because the modems stop on their own.** Activity
+envelope over the 360 s r3 capture:
+
+    originate: active  41 s of 359 s; last activity t=58 s
+    answer:    active  56 s of 359 s; last activity t=69 s
+
+Everything after ~70 s is silence, so block counts beyond about 10000 add
+nothing. The negotiation runs for roughly a minute, the answerer reaches
+`CONNECT 33600`, the originator does not, and both give up.
+
+The consistent asymmetry is that **the answerer connects and the originator
+parks in `Tx_MD`** (modulation determination) having already passed
+`CallWaitJ` and `CallWaitAfterRxGotJ`, i.e. it received the J signal and
+completed Phase 3 entry. In r2 each state was visited exactly twice, so both
+sides walk the whole Phase 2 + Phase 3 sequence twice before stopping.
+
+Residual corruption is intermittent rather than gone: at gain 1.5 the answerer
+still shows 3918 spikes in the t=38 s window while every other sampled window on
+both sides is clean.
