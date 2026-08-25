@@ -228,7 +228,17 @@ static int HW_NewModemMonitor(void *self, unsigned long code, void *a, void *b)
      * Index zero selects an uninitialised placeholder in the newer blob's
      * table; index one is the first populated synthetic/default table. */
     if (code == 2013) {
-        if (b) *(unsigned long *)b = 1;
+        /*
+         * This index selects a transmit gain table, and the value here is a
+         * guess.  It matters: the caller's V.34 Tone B is designed at
+         * amplitude 5181.1 (CTxV34::Init pushes 0x45a1e8cd with 1200.0 Hz at
+         * .text+0x91f30) and SM_CallB applies no scaling of its own, yet the
+         * emitted tone measures ~12300 -- 2.38x too hot, enough to overflow
+         * the Q15 crest and defeat the far end's tone detector.
+         * HSF_GAIN_IDX overrides it so the table can be swept.
+         */
+        const char *v = getenv("HSF_GAIN_IDX");
+        if (b) *(unsigned long *)b = (v && *v) ? (unsigned long)strtoul(v, NULL, 0) : 1;
         return 1;
     }
     /*

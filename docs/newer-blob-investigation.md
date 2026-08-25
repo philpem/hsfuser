@@ -1234,3 +1234,48 @@ Worth pursuing: `tagCtryPrmsStruct` carries `CntryTxlevelStructure Txlevel`, and
 we report **all** country data missing (see the DAA relay section above). An
 engine with no country transmit level may default to full scale. That would tie
 this defect to the same unanswered configuration surface as the DAA relay.
+
+## Pulling the transmit-level thread
+
+### The designed level, from the blob
+
+`CTxV34::Init` (`hsfengine4766_`) branches on the role flag at `this+0x2e4c`
+(`cmp ...,0x1; je 0x91f24`) and initialises the Phase 2 gentones:
+
+| role | offset | frequency | amplitude |
+|---|---|---|---|
+| **originate** (`0x91f30`) | `+0x2e04` | **1200.0 Hz (Tone B)** | **5181.1** |
+| answer (`0x91d64`) | `+0x2e04` | 2400.0 Hz (Tone A) | 4617.7 |
+| answer (`0x91d82`) | `+0x2e1c` | 1800.0 Hz | 2314.3 |
+
+The shared emitter `hsfengine4731_` reads the same role flag: **originate emits
+`+0x2e04` alone; answer emits `+0x2e04` plus `+0x2e1c` summed** (`faddp`).
+`SM_CallB` then stores the generator's return **directly as an integer** --
+`mov WORD [esi+edx*2],ax`, no float multiply -- unlike `SM_AnsL1`, which applies
+`fmul ds:0x6a8` (1.9953) first. **So Tone B gets no scaling from the state
+machine.**
+
+**Designed 5181.1; measured 12322-13692.** About 2.6x too hot, and enough to put
+the pre-filter signal at full-scale Q15 where the crest overflows.
+
+### Three levers tested, all negative
+
+- **Country transmit level.** `CFGMGR_TXLEVELS` (code 336) carries the 13-byte
+  `CntryTxlevelStructure` (Tx data/fax/voice min-max-default, `TxLvlAdj`). **The
+  engine never requests it** -- there is no 13-byte record anywhere in the
+  request list -- so the unanswered country surface is *not* how transmit level
+  reaches this engine. That disconnects this defect from the DAA-relay finding.
+- **S91**, the conventional PSTN transmit-level register: `ATS91?` returns
+  **ERROR**. Not supported by this engine.
+- **Monitor code 2013**, which our own adapter comments describe as the
+  gain-table index and an admitted guess. Swept 0..4 via `HSF_GAIN_IDX`:
+  **bit-identical results at every value** (amplitude 12322.6, 7.50 % corrupted,
+  longest clean run 35). It does not drive the transmit level.
+
+The Conexant HxF manual documents transmit level only as a *diagnostic* field
+("Transmit signal power level, in -dBm (e.g., 0-17)"), and
+`CSDIAG_TX_SIGNAL_POWER` reads 0 throughout the stall because those fields only
+populate after training completes.
+
+So the 2.6x is real, measured against the blob's own design constant, and not
+reachable through any configuration surface found so far.
