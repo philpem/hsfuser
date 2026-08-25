@@ -1395,3 +1395,32 @@ deconvolving the captured burst through the TX filter recovers a pre-filter
 signal of **+/-32768** -- exactly **2x** the design. Something doubles the
 signal between the state driver's scale loop and the filter. That doubling, not
 the gain, is what removes the headroom and overflows the crest.
+
+## Confirmed by experiment: the transmit level is the mechanism
+
+`HSF_TXGAIN_SCALE` multiplies the transmit gain in place, using the same
+`OsStrnCpy` handle on the `CTxV34` object. Measured on the caller's Tone B:
+
+| scale | Tone B amp | peak sample | corrupted | longest clean run |
+|---|---|---|---|---|
+| 1.0 (as shipped) | 12322.6 | **21578** | **7.50 %** | **35** |
+| **0.5** | 3423.0 | 3424 | **0.00 %** | **64000** (whole window) |
+| 0.25 | 855.6 | 856 | 0.00 % | 64000 |
+
+**Halving the transmit gain removes the corruption entirely** -- not reduces it,
+eliminates it -- which confirms the overflow is a level problem and that the
+headroom really is exhausted at the shipped gain.
+
+(The amplitude figures at scale 1.0 are inflated by the bursts themselves: a
+least-squares sine fit is pulled by the corruption, so 12322.6 is not a clean
+measurement of the underlying tone.)
+
+Note the float-to-int conversion in this path **does not saturate**:
+`hsfengine2509_` does `fistp QWORD` and the caller takes the low 16 bits
+(`mov WORD PTR [edi+ebx*2],ax`), so a value above 32767 **wraps** rather than
+clipping. That is why a marginal overshoot produces a full-amplitude negative
+spike instead of a flattened peak.
+
+The state driver itself is clean: `ebx` is reset to the current output index at
+the top of each outer iteration (`0x90965`), so only newly written samples are
+scaled and there is no double-application of the gain.

@@ -201,6 +201,21 @@ char *F(OsStrnCpy)(char *d, char *s, size_t n)
         memcpy(&inc, base + 0x2e04 + 0x04, sizeof inc);
         memcpy(&amp, base + 0x2e04 + 0x14, sizeof amp);
         double f = (double)inc / 4294967296.0 * 16000.0;
+        /*
+         * HSF_TXGAIN_SCALE multiplies the transmit gain in place.  Diagnostic:
+         * the design puts Tone B at amp*gain = 5181.1*3.1623 = 16384 (half
+         * scale), yet the observed corruption deconvolves to a pre-filter
+         * +/-32768.  If a factor of two is the mechanism, scaling the gain by
+         * 0.5 should remove the overflow entirely.
+         */
+        {
+            const char *sc = getenv("HSF_TXGAIN_SCALE");
+            if (sc && *sc && gain != 0.0f) {
+                float ng = gain * (float)atof(sc);
+                memcpy((unsigned char *)base + 0x2e34, &ng, sizeof ng);
+                gain = ng;
+            }
+        }
         fprintf(stderr, "[hsf-new:state] role=%s #%lu %-18s "
                 "txgain=%.4f tone=%.1fHz amp=%.1f product=%.1f roleflag=%lu\n",
                 role_tag(), ++seq, s, (double)gain, f, (double)amp,
