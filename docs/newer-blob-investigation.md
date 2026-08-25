@@ -1815,3 +1815,39 @@ produce it.
 This makes the remaining defect sharper: it is not that the modem fails to
 train -- it demonstrably reaches V.34 at 33600 -- but that only one end
 completes, so nothing above the physical layer can come up.
+
+## Why the originator never completes: a symmetric Tx_MD timeout
+
+The state trace now carries timestamps (`HSF_STATE_TRACE`, monotonic seconds
+from the first `GotoState`). **Caveat: that clock starts when V.34 begins, while
+the audio clock starts at capture start, so there is roughly a 5 s offset
+between the two -- do not map states onto audio without establishing it.**
+
+    attempt 1: originate Tx_MD at  6.26s -> TxReTrainWait75ms at 12.88s  (6.6 s)
+               answer    Tx_MD at  3.86s -> TxReTrainWait75ms at 13.59s  (9.7 s)
+    attempt 2: originate Tx_MD at 18.78s -> retrain at 25.40s
+    attempt 3: originate Tx_MD at 31.31s -> ...
+    cycle ~12.5 s, four attempts, then DEMY
+
+**It is not the originator lagging -- the failure is symmetric.** Both sides
+reach `Tx_MD` within a couple of transitions of each other on every attempt:
+
+    answer #31 Tx_MD    originate #33 Tx_MD    -> both retrain
+    answer #62 Tx_MD    originate #65 Tx_MD    -> both retrain
+    answer #93 Tx_MD    originate #97 Tx_MD    -> both retrain
+    answer #124 Tx_MD   originate #129 Tx_MD   -> answer DEMY
+
+The originator's sequence is **identical and complete on every attempt**, ending
+`... Tx_Info1 -> CallWaitJ -> CALL_INFO1A -> CallWaitAfterRxGotJ ->
+CallWaitPh3_10ms -> Tx_MD -> CALL_ADETECT1 -> TxReTrainWait75ms`. Note the state
+after `Tx_MD` is `CALL_ADETECT1` -- the receiver going back to tone-A detection,
+i.e. a full restart rather than a step forward.
+
+**Neither side is ever traced beyond `Tx_MD`.** No Phase 4 states (S, Sbar, PP,
+TRN, J) appear in the trace at all, which is consistent with Phase 3/4 living in
+`CRxV34Sym` and not passing through this `GotoState`. So the answerer's
+`CONNECT 33600` is reported by the AT layer without the trace ever showing it
+leave `Tx_MD`.
+
+Each side waits 6-10 s in `Tx_MD` before retraining -- a patient wait, not a
+crash -- which is the signature of each end waiting on something from the other.

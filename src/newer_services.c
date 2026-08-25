@@ -237,10 +237,18 @@ char *F(OsStrnCpy)(char *d, char *s, size_t n)
                 gain = back;
             }
         }
-        fprintf(stderr, "[hsf-new:state] role=%s #%lu %-18s "
-                "txgain=%.4f tone=%.1fHz amp=%.1f product=%.1f roleflag=%lu\n",
-                role_tag(), ++seq, s, (double)gain, f, (double)amp,
-                (double)amp * (double)gain, role);
+        /* Timestamp in SAMPLE time so states can be lined up against the
+         * captured audio, which is the only way to see what is on the wire
+         * during a given state. */
+        static struct timespec t0;
+        struct timespec tn;
+        clock_gettime(CLOCK_MONOTONIC, &tn);
+        if (t0.tv_sec == 0) t0 = tn;
+        double tsec = (double)(tn.tv_sec - t0.tv_sec)
+                    + (double)(tn.tv_nsec - t0.tv_nsec) / 1e9;
+        fprintf(stderr, "[hsf-new:state] t=%8.3fs role=%s #%lu %-20s "
+                "txgain=%.4f tone=%.1fHz amp=%.1f roleflag=%lu\n",
+                tsec, role_tag(), ++seq, s, (double)gain, f, (double)amp, role);
     }
     return strncpy(d, s, n);
 }
