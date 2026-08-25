@@ -1166,3 +1166,71 @@ The asymmetry against the old module is still a real divergence worth keeping on
 file -- old `SM_AnsSecondA__6CTxV34Ps` does clear its equivalent counter
 (`mov [esi+0x4668],0` @ `0x1fa4d`) -- but it is not established as the cause of
 anything we observe, and it does not explain the 4x frequency error at all.
+
+# IDENTIFIED: why the OEM engine cannot exceed 2400
+
+Established 2026-08-25 by instrumenting the blob's own state machine at runtime.
+
+## The instrumentation that settled it
+
+`GotoState` (`hsfengine4717_` @ `.text+0x90a40`) stores the state index at
+`this+0xa14` and then **tail-calls `OsStrnCpy(this+0xa18, "<StateName>", 50)`**
+-- and `OsStrnCpy` is *our* function. So every V.34 state transition announces
+itself through the adapter. `HSF_STATE_TRACE=1` logs them, giving a complete
+runtime trace of a state machine that is otherwise invisible from outside.
+
+    ANSWER:    TxSyncCount -> ANS_BDETECT1 -> Tx_Info0 -> AnsA -> ANS_WAIT1
+               -> ANS_BDETECT1 -> Tx_Info0 -> ANS_WAIT1 -> ANS_BDETECT1 -> ...
+               (cycles ANS_WAIT1 <-> ANS_BDETECT1 indefinitely)
+    ORIGINATE: TxSyncCount -> CALL_ADETECT1 -> Tx_Info0 -> CallB   (and stays)
+
+**The answerer never detects the caller's Tone B.** It enters `AnsA` once, fails
+to confirm tone B, restarts Phase 2 back to `Tx_Info0`, and then cycles its
+receiver forever.
+
+## The causal chain
+
+1. The newer engine drives V.34 Phase 2 **Tone B at ~12300-13700 amplitude**
+   against the legacy engine's **4040** -- 10.6 dB hotter -- which puts the
+   pre-filter signal at full-scale Q15.
+2. The **positive crest overflows int16**: it wants +32768, `INT16_MAX` is
+   32767, so it stores as `0x8000`. The negative crest at -32768 is
+   representable, so exactly one crest per period is hit.
+3. The 16-tap TX filter `hsfengine1982_` (`.data+0xd1e0`) smears that single bad
+   sample into a **15-sample even-symmetric burst** of -2x the filter taps.
+4. 1200 Hz at 16 kHz repeats every **40 samples**, so this recurs every 40
+   samples. Measured: 7.50 % of samples corrupted, **longest clean run 35
+   samples**.
+5. The far end's tone detector `hsfengine4449_` requires **160 consecutive hits
+   and resets to zero on any miss** (counter at `CRxV34+0x6054`). 35 < 160, so
+   **it can never confirm the tone**.
+6. The answerer therefore never leaves `AnsA`, restarts Phase 2, and cycles
+   `ANS_BDETECT1 <-> ANS_WAIT1`. The caller stays parked in `SM_CallB` emitting
+   Tone B forever.
+7. **No Phase 2 state has a timeout**, so neither side ever gives up:
+   `TERMINATION_CAUSE` stays 0 and both transmit indefinitely.
+
+The 2400 bps connects seen earlier were one modem mistaking the other's steady
+tone for a carrier, and they disappeared once the call sequencing was corrected.
+
+## Why the "4x probe" reading was wrong
+
+The answerer's transmission is **aperiodic** -- 0.01 % of samples identical at
+lag 80 and 0.04 % at lag 320, against legacy's **87 % identical at lag 320**,
+which is the 150 Hz grid period. A 600 Hz-grid comb would be exactly periodic at
+lag 80; this is not. The on-grid/off-grid ratio that suggested a 4x comb was an
+artefact of a structured-but-aperiodic spectrum. What the answerer actually
+emits is repeated **INFO0**, because that is the state it keeps restarting into.
+
+## The fix direction
+
+The defect is **transmit level**, not tone generation: the generator, tables,
+Fs, sine table and per-call emission are all verified correct, and the tone
+amplitude immediates are byte-identical between the old and new objects. The
+difference is downstream gain, and the engine is running Phase 2 at 0 dBFS with
+no headroom for the crest.
+
+Worth pursuing: `tagCtryPrmsStruct` carries `CntryTxlevelStructure Txlevel`, and
+we report **all** country data missing (see the DAA relay section above). An
+engine with no country transmit level may default to full scale. That would tie
+this defect to the same unanswered configuration surface as the DAA relay.

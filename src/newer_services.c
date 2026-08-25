@@ -173,7 +173,23 @@ void *F(OsMemMove)(void *d, void *s, size_t n) { return memmove(d, s, n); }
 int F(OsStrCmp)(char *a, char *b) { return strcmp(a, b); }
 char *F(OsStrCpy)(char *d, char *s) { return strcpy(d, s); }
 UINT32 F(OsStrLen)(char *s) { return (UINT32)strlen(s); }
-char *F(OsStrnCpy)(char *d, char *s, size_t n) { return strncpy(d, s, n); }
+/*
+ * The V.34 state machines announce themselves through here.  GotoState
+ * (hsfengine4717_) stores the state index at this+0xa14 and then TAIL-CALLS
+ * OsStrnCpy(this+0xa18, "<StateName>", 50) -- so every Phase 2/3 transition
+ * passes its destination state name through this function.  HSF_STATE_TRACE=1
+ * turns that into a complete runtime trace of the datapump state machine,
+ * which is otherwise invisible from outside the blob.
+ */
+char *F(OsStrnCpy)(char *d, char *s, size_t n)
+{
+    if (n == 50 && s && *s && getenv("HSF_STATE_TRACE")) {
+        static unsigned long seq;
+        fprintf(stderr, "[hsf-new:state] role=%s #%lu %s\n",
+                role_tag(), ++seq, s);
+    }
+    return strncpy(d, s, n);
+}
 int F(OsToupper)(int c) { return c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c; }
 int F(OsIsDigit)(int c) { return c >= '0' && c <= '9'; }
 int F(OsSprintf)(char *d, char *fmt, ...)
