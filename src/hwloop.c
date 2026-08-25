@@ -702,7 +702,21 @@ static void deliver_one(struct hwloop *h, int idx)
     h->cursor = (h->cursor + n) % h->ringSamples;
 
     /* One call per interrupt: (ctx, nLineSamples, nVoiceSamples, 0) */
-    h->samples(h->ctx, (unsigned short)n, 0, 0);
+    /*
+     * HSF_SAMPLES_N_MUL scales the sample count reported to the engine without
+     * changing how many samples actually move.  Diagnostic only: if the V.34
+     * tone phase advance is driven by this count, the emitted probe frequency
+     * scales with it.
+     */
+    {
+        const char *m = getenv("HSF_SAMPLES_N_MUL");
+        unsigned rn = n;
+        if (m && *m) {
+            double f = atof(m);
+            if (f > 0) rn = (unsigned)(n * f);
+        }
+        h->samples(h->ctx, (unsigned short)rn, 0, 0);
+    }
 }
 
 #define HWLOOP_EACH(body) \

@@ -1023,3 +1023,70 @@ CProbing stalls anywhere between `L1Start` and `EndOfL2`, ev13 never fires, the
 caller never starts its 2nd B, ev7 never fires, and the answerer probes
 indefinitely -- signature: "answerer emits broadband multitone forever, caller
 silent". That is worth knowing in advance.
+
+## The probe generator is exonerated — by execution, not by reading
+
+Established 2026-08-25 by running `hsfengine4692_` (InitLineProbing) **inside the
+live answerer process under gdb**, on a synthetic object with `16000.0f` planted
+at `+0x2e3c`, then reading back all 21 `CGentone` phase increments:
+
+    tone  0  f=150.0   inc=  40265318  implied 150.000
+    tone  8  f=1650.0  inc= 442918502  implied 1650.000
+    tone 20  f=3750.0  inc=1006632960  implied 3750.000     (all 21 exact)
+
+So `freqs`, the 21-iteration loop, `CGentone::Init`, `CTone::Init` and the 2^32
+scale are all correct. The **sine table is correct too**: `hsfengine898_`
+(`.bss+0x43d8`), 1024 entries x 8 bytes filled with step 2*pi/1024 as (cos, sin)
+pairs; read live, `tbl[1] = (0.999981, 0.006136)` and `tbl[256] = (0, 1)`.
+
+Both stated hypotheses are therefore **negative**:
+
+- **Object identity / stale Fs.** There are **four** `CTxV34::Init` call sites,
+  not two (`0x4bf11`, `0x4c09c`, and the V.90/quick-connect pair `0x5a1e3`,
+  `0x5a3d7`), and **all four push `0x467a0000` = 16000.0f**. The object is the
+  same one `Apply` is driven on (`modem+0xe0`). Only two writers of `+0x2e3c`
+  exist, neither introducing a factor, no wide store spans the field, and no
+  `4000.0f` constant reaches it.
+- **Sample consumption.** Every stage emits exactly one output short per
+  `GenLineProbing` call, structurally identical to the old module, with stride 1
+  in the state driver. No decimation, no 4-per-sample.
+
+### Correction to reasoning used earlier in this document
+
+"The other tones come out right, so the tone path is fine" is **invalid**.
+Runtime trace of `CTone::Init` in the answerer shows the V.8 and detector tone
+generators running in an **8 kHz rate domain** and still landing correctly in a
+16 kHz capture:
+
+    f=1750.0 Fs=8000.0   f=2100.0 Fs=8000.0   f=2400.0 Fs=8000.0
+    f=2225.0 Fs=8000.0   f=1200.0 Fs=8000.0   f=980.0  Fs=16000.0
+
+The rate domains are separate, so a correct ANSam is **no alibi** for the V.34
+transmit path.
+
+### Two secondary defects
+
+1. **The answer-side entry into L1 does not reset the state sample counter.**
+   The call-side transition `hsfengine4742_` @ `0x93c90` clears `[ebx+0xa50]`
+   right after `InitLineProbing`, matching old `SM_Call_Trans_ExitToL1`. The
+   answer-side transition `hsfengine4749_` @ `0x94680` **does not**, whereas the
+   old `SM_AnsSecondA__6CTxV34Ps` does (`mov [esi+0x4668],0` @ `0x1fa4d`). If
+   `[+0xa50]` already exceeds `0x9ff` on entry, `SM_AnsL1` emits a single sample
+   and falls straight through to L2. The capture supports this: L1 carries a
+   1.9953 (+6 dB) scale, yet the probe onset shows **no 6 dB step at all** --
+   the level is uniform from the first sample.
+2. **The vtable table earlier in this document is wrong about `.802`.**
+   `hsfengine2736_` (`0x5f960`) is *not* "straight to Tx_Info1" -- it tail-jumps
+   to `hsfengine4749_` (AnsL1) when `[[this+0x3420]+0x9c] == 0`, and only goes to
+   INFO otherwise.
+
+### The 4x grid is reproducible at HEAD
+
+On-grid versus off-grid median energy ratio (the `v34probe.py` method, which
+does not suffer the degenerate-threshold problem):
+
+| capture | 150 Hz grid | 600 Hz grid (4x) | verdict |
+|---|---|---|---|
+| HEAD | 1.63 | **7.56** | 4x grid |
+| earlier seqfix capture | 1.63 | 7.56 | identical, deterministic |
+| legacy (reached 33600) | **1.09** | 0.60 | correct grid |
