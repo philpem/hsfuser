@@ -2240,3 +2240,70 @@ command mode and parses it as a bad command.
 4. **Mask, for diagnosis only**: clearing the retrain-enable flag at
    `CFredMachine+0x3fc` suppresses the retrain. Useful only to test whether the
    link is otherwise usable; it does not address the cause.
+
+# THE MOST LIKELY OUTCOME: the E sequence is never transmitted
+
+Phil's framing is the right one: **multiple retrains on a bit-exact channel is
+itself the red flag.** The slmodem core negotiates in one pass under the same
+harness and channel model. A modem that trains correctly on a perfect channel
+connects first time, so the retrain is not a marginal-link symptom -- it is
+evidence of a structural fault in the sequence.
+
+## Tx_E is gated on an RX->TX event that never arrives
+
+`hsfengine4782_` @ `.text+0x96230` is the `Tx_MP` state. Its path to `Tx_E`:
+
+    96323:  push 0xb                  ; ReadEvent(RX->TX msg, event 11)
+    96336:  jne  96390                ; if 11 set -> branch away
+    9633a:  push 0xc                  ; ReadEvent(RX->TX msg, event 12)
+    9634d:  je   9639d                ; if 12 NOT set -> fall through, no Tx_E
+    9634f:  cmp  [edi+0xa4c],0x2e
+    96362:  push 0x2afb               ; -> "Tx_E"
+
+**`Tx_E` requires RX->TX event 12.** The fallback at `0x9639d` makes a virtual
+call and returns without transitioning, and the observed sequence is
+`Tx_MP -> Tx_B1 -> Tx_Data` -- E is skipped.
+
+## Event 12 comes from the receiver's E detector
+
+Of the four `SetEvent(msg, 12, ...)` sites, one is decisive:
+
+    0x58dc0  hsfengine5287_ = SM_E_DET   <-- the E-sequence detector
+    0x53b89  hsfengine5227_
+    0x596b6  hsfengine5230_  (also sets event 14)
+    0xa7d7d  hsfengine4489_
+
+So the transmitter only sends E once the receiver has raised an event that the
+**E detector** produces. Neither side ever enters `Tx_E`, so event 12 is never
+raised, so neither side transmits E, so neither receiver can complete `E_DET`.
+
+## The resulting chain
+
+1. Neither side transmits the E sequence.
+2. Neither receiver completes `E_DET`, so neither reaches RX DATA.
+3. The originator never raises modem event 1001 `RX_STARTED_DATA`, so the
+   CONNECT gate at `0x22c15` never opens and the DTE is never told.
+4. The receiver's MSE never drops, so `CFredMachine` freezes and, after its
+   0.2 s hang, forces a retrain of BOTH machines.
+5. Repeat four times, then `DEMY` and `NO CARRIER`.
+
+This explains every measurement, including the invariance that defeated the
+earlier hypotheses: level, V.34 rate, round-trip delay and worker pacing all
+leave the outcome identical because **none of them can raise event 12**.
+
+## Caveat
+
+`Tx_E` is *not observed* even polling every block (8 ms), and V.34's E sequence
+can be ~6 ms, so sampling alone cannot prove it is skipped -- but the static
+gate above shows the transition is conditional and the condition is an event our
+runs never produce. What event 12 means at the other three setters is not
+established, and `SM_E_DET` raising it does not by itself prove a circular
+dependency: a real peer might raise it by another path.
+
+## Where to take it
+
+Establish whether the RX symbol machine ever reaches `E_DET` (state 24). If it
+does not, the question moves one step earlier -- to whether the MP/MP' exchange
+completes -- and that is the next thing to instrument. A safe route to
+`CRxV34Sym` is the prerequisite (see the caution above; deriving it from
+`CTxV34+0x2e00` kills the modem child).
