@@ -946,3 +946,80 @@ instance would hold a stale rate), and the sample-consumption rate of the
 generated probe buffer -- generating at 4 kHz and emitting at 16 kHz multiplies
 every frequency by 4 **without** producing images, which matches what is
 measured.
+
+## The V.34 Phase 2 state machine, and exactly where we are stuck
+
+Mapped 2026-08-25 from the blob, anchored against the named twin in
+`third_party/olitec/PCI_56K_V2/v34module.o`, which carries the original mangled
+names as strings (`SM_CallB__6CTxV34Ps`, `received event RX_GOT_A_ABAR`).
+
+Each modem runs a TX and an RX state machine coupled by **two** `CMsg`
+mailboxes with independent index spaces: RX->TX at `CRxV34+0x5da8` /
+`CTxV34+0x2df8` (this one gates TX progress), and TX->RX at `CTxV34+0x2df4` /
+`CRxV34+0x5da4`. `CMsg::ReadEvent` (`hsfengine4031_`) is **destructive**.
+
+**The answerer leads.** Phase 2 entry is unconditional on both sides, chosen by
+the role flag `CTxV34+0x2e4c` (1 = originate, 0 = answer), so there is **no
+deadlock at entry** -- a clear negative. After that every caller transition is
+reactive:
+
+| caller state | waits on | meaning |
+|---|---|---|
+| `SM_CallB` | ev0 | saw **A -> Abar** |
+| `SM_CallWaitAAbar` | ev2 | saw **Abar -> A** |
+| `SM_CallWaitL1L2` | ev13 | its own CProbing finished receiving L1+L2 |
+| `SM_CallSecondB` | ev3 | saw 2nd **A -> Abar** |
+
+The answerer's first move, `AnsA -> AnsABar`, is itself gated on ev5 (it heard
+the caller's steady tone B). So the caller cannot advance until the answerer
+emits **a clean 2400 Hz tone A held unbroken for at least 20 ms** -- the new
+blob's shared tone detector `hsfengine4449_` requires **160 consecutive** hits
+(counter at `CRxV34+0x6054`, reset to 0 on any miss); the old blob required
+100, i.e. 12.5 ms.
+
+**Where we are: the caller is parked in `SM_CallB`**, emitting 1200 Hz at
+constant magnitude with no phase reversals, having never received even ev1 (saw
+tone A). Its RX never left `CALL_ADETECT1`.
+
+**And the answerer never emits tone A.** Measured: 2400 Hz energy IS present at
+a steady 0.58 relative, but it does not vary and it is accompanied by 6600 Hz
+at 0.97 -- it is the **4x image of probe tone 600 Hz**, a component of the
+stretched comb, not a tone A emission. Tone A aliased to 6400 Hz is absent
+(0.16). The answerer emits the L1/L2 probe continuously from the moment V.8
+ends, at 4x frequency, and never emits the pure tone the caller is waiting for.
+
+### There are no Phase 2 timeouts, and that is correct
+
+No Phase 2 TX state has a timeout; `SM_CallB` exits only on ReadEvent(0) or
+sample-block exhaustion. The single bail-out in `SM_CALL_ADETECT1` is armed only
+when `config[+0x34c]==5 && config[+0x668]==1`, the **retrain** path, which is
+not taken on first-time training. The generic `StandardTimeout__9CRxV34Symfii`
+is referenced only from Phase 3/4 states. **So "our modems never time out" is
+correct behaviour, not a missing tick** -- do not go looking for an undelivered
+timer.
+
+### The concrete lead: which CTxV34 vtable the answerer gets
+
+There are three CTxV34-family vtables, and one of them bypasses answer-side
+Phase 2 entirely:
+
+| vptr slot | `.884` (`hsfengine5374_`, full V.34) | `.802` (`hsfengine5310_`) |
+|---|---|---|
+| +0xac AnsA exit | `4734_` = ReadEvent(5) | `2732_` |
+| +0xdc -> AnsL1 | `4749_` | `2736_` = **"Tx_Info1"**, straight to INFO |
+
+`.884` is installed by the CTxV34 constructors at `0x92440 / 0x92610 / 0x927e0
+/ 0x929c0`; `.802` is installed at `0x5aa10 / 0x5acf0 / 0x5afd0 / 0x60c10 /
+0x60d20`, the V.90 / quick-connect paths. **A CTxV34 carrying `.802` never emits
+tone A or the probe.** Establishing which vtable the answerer's object receives
+is the next step.
+
+### The symmetric deadlock waiting behind this one
+
+Once tone A works, expect `CallWaitL1L2` (silent, waiting ev13 from its own
+CProbing) against `AnsL2` (**probing forever**, waiting ev7 = the caller's 2nd
+tone B). `SM_AnsL2` is event-gated with no maximum length, so if the caller's
+CProbing stalls anywhere between `L1Start` and `EndOfL2`, ev13 never fires, the
+caller never starts its 2nd B, ev7 never fires, and the answerer probes
+indefinitely -- signature: "answerer emits broadband multitone forever, caller
+silent". That is worth knowing in advance.
