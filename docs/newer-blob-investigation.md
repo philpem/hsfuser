@@ -2307,3 +2307,44 @@ does not, the question moves one step earlier -- to whether the MP/MP' exchange
 completes -- and that is the next thing to instrument. A safe route to
 `CRxV34Sym` is the prerequisite (see the caution above; deriving it from
 `CTxV34+0x2e00` kills the modem child).
+
+## The worker floor was masking a healthier state -- removed
+
+Phil's point that **multiple retrains on a bit-exact channel is itself the red
+flag** turned out to be the useful lever. The 500 ms `HSF_WORKER_MIN_MS` floor
+dates from before the adapter's contract with the engine was fixed (hardware
+slot 16, monitor 2015, the DMA page-order bug, FPU normalisation). Retested with
+those in place:
+
+| `HSF_WORKER_MIN_MS` | Tx_Data | retrains |
+|---|---|---|
+| 500 (old default path) | 6 | **7-14** |
+| 10 | 2 | **0** |
+| **0 (blob's own request, new default)** | 2 | **0** |
+
+**The retrains are gone.** Real hardware ticks the RTMgr at 10-20 ms; starving
+it 50x was never defensible, and the floor was not merely unnecessary but
+harmful. Default is now 0, i.e. honour what the blob asks for.
+`make check` passes.
+
+## Still open, and tested clean this round
+
+The receiver still never raises `RX_STARTED_DATA`, so there is still no
+`CONNECT`. Tested and **rejected** as the cause, each a legitimate
+external-surface candidate rather than an internal hack:
+
+| candidate | lever | result |
+|---|---|---|
+| ring lag between Tx read and Rx write | `HSF_RX_LAG` = 0 / +1 / -1 | identical |
+| monitor 2017 answered 0 | `HSF_MON_2017=1` | identical |
+| monitor 2012 answered 0 | `HSF_MON_2012=1` | **worse** (never reaches data mode) |
+| device capability range | `HSF_HW_CAPABLE` = 0 / 1 | identical |
+
+The `HSF_RX_LAG` lever stays: the offset between the play and record cursors is
+a real hardware property we had guessed at, and having it settable is worth
+keeping even though 0 is apparently right.
+
+**Not done, and explicitly rejected as an approach:** forcing RX->TX event 12
+from the adapter to drive `Tx_E`. The engine's own receiver is supposed to raise
+it; forging it would manufacture a connection that could not exist against real
+hardware.

@@ -733,7 +733,16 @@ static int timer_model_jiffies(void)
     return v && !strcmp(v, "jiffies");
 }
 
-#define WORKER_MIN_MS_DEFAULT 1000
+/*
+ * Was 1000.  That floor was a workaround from before the adapter's contract
+ * with the engine was fixed (hardware slot 16, monitor 2015, the DMA page
+ * order, FPU normalisation).  With those in place the floor is not merely
+ * unnecessary but harmful: honouring the blob's own request gives stable data
+ * mode with ZERO retrains, where a 500 ms floor produced 7-14 retrains per
+ * call.  Real hardware ticks the RTMgr at 10-20 ms; starving it 50x was never
+ * defensible.  HSF_WORKER_MIN_MS still overrides.
+ */
+#define WORKER_MIN_MS_DEFAULT 0
 static uint64_t worker_min_us(void)
 {
     const char *v = getenv("HSF_WORKER_MIN_MS");

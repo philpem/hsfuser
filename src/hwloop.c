@@ -220,8 +220,17 @@ static int HW_NewModemMonitor(void *self, unsigned long code, void *a, void *b)
 {
     (void)self; (void)a; (void)b;
     T("New ModemMonitor code=%lu", code);
-    /* 2012 probes optional monitor data and has no payload here. */
-    if (code == 2012) return 0;
+    /*
+     * 2012 and 2017 are answered 0 on the same reasoning that turned out to be
+     * WRONG for 2015 -- which was load-bearing and, answered 0, mis-drove the
+     * datapump for the whole call.  Make both settable so the assumption can be
+     * tested rather than inherited.  HSF_MON_2012 / HSF_MON_2017.
+     */
+    if (code == 2012) {
+        const char *v = getenv("HSF_MON_2012");
+        if (v && *v) { if (b) *(unsigned long *)b = (unsigned long)atoi(v); return 1; }
+        return 0;
+    }
     /* 2013 asks for the active gain-table index.  The GPL hardware path
      * returns that value through the output pointer; leaving it untouched
      * makes the newer blob consume stack garbage as a coefficient pointer.
@@ -272,6 +281,8 @@ static int HW_NewModemMonitor(void *self, unsigned long code, void *a, void *b)
         return (v && !atoi(v)) ? 0 : 1;
     }
     if (code == 2017) {
+        const char *v = getenv("HSF_MON_2017");
+        if (v && *v) { if (b) *(unsigned long *)b = (unsigned long)atoi(v); return 1; }
         return 0;
     }
     /* Other monitor codes have no synthetic PCI status to report. */
@@ -748,7 +759,30 @@ static void deliver_one(struct hwloop *h, int idx)
     /* The rings are circular and a block never straddles the end when
      * ring % block == 0. */
     if (h->staged) {
-        memcpy(h->rxLine + h->staged_pos, h->stage_rx, n * sizeof(uint16_t));
+        /*
+         * Where the receive block lands in the ring relative to where the
+         * transmit block was taken from.
+         *
+         * Real hardware has two independent DMA cursors: the play engine is
+         * draining Tx some distance behind where the codec is filling Rx, so
+         * the engine does not expect the newly arrived Rx block to sit at the
+         * same index it just supplied Tx from.  We have always used the same
+         * index for both, which is a guess, and it is exactly the kind of
+         * contract detail that self-synchronising training tolerates and data
+         * mode does not.  HSF_RX_LAG gives that offset in BLOCKS so it can be
+         * established rather than assumed.
+         */
+        unsigned pos = h->staged_pos;
+        const char *lg = getenv("HSF_RX_LAG");
+        if (lg && *lg) {
+            long blk = atol(lg);
+            long off = blk * (long)n;
+            long p = (long)h->staged_pos + off;
+            long ring = (long)h->ringSamples;
+            p %= ring; if (p < 0) p += ring;
+            pos = (unsigned)p;
+        }
+        memcpy(h->rxLine + pos, h->stage_rx, n * sizeof(uint16_t));
         wav_tick(h, idx, n);
     }
     h->cursor = (h->cursor + n) % h->ringSamples;
