@@ -209,9 +209,14 @@ char *F(OsStrnCpy)(char *d, char *s, size_t n)
          * 0.5 should remove the overflow entirely.
          */
         {
-            const char *sc = getenv("HSF_TXGAIN_SCALE");
+            /*
+             * HSF_TXGAIN sets the gain to an ABSOLUTE value.  An earlier
+             * version multiplied it, which compounded across transitions and
+             * made the results uninterpretable -- do not reintroduce that.
+             */
+            const char *sc = getenv("HSF_TXGAIN");
             if (sc && *sc && gain != 0.0f) {
-                float ng = gain * (float)atof(sc);
+                float ng = (float)atof(sc);
                 memcpy((unsigned char *)base + 0x2e34, &ng, sizeof ng);
                 gain = ng;
             }

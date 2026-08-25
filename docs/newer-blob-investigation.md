@@ -1465,3 +1465,31 @@ At 0.5x the caller stalls after five states: the tone is clean but too quiet for
 the far end's detector. **The usable window is narrow and sits just below the
 shipped level**, which is consistent with a design that intends to run at full
 scale and is defeated by a one-count overshoot.
+
+### Correction: the gain-scaling experiment was confounded
+
+`HSF_TXGAIN_SCALE` **multiplied** the gain at every state transition, so it
+compounded across transitions rather than applying once. The consequences are
+visible in a robust fit (iteratively rejecting the corrupted samples) of the
+caller's Tone B:
+
+| scale | robust amp | clean samples | ratio to prediction |
+|---|---|---|---|
+| 1.0 | 13872.6 | 92.5 % | 2.03 |
+| 0.9 | **13872.6** | **92.5 %** | 2.25 |
+| 0.5 | 3423.0 | 100 % | 1.00 |
+| 0.25 | 855.6 | 100 % | 0.50 |
+
+Scale 0.9 gives **byte-identical** output to 1.0, and 0.5 to 0.25 is a factor of
+four rather than two. Neither is consistent with a single linear scaling, so the
+earlier conclusions drawn from it -- "halving the gain eliminates the
+corruption" and "the handshake progresses at 0.9" -- **are not safely
+attributable to the transmit level** and are withdrawn pending a clean
+measurement. The variable has been replaced with `HSF_TXGAIN`, which sets an
+absolute value.
+
+What does survive from that experiment, because it does not depend on the
+scaling being linear: at some reduced level the corruption disappears entirely
+(100 % clean samples at both 0.5 and 0.25) and the state machines progress
+further than they ever do as shipped. The level is still implicated; the
+quantitative relationship is not yet established.
