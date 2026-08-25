@@ -2005,3 +2005,39 @@ place disabled as a documented negative.
 Sending a payload at a fixed block count disrupts training outright
 (`connect=0/0`, no `Tx_Data`); sending it gated on real data mode disconnects
 both ends immediately, as above. Neither keeps the modems in data mode.
+
+## The answerer was hearing the caller's DTMF while still on-hook
+
+Phil heard a DTMF digit in `answer.wav`'s **receive** channel about 5 s in, before
+the answering modem had any business hearing anything. Confirmed: at t=4.75 s the
+answerer's RX carried **696 + 1208 Hz** -- DTMF digit "1" -- at rms 7332, while
+its own TX was still silent.
+
+Cause: `HSF_DIAL_QUIET_BLOCKS` defaulted to **0**, which disables the
+`dial_done` gate entirely (`l[i].dial_done = l[i].dialled`). So `dial_done`
+became true the moment dialling *started* rather than when it finished, ringing
+began mid-DTMF, and the far end answered while the caller was still dialling:
+
+    line 0 (originate) OFF-HOOK at block 251 = 2.0 s
+    originate >> ATDT1
+    line 1 (answer)    OFF-HOOK at block 613 = 4.9 s   <-- during the DTMF
+
+Fixed by defaulting the gate to **25 blocks (200 ms) of quiet**. Measured:
+
+| `HSF_DIAL_QUIET_BLOCKS` | answer off-hook | DTMF windows in answerer RX |
+|---|---|---|
+| 0 (old default) | block 613 | **1** |
+| **25 (new default)** | block 648 | **0** |
+
+After the fix the answerer's receive channel is **silent until it goes off-hook**
+at block 648, with its own TX starting at t=5.75 s and RX still zero.
+
+This is the second sequencing defect of the same family: the first was the
+engine's single-sample off-hook click being read as "dialling has begun"
+(fixed earlier by requiring two voiced blocks); this one is the quiet gate
+never having been enabled, so "dialling has finished" meant "dialling has
+started".
+
+**It does not fix the connection** -- still `connect=0/1` with the data-mode
+retrain -- but a modem receiving DTMF while on-hook is wrong regardless, and it
+was polluting the answerer's detectors during call setup.

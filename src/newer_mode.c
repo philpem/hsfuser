@@ -713,13 +713,19 @@ static int spawn_line(struct line *l, const char *self, const char *role)
     return 0;
 }
 
+static unsigned long g_blocks;
 static void service_ctl(struct line *l, int i)
 {
     char msg[64];
     while (link_poll_ctl(l->ctl, msg, sizeof(msg))) {
-        if (!strcmp(msg, LINK_MSG_OFFHOOK)) l->offhook = 1;
-        else if (!strcmp(msg, LINK_MSG_ONHOOK)) {
+        if (!strcmp(msg, LINK_MSG_OFFHOOK)) {
+            l->offhook = 1;
+            printf("[newer exchange] line %d OFF-HOOK at block %lu\n", i, g_blocks);
+            fflush(stdout);
+        } else if (!strcmp(msg, LINK_MSG_ONHOOK)) {
             l->offhook = 0; l->dialled = 0;
+            printf("[newer exchange] line %d ON-HOOK at block %lu\n", i, g_blocks);
+            fflush(stdout);
         } else if (!strcmp(msg, "CONNECT")) {
             l->connected = 1;
             printf("[newer exchange] line %d CONNECT\n", i);
@@ -786,7 +792,15 @@ static int newer_exchange(const char *self)
      * transmitting. With the gate on, the default path goes from 4/4 to 0/4.
      * The two requirements genuinely conflict and are not yet reconciled.
      */
-    const unsigned long dial_quiet = env_blocks("HSF_DIAL_QUIET_BLOCKS", 0);
+    /*
+     * Default 25 blocks (200 ms) of quiet, not 0.  With the gate disabled,
+     * `dial_done` became true the moment dialling STARTED, so ringing began
+     * mid-DTMF and the far end answered while the caller was still dialling --
+     * audible as a DTMF digit in the answerer's RECEIVE channel at ~4.9 s,
+     * before it had any business hearing anything.  Requiring the line to fall
+     * quiet first makes `dial_done` mean what it says.
+     */
+    const unsigned long dial_quiet = env_blocks("HSF_DIAL_QUIET_BLOCKS", 25);
     const int txlog = getenv("HSF_TXLOG") && atoi(getenv("HSF_TXLOG"));
     const unsigned long max_blocks = run_blocks();
     int answered = 0;
@@ -797,6 +811,7 @@ static int newer_exchange(const char *self)
         for (int i = 0; i < 2; i++)
             if (link_read_all(l[i].audio, tx[i], LINK_BLOCK_BYTES) < 0)
                 goto done;
+        g_blocks = blocks;
         for (int i = 0; i < 2; i++) {
             service_ctl(&l[i], i);
             /* Two consecutive voiced blocks (32 ms) -- see voiced(). */
