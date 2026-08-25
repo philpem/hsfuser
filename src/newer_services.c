@@ -182,6 +182,8 @@ UINT32 F(OsStrLen)(char *s) { return (UINT32)strlen(s); }
  * which is otherwise invisible from outside the blob.
  */
 extern const unsigned char *newer_tx_obj;
+extern const unsigned char *newer_rx_obj;
+const unsigned char *newer_rx_obj;
 char *F(OsStrnCpy)(char *d, char *s, size_t n)
 {
     if (n == 50 && s && *s && getenv("HSF_STATE_TRACE")) {
@@ -206,6 +208,16 @@ char *F(OsStrnCpy)(char *d, char *s, size_t n)
         memcpy(&role, base + 0x2e4c, sizeof role);
         int is_tx = (role <= 1) && (gain == 0.0f || (gain > 0.01f && gain < 100.0f));
         if (is_tx) newer_tx_obj = base;
+        else {
+            /*
+             * Not a CTxV34 name, so it came from CRxV34::GotoState
+             * (hsfengine4434_), which passes d = this+0x5d60 with the live RX
+             * state index at this+0x5d58.  The RECEIVER is what actually
+             * matters: the originator's TX reaches data mode but its RX never
+             * does, and the CONNECT gate needs both.
+             */
+            newer_rx_obj = (const unsigned char *)d - 0x5d60;
+        }
         /* CGentone at +0x2e04: acc +0x0, inc +0x4, table +0x10, amp +0x14. */
         float amp = 0.0f; unsigned int inc = 0;
         memcpy(&inc, base + 0x2e04 + 0x04, sizeof inc);
@@ -342,6 +354,23 @@ int newer_in_data_mode(void)
 
 void newer_state_poll(void)
 {
+    static unsigned lastrx = 0xffffffff;
+    if (newer_rx_obj && getenv("HSF_STATE_TRACE")) {
+        unsigned ridx = 0;
+        memcpy(&ridx, newer_rx_obj + 0x5d58, sizeof ridx);
+        if (ridx != lastrx) {
+            lastrx = ridx;
+            fprintf(stderr, "[hsf-new:rxstate] role=%s rxidx=0x%02x\n",
+                    role_tag(), ridx);
+        }
+    }
+    /*
+     * NOTE: an attempt to reach the CRxV34Sym data receiver by treating
+     * CTxV34+0x2e00 as a CMsg pointer mated to CRxV34Sym+0x388c is WRONG --
+     * it read index 0 and dereferencing it killed the modem child mid-call
+     * (run ended at block 1911 of 12000).  Do not reintroduce without
+     * establishing the real relationship first.
+     */
     static unsigned last = 0xffffffff;
     if (!newer_tx_obj || !getenv("HSF_STATE_TRACE")) return;
     unsigned idx = 0, cnt = 0, lim = 0, cont = 0;

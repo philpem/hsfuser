@@ -2041,3 +2041,83 @@ started".
 **It does not fix the connection** -- still `connect=0/1` with the data-mode
 retrain -- but a modem receiving DTMF while on-hook is wrong regardless, and it
 was polluting the answerer's detectors during call setup.
+
+# THE DEFECT: the originator's RECEIVER never enters data mode
+
+2026-08-25, established by tracing both endpoints simultaneously under gdb.
+
+## Correction: "both sides reach data mode" was only true of the transmitters
+
+`CTxV34+0xa14`, which `newer_state_poll()` reads, is the **TX** state machine.
+Modem events on the two endpoints:
+
+    [originate] 1000 TX_STARTED_DATA  x3
+    [originate] 1001 RX_STARTED_DATA  x0     <-- NEVER
+    [answer]    1000 x3, 1001 x3, 1002 STARTED_DATA x3  -> CONNECT
+
+**The originator's V.34 receiver never enters data mode**, and everything else
+follows from it.
+
+## How CONNECT is gated
+
+`CModemEventCallBack` = `hsfengine2540_` @ `.text+0x22960`, jump table at
+`.rodata+0x1530`, index `eventCode-0x3e8` (events 1000..1062):
+
+    1000 TX_STARTED_DATA -> elem+0x94 = 1
+    1001 RX_STARTED_DATA -> elem+0x90 = 1
+    0x22bdd  if (elem+0x94 == 1)             /* TX started */
+    0x22c15     if (elem+0x90 != 1) goto ... /* *** THE GATE: needs RX too *** */
+                post 1002 STARTED_DATA -> Notify(devmgr, 0, 1)
+
+then `DevMgr` 0x39 -> `DataSessionEventHandler` (`hsfengine564_` @ `0x8d50`) ->
+`UpdateCarrierInfo(fNotify=1)` (`hsfengine579_` @ `0x7700`) -> AT event 0x10008
+-> `AtEventsMonitoring` (`hsfengine31_` @ `0x2bf40`) -> `DteReportCarrier`
+(`+MCR:`, `+MRR:`) and `DteReportConnect` (`+ER:`, `+DR:`, `CONNECT <rate>`).
+
+With RX never starting, the gate at `0x22c15` never opens on the originator, so
+`UpdateCarrierInfo` is never called at all and the AT layer never sees 0x10008.
+
+## The 1.048 s "timeout" is not a timer
+
+It is the interval from the TX machine entering `Tx_Data` to the element giving
+up because RX never joined, at which point it issues `STARTED_RETRAIN` (1011).
+No V.42 detection window, MP/E timeout or data watchdog is involved.
+
+**Data mode is already sustainable.** Confirmed independently here:
+
+| `HSF_WORKER_MIN_MS` | Tx_Data entries | retrains | result |
+|---|---|---|---|
+| 250 | 2 | **0** | data mode held, no CONNECT |
+| 500 | 6 | 14 | `CONNECT 33600`, `connect=0/1` |
+| 1000 | 0 | 0 | never reaches data mode |
+
+So worker pacing selects *which* failure occurs, not whether RX starts.
+
+## V.42 is a consequence, not a cause
+
+The EC config reader `hsfengine2213_` @ `0xb7f0` prints
+`>>>EC_ERROR: QueryConfiguration(CFGMGR_EC_PARAMS) FAILED` on failure, and
+**that string appears in no capture** while other `OsDebugPrintf` output does
+reach stderr. `+ER: NONE` is printed because LAPM has not come up at carrier
+time -- and it cannot, because V.42 needs both ends. No config record we refuse
+is gating it.
+
+Note an architectural divergence from the 2000 driver: there, AT event 1
+(CONNECT) is raised only from the V.42/EC completion path, with carrier separate.
+The newer engine **merges both into AT code 0x10008 raised from the carrier
+path**, with one-shot latches at `atp+0x278` (carrier) and `atp+0x27c` (connect).
+
+## What must happen
+
+**The originator's V.34 receiver must reach data mode and raise modem event
+1001.** Nothing else is required: with 1000 and 1001 both set the element posts
+1002, the notification chain runs, and the DTE prints CONNECT.
+
+## Instrumentation caution
+
+An attempt to reach `CRxV34Sym` by treating `CTxV34+0x2e00` as a CMsg pointer
+mated to `CRxV34Sym+0x388c` is **wrong** -- it read index 0 and dereferencing it
+killed the modem child mid-call (run ended at block 1911 of 12000). The RX
+*pre-symbol* machine is reachable: `CRxV34::GotoState` passes `d = this+0x5d60`
+with the live index at `this+0x5d58`, giving originator states 0x05-0x15 and
+answerer states 0x17-0x28.
