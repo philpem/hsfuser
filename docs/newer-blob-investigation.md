@@ -1121,3 +1121,48 @@ defects above -- particularly the answer-side L1 counter that is never reset,
 which would make `SM_AnsL1` fall through to `SM_AnsL2` after a single sample and
 leave the answerer probing indefinitely, which is exactly the observed
 behaviour.
+
+## Chasing the L1 counter: the asymmetry is real, its consequence is not established
+
+Verified 2026-08-25 directly in the disassembly. Both transitions call
+`hsfengine4717_` (GotoState) then `hsfengine4692_` (InitLineProbing), and write
+the destination state name -- `'CallL1'` at `.rodata.str1.1+0x298e`, `'AnsL1'`
+at `+0x29f1`. The difference is one instruction:
+
+    CALL side, hsfengine4742_ @ 0x93c90:
+        93cb4:  call  <InitLineProbing>
+        93cb9:  mov   DWORD PTR [ebx+0xa50],0x0     <-- resets the counter
+
+    ANSWER side, hsfengine4749_ @ 0x94680:
+        9469b:  call  <GotoState>
+        946aa:  jmp   <InitLineProbing>             <-- tail-call, no reset
+
+`SM_AnsL1` (`hsfengine4775_` @ `0x946b0`) then emits one sample per iteration,
+increments `[+0xa50]`, and leaves when it exceeds `0x9ff` -- 2560 samples =
+160 ms at 16 kHz, the spec's L1 duration -- with **no reset on entry**.
+
+**But the counter is shared, and other states reset it.** `[+0xa50]` is written
+in nine places in the CTxV34 range, including `hsfengine4729_` (SM_TxSyncCount,
+the Phase 2 entry state) which both increments it and clears it at `0x932e3`,
+and `AnsThirdA` uses the same counter with a limit of 799. So the missing reset
+shortens L1 by whatever the previous state left behind; it only collapses L1 to
+a single sample if that value already exceeds 2559.
+
+**The evidence offered for the collapse does not discriminate.** L1 carries a
++6 dB scale (`ds:0x6a8` = 1.9953), so a full L1 should show 160 ms about 6 dB
+above the level that follows. Measured at probe onset:
+
+| | first 160 ms vs later |
+|---|---|
+| OEM (stalls) | -0.27 dB |
+| legacy 47360 (**reached CONNECT 33600**) | -0.00 dB |
+| legacy 47361 (**reached CONNECT 33600**) | +0.79 dB |
+
+**No capture shows the step, including the two that trained successfully.** So
+the absence of a +6 dB step says nothing about whether L1 ran, and the
+fall-through inference from it is withdrawn.
+
+The asymmetry against the old module is still a real divergence worth keeping on
+file -- old `SM_AnsSecondA__6CTxV34Ps` does clear its equivalent counter
+(`mov [esi+0x4668],0` @ `0x1fa4d`) -- but it is not established as the cause of
+anything we observe, and it does not explain the 4x frequency error at all.
