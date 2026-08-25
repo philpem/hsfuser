@@ -2348,3 +2348,55 @@ keeping even though 0 is apparently right.
 from the adapter to drive `Tx_E`. The engine's own receiver is supposed to raise
 it; forging it would manufacture a connection that could not exist against real
 hardware.
+
+## External-surface candidates tested this round -- all negative
+
+Working from the premise that the OEM core works against OEM hardware, so any
+defect must be on our side of the interface:
+
+| candidate | lever | result |
+|---|---|---|
+| worker floor starving the RTMgr | `HSF_WORKER_MIN_MS` | **FIXED** -- retrains 7-14 -> **0** |
+| ring lag, Tx read vs Rx write | `HSF_RX_LAG` 0/+1/-1 | identical |
+| monitor 2017 answered 0 | `HSF_MON_2017=1` | identical |
+| monitor 2012 answered 0 | `HSF_MON_2012=1` | worse |
+| device-capability range | `HSF_HW_CAPABLE` 0/1 | identical |
+| `ModemConfigure` return | `HSF_CFG_RET` 1/0 | identical |
+| hardware-table misalignment on the critical path | see below | **eliminated** |
+
+### The critical-path slots are correctly assigned
+
+The real module's exported table was resolved from its `.data` relocations --
+a 29-entry contiguous run of thunk pointers, each thunk of the form
+`mov 0xNN[eax],reg ; jmp reg`, giving slot -> vtable offset. **That table is a
+different contract from the 41-slot one this engine uses** (29 entries, and its
+slot 6 resolves to a one-argument function that checks DaaType, i.e. an
+on/off-hook primitive), so it must not be mapped onto ours.
+
+For the engine we actually drive, the call shapes settle it directly:
+
+    New ModemMonitor code=27, 2012, 2013, 2015, 2017
+    ModemControl    code=2002, 2007
+    ModemConfigure  code=90002, 90003
+    SetDAARelay     code=0, 3, 5
+
+Codes arrive as argument 2 on slots 6/7/8, and `HSF_MON_2015` provably changes
+datapump behaviour, so those three are genuinely the 4-argument
+monitor/control/configure. Slot 16 is genuinely `SetDAARelay`. **No misalignment
+remains on any slot the engine calls.**
+
+## Status
+
+Two instances of the OEM core do **not** yet connect. The answerer reaches
+`CONNECT 33600`; the originator's receiver never raises `RX_STARTED_DATA`, so
+the gate at `.text+0x22c15` never opens.
+
+The single next step, from the analysis rather than from guessing, is to
+establish **whether the RX symbol machine ever reaches `E_DET` (state 24)**.
+That decides between two very different faults: if it does not reach `E_DET`,
+the problem is earlier, in the MP/MP' exchange; if it does and still never
+raises the event, the problem is in what it is being fed. The prerequisite is a
+**safe route to `CRxV34Sym`** -- the verified anchor is `CRxV34 = d - 0x5d60`
+from an RX state name, and `CRxV34Sym` must be found from a confirmed field of
+`CRxV34`, not by guessing an offset (deriving it from `CTxV34+0x2e00` killed the
+modem child mid-call).

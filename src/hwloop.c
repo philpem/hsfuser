@@ -326,7 +326,22 @@ static int HW_ModemControl(void *self, unsigned long code, void *a, void *b)
 }
 
 static int HW_ModemConfigure(void *self, unsigned long code, void *a, void *b)
-{ (void)self; (void)a; (void)b; T("ModemConfigure code=%lu", code); return 1; }
+{
+    (void)self; (void)a; (void)b;
+    T("ModemConfigure code=%lu", code);
+    /*
+     * Returns 1 unconditionally on the same reasoning that proved WRONG for
+     * ModemControl 2000/2002, where the real module declines codes outside its
+     * jump table and answering "succeeded" told the engine a configuration had
+     * been applied that had not.  HSF_CFG_RET makes the answer settable so the
+     * assumption can be tested rather than inherited.
+     */
+    {
+        const char *v = getenv("HSF_CFG_RET");
+        if (v && *v) return atoi(v);
+    }
+    return 1;
+}
 
 static int HW_EnableInterrupts(void *self)
 {
