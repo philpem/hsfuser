@@ -60,6 +60,7 @@ extern void newer_engine_unlock(void);
 extern void newer_time_advance(UINT32 samples);
 extern void newer_diag_setup(void);
 extern void newer_diag_poll(void);
+extern void newer_state_poll(void);
 extern int newer_modem_ready(void);
 
 /* The synthetic DAA has no relay, so the harness forces the hook state. That
@@ -272,6 +273,10 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
         hwloop_exchange();
         newer_engine_lock();
         if ((blocks % 25) == 0) newer_diag_poll();
+        /* Recover the training states the OsStrnCpy hook cannot see: the
+         * symbol-rate state machine discards its name, but both machines
+         * maintain the live index at CTxV34+0xa14. */
+        if ((blocks % 2) == 0) newer_state_poll();
         hwloop_deliver();
         newer_time_advance(LINK_BLOCK_SAMPLES);
         UINT32 n = F(ComCtrl_Read)(

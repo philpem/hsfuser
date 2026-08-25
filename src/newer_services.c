@@ -181,6 +181,7 @@ UINT32 F(OsStrLen)(char *s) { return (UINT32)strlen(s); }
  * turns that into a complete runtime trace of the datapump state machine,
  * which is otherwise invisible from outside the blob.
  */
+extern const unsigned char *newer_tx_obj;
 char *F(OsStrnCpy)(char *d, char *s, size_t n)
 {
     if (n == 50 && s && *s && getenv("HSF_STATE_TRACE")) {
@@ -192,10 +193,19 @@ char *F(OsStrnCpy)(char *d, char *s, size_t n)
          * no debugger, and without needing to find the object any other way.
          * +0x2e4c is the role flag (1 = originate).
          */
+        /*
+         * d - 0xa18 is only a CTxV34 base when the name came from the
+         * sample-rate state machine (hsfengine4717_).  CRxV34::GotoState
+         * passes d = this+0x5d60, so applying the same offset to an RX-state
+         * name reads unrelated memory -- every gain/role column on an RX line
+         * was meaningless.  Validate with the role flag before trusting it.
+         */
         const unsigned char *base = (const unsigned char *)d - 0xa18;
         float gain = 0.0f; unsigned long role = 0;
         memcpy(&gain, base + 0x2e34, sizeof gain);
         memcpy(&role, base + 0x2e4c, sizeof role);
+        int is_tx = (role <= 1) && (gain == 0.0f || (gain > 0.01f && gain < 100.0f));
+        if (is_tx) newer_tx_obj = base;
         /* CGentone at +0x2e04: acc +0x0, inc +0x4, table +0x10, amp +0x14. */
         float amp = 0.0f; unsigned int inc = 0;
         memcpy(&inc, base + 0x2e04 + 0x04, sizeof inc);
@@ -294,6 +304,48 @@ BOOL F(OsFloatSuffix)(int id)
     }
 #endif
     return 1;
+}
+
+/*
+ * The invisible half of the training path.  Only two of the blob's four state
+ * setters copy the state NAME through OsStrnCpy; the symbol-rate machine
+ * (hsfengine4718_) discards it, so Tx_S / Tx_SBar / Tx_PP / Tx_Trn_Phase3 /
+ * Tx_J / Tx_Trn_Phase4 / Tx_MP / Tx_E / Tx_Data never appear in the trace.
+ * Both machines DO maintain the live state index at CTxV34+0xa14, so polling
+ * that recovers the whole sequence.
+ */
+const unsigned char *newer_tx_obj;
+
+static const char *tx_state_name(unsigned idx)
+{
+    switch (idx) {
+    case 0x19: return "TxReTrainWait75ms"; case 0x20: return "Tx_S";
+    case 0x21: return "Tx_SBar";           case 0x22: return "Tx_PreMD";
+    case 0x23: return "Tx_MD";             case 0x24: return "Tx_PP";
+    case 0x25: return "Tx_Trn_Phase3";     case 0x26: return "Tx_WaitForResEchoCalc";
+    case 0x27: return "Tx_J";              case 0x28: return "Tx_Jtag";
+    case 0x29: return "Tx_Trn_Phase4";     case 0x2a: return "Tx_MP";
+    case 0x2b: return "Tx_E";              case 0x2c: return "Tx_B1";
+    case 0x2d: return "Tx_Data";           case 0x2e: return "TxDown";
+    default:   return NULL;
+    }
+}
+
+void newer_state_poll(void)
+{
+    static unsigned last = 0xffffffff;
+    if (!newer_tx_obj || !getenv("HSF_STATE_TRACE")) return;
+    unsigned idx = 0, cnt = 0, lim = 0, cont = 0;
+    memcpy(&idx,  newer_tx_obj + 0xa14, sizeof idx);
+    if (idx == last) return;
+    last = idx;
+    memcpy(&cnt,  newer_tx_obj + 0xa50, sizeof cnt);
+    memcpy(&lim,  newer_tx_obj + 0x2d88, sizeof lim);
+    memcpy(&cont, newer_tx_obj + 0xa4c, sizeof cont);
+    const char *nm = tx_state_name(idx);
+    fprintf(stderr, "[hsf-new:txstate] role=%s idx=0x%02x %-22s "
+            "cnt=%u lim=%u cont=0x%02x\n", role_tag(), idx,
+            nm ? nm : "(sample-rate state)", cnt, lim, cont);
 }
 
 void F(OsDebugPrintf)(const char *fmt, ...)

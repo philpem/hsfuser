@@ -1851,3 +1851,51 @@ leave `Tx_MD`.
 
 Each side waits 6-10 s in `Tx_MD` before retraining -- a patient wait, not a
 crash -- which is the signature of each end waiting on something from the other.
+
+# CORRECTION: training COMPLETES -- both sides reach data mode
+
+2026-08-25. The `Tx_MD` diagnosis was wrong, and so was the instrumentation
+that produced it.
+
+## Why the trace lied
+
+The `OsStrnCpy` hook can only see **two of the blob's four state setters**.
+The CTxV34 **symbol-rate** machine `hsfengine4718_` (`.text+0x904c0`) takes the
+same 5-argument signature and its callers still push the state name -- it simply
+**discards it**. So the entire final-training band was invisible:
+
+    invisible: Tx_S(0x20) Tx_SBar(0x21) Tx_PreMD(0x22) Tx_PP(0x24)
+               Tx_Trn_Phase3(0x25) Tx_WaitForResEchoCalc(0x26) Tx_J(0x27)
+               Tx_Jtag(0x28) Tx_Trn_Phase4(0x29) Tx_MP(0x2a) Tx_E(0x2b)
+               Tx_B1(0x2c) Tx_Data(0x2d) TxDown(0x2e)
+
+`Tx_MD` (0x23) is merely the **last visible state**, so
+`Tx_MD -> TxReTrainWait75ms` looked identical whether it hung there or sailed
+through everything and failed later. **It could not discriminate**, and my
+"symmetric failure at Tx_MD" conclusion rested on it.
+
+`Tx_MD` in fact has **no `ReadEvent` and no receive dependency at all** -- it is
+a fixed-length generator bounded at `127 x 560 = 71120` samples = 4.445 s. It
+cannot hang.
+
+## What actually happens
+
+Both machines maintain a live state index at `CTxV34+0xa14`. Polling it every
+two blocks (`newer_state_poll`) recovers the invisible sequence, and both roles
+run the **complete** V.34 training every attempt:
+
+    Tx_MD -> Tx_S -> Tx_SBar -> Tx_PP -> Tx_Trn_Phase3
+     -> Tx_WaitForResEchoCalc -> Tx_J -> Tx_Trn_Phase4 -> Tx_MP -> Tx_B1
+     -> Tx_Data -> TxReTrainWait75ms -> (restart)
+
+**Deepest index reached: 0x2d = `Tx_Data`, on BOTH roles.** Training is not the
+problem. The modems complete V.34, enter data mode, and immediately retrain out
+of it -- four times -- before giving up with `NO CARRIER`.
+
+## Also fixed: a real bug in the hook
+
+`base = d - 0xa18` is only valid for CTxV34 names. `CRxV34::GotoState`
+(`hsfengine4434_`) passes `d = this+0x5d60`, so every RX-state line
+(`ANS_WAIT2`, `ANS_INFO1C`, `ANS_ABSTRACTSTATE`, ...) was reading gain, role and
+gentone from unrelated memory. Those columns were meaningless on RX lines. The
+hook now validates the role flag before trusting the base.
