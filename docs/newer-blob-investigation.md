@@ -3046,3 +3046,46 @@ lifted, and the working configuration collapses to
     HSF_WORKER_MIN_MS=500 HSF_DIAL=1 ./build/hsfuser-oem newer-exchange
 
 with no diagnostic environment at all.
+
+## The originator does not die at 20 s -- the recording does
+
+Phil noted the sample-clock originator capture stops at 20.7 s against the
+answerer's 158.8 s, right where a calling modem would mute its speaker and start
+passing data. The timing is a coincidence: **the child does not die.** Its tick
+counter reaches the end of the run:
+
+    [newer modem] originate tick 20000
+
+What stops is the *capture*. `hwloop_capture()` -- which writes the WAV -- lives
+in the first engine-lock region, and the time-bounded acquire added to break the
+sample-clock deadlock skips that whole region on a miss. Counting them:
+
+| child | cap-done | cap-skipped | captured |
+|---|---|---|---|
+| **originate** | 2627 | **17374** | **13.1 %** |
+| answer | 19876 | 125 | 99.4 % |
+
+2583 recorded blocks is exactly the 20.7 s file. The audio was never missing;
+it was never written.
+
+**On the wall clock -- the configuration that connects -- capture is 100 %**, so
+no capture in this document before the timed-lock change is affected:
+
+| clock | originate captured | answer captured | callbacks orig/answ |
+|---|---|---|---|
+| wall (working config) | **100.0 %** | 99.4 % | 317 / 315 |
+| sample | 13.1 % | 99.4 % | 960 / 6608 |
+
+### But the starvation underneath it is real, and it is one-sided
+
+Raising the capture region's bound from 2 ms to 50 ms only moved it from 13.1 %
+to 24.8 %. So the originator's engine lock is unavailable **for longer than
+50 ms on about three quarters of its blocks**, while the answerer's is free
+99.8 % of the time -- and measured callback duration is under 0.01 ms on both.
+Short, infrequent callbacks cannot hold a lock for 50 ms, so something else on
+the originator is holding it, and only under the sample clock.
+
+That asymmetry is worth pursuing: it is the same side that never leaves E_DET.
+It is *not* the cause of the wall-clock failure, though, because there the
+originator gets 100 % of its blocks and still fails -- so this is a property of
+the sample-clock path, not the underlying V.34 fault.

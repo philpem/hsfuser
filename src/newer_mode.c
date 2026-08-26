@@ -281,7 +281,21 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
          * second lock loops straight back into this one, and the audio stops
          * exactly as before.
          */
-        if (newer_engine_lock_timeout(2)) {
+        /*
+         * Longer bound than the second region (50 ms rather than 2 ms).
+         *
+         * This region contains hwloop_capture(), which writes the WAV. A miss
+         * here does not just cost a block of engine work, it silently drops a
+         * block of the RECORDING -- and a capture with holes in it is a
+         * diagnostic that lies. At 2 ms the originator lost 87 % of its audio
+         * under the sample clock (13.1 % captured, 17374 blocks skipped),
+         * which read as the child dying 20 s into a 159 s call.
+         *
+         * Still bounded, because blocking indefinitely is what deadlocked the
+         * harness in the first place; 50 ms is far longer than any observed
+         * callback (dur_mean under 0.01 ms) while still guaranteeing progress.
+         */
+        if (newer_engine_lock_timeout(50)) {
             STEP("modemlink_service"); modemlink_service();
             STEP("hwloop_capture");    hwloop_capture();
             STEP("cap-done");

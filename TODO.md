@@ -26,12 +26,22 @@ an identical result, so use `HSF_TXGAIN=1.0` — **-9.3 dB against DTMF instead 
 -19.2 dB**, halving the step for free. Still a diagnostic write to an engine
 field, but a less distorted starting point for item 5.
 
-## 2. Why does the originator child die at ~20.7 s under the sample clock?
+## 2. Originator "dying" at 20.7 s  (DIAGNOSED — it was not dying)
 
-Blocks evaluating the audio-locked timer at all — every sample-clock result so
-far describes a run with one modem absent for seven eighths of it. The child
-dies with no `exit blocks=` line. Note it is the *same side* that fails to leave
-E_DET, so this may not be a separate bug.
+The child completes all 20000 ticks. What stopped was the **recording**:
+`hwloop_capture()` sits in the first engine-lock region, and the time-bounded
+acquire added to break the sample-clock deadlock skips that region on a miss.
+Originator: 2627 captured, 17374 skipped = 13.1 %, which is exactly the 20.7 s
+file. Wall clock (the working config) captures 100 %, so no earlier capture is
+affected.
+
+**Still open, and one-sided:** raising the capture bound 2 ms -> 50 ms only got
+13.1 % -> 24.8 %, so the originator's engine lock is unavailable for >50 ms on
+~3/4 of its blocks while the answerer's is free 99.8 % of the time — with
+measured callback duration under 0.01 ms on both. Something holds that lock on
+the originator, only under the sample clock. Same side that never leaves E_DET,
+but *not* the cause of the wall-clock failure (there it gets 100 % of its blocks
+and still fails).
 
 ## 3. Find what raises mailbox event 14 on the answerer
 
