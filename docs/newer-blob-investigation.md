@@ -2400,3 +2400,580 @@ raises the event, the problem is in what it is being fed. The prerequisite is a
 from an RX state name, and `CRxV34Sym` must be found from a confirmed field of
 `CRxV34`, not by guessing an offset (deriving it from `CTxV34+0x2e00` killed the
 modem child mid-call).
+
+## 2026-08-25: the capture truncation was a crash, and the RX object was never found
+
+Two adapter defects, both fixed, both independent of the modem's internals.
+
+### The RX state classifier matched everything
+
+`OsStrnCpy` is hooked to catch state names. `CTxV34::GotoState` passes
+`d = this+0xa18`; `CRxV34::GotoState` passes `d = this+0x5d60`. The two were
+told apart by reading a role flag and a gain through the *TX* offsets and
+sanity-checking them:
+
+    int is_tx = (role <= 1) && (gain == 0.0f || (gain > 0.01f && gain < 100.0f));
+
+Applied to an RX-derived pointer those offsets land on unrelated memory that
+happens to satisfy both tests, so **every** name classified as TX, the `else`
+branch never ran, and `newer_rx_obj` stayed NULL for the whole run. That is why
+the receiver instrumentation produced zero lines.
+
+Both kinds of name arrive with the same `n` (50), so length is no help --
+confirmed by logging every `OsStrnCpy` call:
+
+    n=50 s=AnsA            n=50 s=ANS_BDETECT1
+    n=50 s=CallB           n=50 s=CALL_ADETECT1
+    n=50 s=Tx_Info0        n=50 s=ANS_WAIT1
+    n=50 s=TxSyncCount
+
+The name itself is the reliable discriminator: TX names are CamelCase, RX names
+are all upper case with underscores. "Contains a lower-case letter" separates
+them exactly, and costs nothing.
+
+### The 19.7 s captures were a segfault, not a timeout
+
+Runs asked for 8000 blocks and produced 2457 (19.7 s of audio), with the log
+ending mid-negotiation -- no `CONNECT`, no `NO CARRIER`, and **no
+`[newer modem] ... exit blocks=` line**, which every clean child exit prints.
+The parent's `link_read_all` was failing and taking `goto done`, i.e. a child
+had died. `timeout` was never the cause; it was set to 220 s for a run whose
+audio is 64 s.
+
+The cause is the `CRxV34Sym` poll racing the engine. `CRxV34Sym = *(CRxV34 +
+0x2cc)` is written by `hsfengine4421_` and cleared by the destructor at
+`.text+0x893c0`, so between teardown and the next poll the field can be freed
+memory. Alignment and magnitude checks do not catch that.
+
+The fix is to validate the range in the kernel instead of trusting it:
+
+    static int hsf_readable(const void *p, size_t len)
+    {
+        ...
+        ssize_t n = write(devnull, p, len);   /* EFAULT, not SIGSEGV */
+        return n == (ssize_t)len;
+    }
+
+With both fixes a 12000-block run produces the full **95.8 s** and exits
+cleanly.
+
+### HSF_TXGAIN is inert -- so it cannot be what makes runs differ
+
+A run with defaults gave `Tx_Data=0` and one with `HSF_TXGAIN=1.0` gave
+`Tx_Data=2`, which briefly looked like the transmit level mattering. It cannot
+be: this document already records, over seven runs, that writing `+0x2e34`
+leaves the emitted tone **byte-identical** at 13872.6 with peak 21578. The
+lever is inert, so the difference is run-to-run variance, and any claim built
+on a single run of each arm is worthless -- the standing rule in
+`measure-pass-rate-before-claiming-a-fix`.
+
+What survives from the level work is the arithmetic, which is unchanged: the
+signal reaching the int16 conversion is **~33203 against an INT16_MAX of
+32767**, so the engine clips *before* the adapter ever sees a sample, and no
+downstream scaling in the adapter can undo it.
+
+### Correction: "HSF_TXGAIN is inert" was wrong
+
+The retraction earlier in this file is itself withdrawn. The sweep behind it
+used 3.1623, 2.5, 2.0 and 1.5 -- **every one of which clips**, since the
+pre-filter signal is ~33203 against an INT16_MAX of 32767. Identical output
+across a set of values that all saturate is what clipping looks like, not
+evidence that the field is unused. Below the clipping point the same lever does
+work: 0.5 and 0.25 give 100 % clean samples, and 0.31623 is what produces
+`CONNECT 33600`.
+
+Dropping `HSF_TXGAIN` on that false conclusion cost 17 consecutive
+non-connecting runs (8000-30000 blocks, `HSF_WORKER_MIN_MS` 0 and 500, RX poll
+on and off) before the known-good configuration was re-read from this document
+and reproduced first time.
+
+### The originator's receiver reaches E_DET and then gives up
+
+With the RX classifier and the `CRxV34Sym` poll both working, the discriminator
+that has been open since the receiver question was first posed is now answered.
+Distinct symbol-machine states, in order of first appearance:
+
+| side | states reached |
+|---|---|
+| answer | ... 21 SECOND_TRN, **24 E_DET**, 25, **26 DATA**, 28 IDLE |
+| originate | ... 21 SECOND_TRN, **24 E_DET**, **28 IDLE** |
+
+Both receivers detect **E**. The answerer then advances 24 -> 25 -> 26 DATA and
+reports `CONNECT 33600`. The originator reaches 24 and falls straight to 28
+IDLE, never entering DATA -- so modem event 1001 `RX_STARTED_DATA` is never
+raised and the CONNECT gate at `.text+0x22c15`, which needs both `elem+0x94`
+(TX) and `elem+0x90` (RX), never closes on that side.
+
+The fault is therefore **not** in the MP/MP' exchange, which was the other
+branch: the originator gets as far as E detection. It is the single step
+between 24 and 26 -- the state the answerer passes through as 25 and the
+originator never enters.
+
+Configuration that reproduces this, first time, every time so far:
+
+    HSF_TXGAIN=0.31623 HSF_WORKER_MIN_MS=500 HSF_NEWER_BLOCKS=20000 \
+      HSF_STATE_TRACE=1 HSF_RXSYM=1 HSF_DIAL=1 ./build/hsfuser-oem newer-exchange
+
+### What state 25 is, and why it matters
+
+The symbol-machine state field `CRxV34Sym+0x38c0` has exactly **one** writer,
+`hsfengine5258_(this, state, a, b)` @ `.text+0x520e0`, which also sets `+0x38ac`
+and `+0x38b0`. Of its 41 call sites, exactly **one** passes 25: `.text+0x593c3`,
+inside `hsfengine5286_`.
+
+`hsfengine5286_` is the **E_DET (24) handler**, and it leaves for 25 on either
+of two conditions:
+
+    59352:  cmp    %eax,0x4(%esi)      ; counter esi+0x4  vs deadline esi+0x45d8
+    59355:  jg     59376               ; deadline passed -> forced path
+    5935f:  push   $0xe                ; else poll mailbox esi+0x3898 for event 14
+    5936c:  jne    593a6               ; event 14 present -> take the transition
+    ...
+    593a6:  mov    0x4(%esi),%eax
+    593ac:  mov    %eax,0x45ac(%esi)   ; stamp the entry time
+    593c0:  push   $0x19               ; state 25
+    593c3:  call   hsfengine5258_
+
+So the step out of E_DET requires **mailbox event 14**, or a sample-count
+deadline expiring. State 25 then programs an interval (`0x20be` = 8382) and
+clears `+0x383c`, `+0x14a0`, `+0x14a8`, `+0x14b4` before DATA (26).
+
+The answerer takes this transition; the originator does not -- it leaves E_DET
+downward to 28 IDLE instead. So the question is now narrow and specific:
+**why does the originator's receiver never see event 14 in mailbox `+0x3898`,
+and what aborts it out of E_DET before the deadline?**
+
+Confirmed over **4 connected runs out of 4** with the known-good invocation.
+The reached-state sets are *identical* in every run, so this is a deterministic
+property of the configuration, not a sampling artefact:
+
+    originate  {0,2,3,4,6,8,9,11,12,14,15,16,17,18,21,24,28}
+    answer     {1,2,4,8,14,15,16,17,19,20,21,24,25,26,28}
+
+The originator reaches 24 and 28 and never 25 or 26, every time. Note also that
+the configuration itself is deterministic: 4/4 reached `CONNECT 33600`, against
+0/17 without `HSF_TXGAIN`.
+
+## The retrains are a consequence of the RX failure, not a line-quality verdict
+
+Phil's reading -- repeated retrains mean the modem thinks the line is poor --
+is the right instinct, and it was worth testing properly rather than inferring.
+Three measurements, all with the working `HSF_TXGAIN=0.31623` configuration:
+
+**1. The line is mathematically perfect.** Correlating the answerer's RX
+channel against the originator's TX channel over a 6 s window in the middle of
+training:
+
+    best lag = 0 samples, correlation = 1.000000
+    error power = 0.000000  -> SNR = infinite
+    samples differing at all: 0 of 96000
+
+Not "clean" -- *bit-exact*. There is no impairment for the modem to measure.
+
+**2. Transmit level is eliminated across the whole non-clipping range.**
+
+| `HSF_TXGAIN` | retrains | Tx_Data | result | originator RX states |
+|---|---|---|---|---|
+| 0.31623 | 7 | 6 | `CONNECT 33600`, `0/1` | identical |
+| 0.5 | 7 | 6 | `CONNECT 33600`, `0/1` | identical |
+| 0.7 | 7 | 6 | `CONNECT 33600`, `0/1` | identical |
+| 1.0 | 7 | 6 | `CONNECT 33600`, `0/1` | identical |
+
+Clipping was separately confirmed absent: 0.00 % of samples at or above 32700
+across the entire call, in every second of both directions.
+
+**3. Propagation delay is eliminated, and this time the knob was verified to
+apply.** `newer_mode.c` cross-connects with zero delay where the legacy
+`exchange.c` that reached 33600 both ways has delay, line model, echo and
+drift -- a real external-surface difference, and a good suspect.
+
+| channel | measured lag | retrains | result |
+|---|---|---|---|
+| none | 0.00 ms | 7 | `CONNECT 33600`, `0/1` |
+| `CHAN_DELAY_MS=8` | 8.00 ms | 7 | `CONNECT 33600`, `0/1` |
+| `CHAN_DELAY_MS=30` | **30.00 ms** (480 samples, corr 1.000000) | 7 | `CONNECT 33600`, `0/1` |
+
+### What the retrain timing actually shows
+
+    entered Tx_Data          left for TxReTrainWait75ms      dwell
+    t=13.530 originate       t=14.633                        1.103 s
+    t=14.269 answer          t=15.531                        1.262 s
+    t=26.712 originate                                       1.103 s
+    t=39.886 originate                                       1.103 s
+
+The cycle is **exactly periodic at 13.18 s** and the data-mode dwell is
+**identical to the millisecond** every time -- 1.103 s and 1.262 s. A modem
+reacting to measured line quality does not produce a constant to three decimal
+places on a channel that is bit-exact.
+
+This matches the mechanism already established in this file: the interval from
+the TX machine entering `Tx_Data` to the element giving up **because RX never
+joined**, at which point it issues `STARTED_RETRAIN` (1011).
+
+**So the retrains are downstream of the real fault, not evidence of it.** The
+root cause remains the originator's receiver stalling at `E_DET` (24) and
+falling to `IDLE` (28) instead of taking the transition to 25 -- which needs
+mailbox event 14 at `+0x3898`, or a sample-count deadline. Fixing that removes
+the retrains; nothing done to the line will.
+
+### Tracing event 14 to its source
+
+`hsfengine5286_` (the E_DET handler) polls its **own embedded** mailbox at
+`CRxV34Sym+0x3898` for event 14, via `hsfengine4031_` (destructive ReadEvent).
+
+Of the 160 call sites of the setter `hsfengine4030_`, exactly **9** raise event
+14. They split by which mailbox they target:
+
+| site | function | mailbox source |
+|---|---|---|
+| `0x57cb4`, `0x5824f` | `hsfengine5268_`, `hsfengine5253_` | `*(ebx+0x3890)` |
+| `0x596a2` | `hsfengine5230_` | `edi` |
+| `0x5c172` | `hsfengine2657_` | `*(esi+0x5da4)` |
+| `0x9e78d`, `0x9e7b4` | **`hsfengine4544_`** | `*(ebx+0x5da8)` |
+| `0x9e861`, `0x9e88d` | **`hsfengine4520_`** | `*(ebx+0x5da8)` |
+| `0x9ebbe` | `hsfengine4558_` | `*(ebx+0x5da8)` |
+
+`+0x5da8` is a field of **`CRxV34`** (the same object whose `+0x2cc` holds the
+`CRxV34Sym`), so these are the receiver signalling its own symbol machine.
+
+`hsfengine4544_` raises event 14 on **both** of its paths -- the branch on
+`*(*(this+0xec28)+0x3c)` only selects what happens *first* (raise events 6 and 9
+on `+0xec40`, versus call through `+0x2cc`). So the flag is not the
+discriminator; whether the function runs at all is.
+
+*(A claim that these two are "consecutive slots in a dispatch table" was written
+here and is withdrawn: `.text` begins at file offset 0x40, so the `R_386_32`
+relocations at section offsets 0xb8/0xbc fall inside
+`cnxthsf_7800206oem_ComCtrl_Configure`, not in a handler table. Two relocation
+entries do not establish a dispatch mechanism.)*
+
+Rather than derive whether the raiser runs on the originator, **observe it**:
+the `CMsg` at `CRxV34Sym+0x3898` can be read directly, read-only. Note that
+`hsfengine4031_` is **destructive**, so the poll must never call it -- consuming
+the event the engine is waiting for would be exactly the kind of interference
+that is off limits.
+
+## The originator misses its E_DET deadline by 8 symbols
+
+`hsfengine5286_` leaves E_DET (24) on event 14, **or** when the counter at
+`CRxV34Sym+0x4` passes the deadline at `+0x45d8`. Both are plain fields and can
+be read passively -- no call to the destructive `hsfengine4031_`.
+
+Measured over a full connected run:
+
+| side | deadline | max counter reached | shortfall |
+|---|---|---|---|
+| answer | 33345 | 30007 | 3338 symbols (973 ms) |
+| **originate** | **32319** | **32311** | **8 symbols (2 ms)** |
+
+`PASSED` never appears in the log: **neither side ever crosses its deadline.**
+The answerer does not need to -- it leaves via event 14 nearly a second early.
+The originator gets no event 14, falls back on the deadline, and misses it by
+**8 symbols out of 32319 -- 0.025 %**.
+
+The counter is in V.34 symbols: it advances 27-28 per 128-sample block, and
+3429 baud x 128/16000 = 27.4. So the shortfall is **less than one block**. The
+originator would cross on the very next block, but the element's give-up timer
+(the fixed 1.103 s dwell measured earlier) fires first and resets it to IDLE.
+
+This reframes the whole failure. It is not that the originator's receiver
+cannot finish -- it is that our block granularity and the give-up timer straddle
+the deadline, and the deadline loses by one block. Both of those are properties
+of the harness, not the modem: the engine on real hardware is not fed 128-sample
+blocks by a worker paced from `HSF_WORKER_MIN_MS`.
+
+### Worker pacing does not close the 8-symbol gap
+
+The obvious lever -- move the give-up timer by repacing the worker -- does not
+work, and 500 ms remains a narrow sweet spot:
+
+| `HSF_WORKER_MIN_MS` | reached E_DET | originator shortfall | result |
+|---|---|---|---|
+| 400 | yes | 2698 symbols | no connect |
+| **500** | yes | **8 symbols** | `CONNECT 33600`, `0/1` |
+| 550 | **never** | -- | `connect=0/0` |
+| 600 | **never** | -- | `connect=0/0` |
+| 700 | **never** | -- | `connect=0/0` |
+
+Above 500 the receiver never reaches E_DET at all. So the give-up timer and the
+deadline cannot be separated by repacing; the gap has to be closed from the
+other side -- by what feeds the counter, or by the granularity of the blocks
+that advance it.
+
+## Locking the timer to the audio (Phil's suggestion)
+
+The two-clock problem is the real shape of the E_DET failure: the deadline at
+`CRxV34Sym+0x45d8` is set in **V.34 symbols** (`deadline = counter + duration`,
+counter at `+0x4`), while the give-up timer that beats it by 8 symbols runs on
+the **worker/wall clock**. Nudging the wall clock with `HSF_BLOCK_US` does not
+close the gap -- it destabilises everything:
+
+| `HSF_BLOCK_US` | originator reached | result |
+|---|---|---|
+| 8000 (default) | 24 (shortfall 8) | `CONNECT 33600`, `0/1` |
+| 7950 | only 14 | `connect=0/0` |
+
+Phil's proposal removes the mismatch instead of tuning around it: advance the
+timer from the audio, so a block of samples *is* a tick. That is also what real
+hardware does -- the codec interrupt is the clock, so timers and sample counters
+advance in lockstep by construction, and no ratio between them can drift.
+
+The harness already implements it (`HSF_TIMER_CLOCK=sample`):
+`newer_time_advance(LINK_BLOCK_SAMPLES)` runs once per block in the audio loop
+and does `sample_clock_ms += samples * 1000 / 16000` -- exactly 8 ms per
+128-sample block, no truncation -- and `OsGetSystemTime` returns that. The
+periodic timer's eligibility is decided by `sample_clock_ms` rather than a host
+deadline. It had simply never been tried with the configuration that connects.
+
+First results, with `HSF_TXGAIN=0.31623`:
+
+| timer | worker | retrains | originator RX | note |
+|---|---|---|---|---|
+| wall | 500 | 7 | 24, then **28 IDLE** | `CONNECT 33600`, `0/1` |
+| sample | 500 | 0 | never reaches the receiver | `connect=0/0` |
+| sample | **0** | **0** | reaches **24 and stays** | run truncated |
+
+The sample/worker=0 row is the interesting one: **the give-up reset stops
+happening**. The receiver reaches E_DET and is never knocked back to IDLE, and
+there are no retrains at all -- the symptom Phil identified from the audio is
+gone. The counter was still climbing (29623 against a deadline of 32322, ~100
+blocks short) when the run hit the harness's own 600 s timeout, because
+sample-clock mode decouples audio from wall time and the run takes much longer
+in wall-clock terms. That truncation is a test-harness artefact, not a modem
+result; re-running with a longer timeout.
+
+### Why sample-clock mode stalls: a lock cycle, not a modem failure
+
+The long re-run did not connect either, but the reason is a harness defect that
+must be fixed before the idea can be judged at all. The counter froze at
+**exactly 29623** -- the same value as the short run, so it was never a timeout.
+Thread states at the stall:
+
+| process | state |
+|---|---|
+| parent exchange | `unix_stream_data_wait` -- waiting for audio from a child |
+| **originator child** | **both threads `futex_do_wait`** |
+| answerer child | `unix_stream_data_wait` -- waiting for audio that never comes |
+
+The cycle:
+
+1. `sample_clock_ms` advances **only** from `newer_time_advance()`, called by
+   the main audio loop once per block.
+2. The timer thread decides eligibility from `sample_clock_ms`, then invokes the
+   engine callback while holding `newer_engine_lock()`.
+3. The callback blocks inside the engine waiting for time to pass.
+4. Time cannot pass, because advancing it requires the main loop to process a
+   block, and the main loop is waiting for the engine lock the callback holds.
+
+In wall-clock mode step 4 never arises: the host clock advances regardless of
+who holds which lock. Tying time to the audio removes that independent source,
+so **the sample clock must be advanced outside the engine lock**, or the
+callback must not be dispatched while the audio loop is starved.
+
+So the result is "not yet tested", not "does not work". What *was* observed
+before the stall is still worth having: with `HSF_TIMER_CLOCK=sample` and
+`HSF_WORKER_MIN_MS=0`, the originator reached E_DET and **stayed there --
+retrains 0, no knock-back to IDLE** -- where the wall clock gives 7 retrains and
+a reset to IDLE every cycle. That is the symptom Phil identified from the audio
+disappearing, which is the first encouraging sign from this direction.
+
+## Correction: the stall is the instrumentation, and the trace is load-bearing
+
+Two findings that change how every result here must be read.
+
+### Who holds the lock
+
+The earlier account -- "the timer thread dispatches the callback holding the
+engine lock, and the callback waits for time" -- is **wrong**, and it was a
+guess. `HSF_LOCKTRACE` (logging want/hold/drop with the thread id, since
+`ptrace_scope` blocks attaching a debugger to these children) shows the
+opposite:
+
+    tid=4075395904 hold   <- main audio thread, never drops
+    tid=4075399424 want   <- timer thread, blocked
+
+The **main** thread holds the lock and is stuck inside an engine call. Since the
+main thread is also the only thing that advances `sample_clock_ms`, time stops.
+
+### It stalls only when instrumented
+
+`HSF_STEPTRACE` names the last engine call entered under the lock. Run without
+`HSF_STATE_TRACE`/`HSF_RXSYM`/`HSF_MBOX`, sample-clock mode **completes all
+20000 blocks** -- 40002 loop iterations across both children, no stall at all --
+and ends `connect=0/0`. The stall is caused by the diagnostic polls: they run
+*inside* the engine lock and do syscalls (the `write(2)` readability probe,
+`fprintf`), and with the sample clock a long-held lock starves the timer thread
+until time stops advancing.
+
+So sample-clock mode is **not deadlocked by design**; it is not yet a working
+configuration either (`connect=0/0`), and it cannot be instrumented the way the
+wall-clock path is. Any future poll on that path must run outside the lock.
+
+### The trace is part of the working configuration
+
+Worse, and important for every measurement in this document: with
+`HSF_TXGAIN=0.31623 HSF_WORKER_MIN_MS=500` and **no** trace flags, the wall
+clock gives `connect=0/0`. Adding `HSF_STATE_TRACE=1 HSF_RXSYM=1` restores
+`CONNECT 33600` / `+MRR: 33600, 33600`. The per-block cost of the tracing is
+part of what makes the call succeed.
+
+That is consistent with the 8-symbol race: the connect depends on how much CPU
+time each block takes, which is exactly the quantity a per-block `fprintf`
+changes. It also means the harness is balanced on a knife edge, and no result
+here should be compared across runs with different trace settings.
+
+### The captures are bit-identical, and that is real
+
+A freshly generated capture with the working configuration has the **same MD5**
+as the one taken hours earlier (`ced3b40d14095570bda06e1f800d06ce`). The run is
+deterministic to the sample, which is why successive WAVs look unchanged --
+they are unchanged, not stale.
+
+## A lock-free, sample-driven clock
+
+Phil's proposal, implemented properly. The previous `HSF_TIMER_CLOCK=sample`
+path had a mutex around `sample_clock_ms`, which is the wrong shape for a clock:
+
+- The mutex was taken on **both** the engine's timer thread and the audio
+  thread, coupling them, so the timer thread could be made to wait on whoever
+  held it. **Time itself must never block.**
+- Four separate sites did `lock(sample_clock); due_ms = sample_clock_ms + delay;
+  unlock` *while already holding* `t->lock`, a lock-order hazard.
+
+The replacement is a single-writer atomic. The audio path is the only writer, so
+a release store publishes it and every reader does an acquire load:
+
+    void newer_time_advance(UINT32 samples)
+    {
+        uint64_t total = sample_clock_frac + (uint64_t)samples * 1000;
+        sample_clock_frac = total % 16000;          /* writer-private carry */
+        __atomic_store_n(&sample_clock_ms, ... + total / 16000, __ATOMIC_RELEASE);
+    }
+
+Sub-millisecond remainders are **carried, not truncated** -- at 128 samples per
+16 kHz block a tick is exactly 8 ms, but nothing should depend on the block size
+dividing evenly. `sample_clock_lock` is gone entirely (0 references), and the
+advance happens outside the engine lock, driven by the block that just crossed
+the line.
+
+### Result
+
+| configuration | retrains | originator RX | outcome |
+|---|---|---|---|
+| sample, worker 0, traced | **0** | reaches 24, **never 28** | no connect (hit harness timeout) |
+| sample, worker 0, clean | **0** | -- | `connect=0/0` |
+| sample, worker 500 | **0** | -- | `connect=0/0` |
+| **wall, worker 500 (control)** | 7 | 24 then **28 IDLE** | `CONNECT 33600`, `0/1` |
+
+Two things are now true that were not before:
+
+1. **The stall is gone.** Sample-clock mode with the diagnostic polls enabled
+   used to freeze with the RX counter stuck at exactly 29623; it now runs.
+2. **The retrains are gone, and so is the knock-back to IDLE.** Every
+   sample-clock run reports `retrains=0`, and the originator's receiver reaches
+   E_DET and *stays* there, where the wall clock resets it to IDLE seven times.
+   That is the symptom Phil identified from the audio, and one clock removes it.
+
+It still does not connect, so this is not a fix -- but it is the first change
+that removes the retrain cycle rather than rearranging it, and it does so for a
+principled reason rather than by landing on a lucky constant.
+
+### Still one stall left, and it is now *later*
+
+The lock-free clock removed the lock-coupled hang, but a stall remains, and the
+RX symbol counter freezes at **29623 in every sample-clock run** -- the same
+value every time, so it is deterministic and not a scheduling race.
+
+What is different is *where* it stops. The answerer now gets further than it
+ever does on the wall clock without retraining:
+
+    [hsf-new:txstate] t=12.420 role=answer idx=0x2c Tx_B1
+    [hsf-new:txstate] t=12.459 role=answer idx=0x2d Tx_Data
+
+The answerer reaches **Tx_Data at t=12.46 s with zero retrains**, the
+originator's receiver is sitting in E_DET, and then the whole exchange stops
+advancing -- the children are alive, but the parent's block loop makes no
+further progress (its last output is `line 1 dialling complete at block 1296`).
+
+So the sequence is now: answerer into data mode, originator's RX in E_DET, and
+the harness stops feeding them. That is a better position than the wall clock
+reaches -- there, the answerer only gets into data mode after seven retrains --
+but the run cannot finish, so it is still not a connect.
+
+The next thing to find is what stops the block loop *after* the answerer enters
+data mode, with `HSF_LOCKTRACE` enabled on both children this time (it was set
+only on the earlier run). The candidates are the same two as before: a blocking
+engine call under the lock, or the socket round trip in `hwloop_exchange`.
+
+### The pump must not be hostage to the engine lock
+
+`HSF_LOCKTRACE` on both children finally named the cycle, and it is the one
+originally guessed -- but only in this configuration:
+
+| thread | last event |
+|---|---|
+| originator **timer** | `hold` -- holds the engine lock, never drops |
+| originator **main** | `want` -- blocked |
+| answerer (both) | `drop` -- idle, waiting for audio that never comes |
+
+The worker callback blocks inside the engine holding the lock, waiting for time
+to pass. The audio thread advanced the clock once, then blocked on that same
+lock, so it can never advance it again. The callback is waiting for a clock only
+the thread it is blocking can turn.
+
+On real hardware this cannot happen: the codec keeps clocking samples in and out
+regardless of what the driver's worker is doing. The harness had the audio pump
+hostage to the engine lock instead.
+
+The fix is to time-bound the acquire (`newer_engine_lock_timeout`, 2 ms) so the
+pump keeps cycling -- exchanging audio and advancing the clock -- when the lock
+is unavailable. Skipping the engine-side work for one block costs a poll and a
+delivery; blocking costs the whole call.
+
+**Both** regions of the loop must be bounded. Bounding only the second one moved
+the stall rather than removing it: a miss there does `continue`, which loops
+straight into the *first* `newer_engine_lock()`, still a plain blocking acquire,
+and the audio stopped exactly as before. The trace showed this precisely --
+last step `cap-done`, last lock event a plain `want`, only 2 recorded misses.
+
+### Result
+
+| configuration | retrains | originator RX | outcome |
+|---|---|---|---|
+| sample, worker 0 | **1** | reaches 24, never 28 | `connect=0/0`, **runs to completion** |
+| wall, worker 500 (control) | 7 | 24 then 28 IDLE | `CONNECT 33600`, `0/1` |
+
+The stall is gone -- the sample-clock run now finishes all 20000 blocks and
+prints its summary, where every previous attempt froze with the RX counter stuck
+at 29623. The control is unaffected, so nothing regressed.
+
+It still does not connect. What the sample clock demonstrably buys is the
+retrain behaviour: 1 retrain against 7, and the originator's receiver is never
+knocked back to IDLE. What it does not yet buy is the transition out of E_DET.
+
+### Correction: "runs to completion" was the parent, not the originator
+
+The claim above that the sample-clock run "finishes all 20000 blocks" is true of
+the **parent exchange** and false of the originator child. The audio shows it
+immediately, which the summary line did not:
+
+| capture | length |
+|---|---|
+| sampleclock originate | **20.7 s** |
+| sampleclock answer | 158.8 s |
+| wallclock originate | 159.8 s |
+| wallclock answer | 158.8 s |
+
+The originator stops producing audio at 20.7 s -- about block 2590 -- while the
+parent and the answerer carry on to block 20000. The single `NO CARRIER` in that
+run (the wall-clock run has two) comes from the answerer alone.
+
+So the time-bounded lock removed the *whole-harness* deadlock -- nothing hangs
+now -- but the originator child still dies early under the sample clock, and
+`retrains=1` and `connect=0/0` are properties of a run whose originator was
+absent for seven eighths of it. Those numbers should not be compared against the
+wall-clock row as though both sides were present throughout.
+
+**Check the per-side capture lengths before reading any outcome from a
+sample-clock run.** The parent's summary line reports its own block count and
+says nothing about whether both children survived.

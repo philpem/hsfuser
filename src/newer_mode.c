@@ -58,6 +58,20 @@ extern void HsfEngineExit(void);
 extern void newer_engine_lock(void);
 extern void newer_engine_unlock(void);
 extern void newer_time_advance(UINT32 samples);
+extern int  newer_engine_lock_timeout(unsigned ms);
+
+/* HSF_STEPTRACE names the last engine call entered while the engine lock is
+ * held, so a stall inside one of them can be attributed without a debugger. */
+static int step_trace_on(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("HSF_STEPTRACE") ? 1 : 0;
+    return on;
+}
+#define STEP(name) do { if (step_trace_on()) { \
+        fprintf(stderr, "[hsf-new:step] role=%s %s\n", \
+                getenv("HSF_ROLE") ? getenv("HSF_ROLE") : "?", (name)); \
+        fflush(stderr); } } while (0)
 extern void newer_diag_setup(void);
 extern void newer_diag_poll(void);
 extern void newer_state_poll(void);
@@ -261,10 +275,20 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
     while (modemlink_alive() && blocks < run_blocks() + 2000) {
         if (getenv("HSF_TRACE") && (blocks < 10 || (blocks % 100) == 0))
             fprintf(stderr, "[newer modem] %s tick %lu\n", role, blocks);
-        newer_engine_lock();
-        modemlink_service();
-        hwloop_capture();
-        newer_engine_unlock();
+        /*
+         * Time-bounded like the second region below.  Both must be, or the
+         * pump merely swaps one blocking acquire for the other: a miss on the
+         * second lock loops straight back into this one, and the audio stops
+         * exactly as before.
+         */
+        if (newer_engine_lock_timeout(2)) {
+            STEP("modemlink_service"); modemlink_service();
+            STEP("hwloop_capture");    hwloop_capture();
+            STEP("cap-done");
+            newer_engine_unlock();
+        } else {
+            STEP("cap-skipped");
+        }
         /* The peer round trip is the pacing: it blocks for almost the whole
          * 8 ms block. Holding the engine lock across it leaves the blob's own
          * periodic worker -- which is how the engine posts and drains its
@@ -272,14 +296,43 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
          * in which to get in, and an unfair mutex means it usually does not.
          * See docs/timing-investigation.md. */
         hwloop_exchange();
-        newer_engine_lock();
+        /*
+         * A block of audio has now crossed the line, so this is when time
+         * passes -- and it must be recorded OUTSIDE the engine lock.
+         *
+         * With HSF_TIMER_CLOCK=sample the engine's clock advances only from
+         * here. Calling this while holding the engine lock deadlocks the
+         * child: the timer thread dispatches the engine callback holding that
+         * lock, the callback blocks inside the engine waiting for time to
+         * pass, and time cannot pass because advancing it needs the lock the
+         * callback is holding. Both threads then sit in futex_do_wait for
+         * ever, with the RX symbol counter frozen mid-training.
+         *
+         * Wall-clock mode never hit this because the host clock ticks no
+         * matter who holds which lock. Tying time to the audio removes that
+         * independent source, so the advance has to stay out here.
+         */
+        newer_time_advance(LINK_BLOCK_SAMPLES);
+        /*
+         * Time-bounded: see newer_engine_lock_timeout().  If the engine's own
+         * worker callback is blocked inside the engine holding this lock, the
+         * pump must keep cycling -- exchanging audio and advancing the clock --
+         * or the callback waits forever for time that only this loop can
+         * produce.  Skipping the engine-side work for one block costs a poll
+         * and one delivery; blocking here costs the whole call.
+         */
+        if (!newer_engine_lock_timeout(2)) {
+            blocks++;
+            continue;
+        }
+        STEP("diag_poll");
         if ((blocks % 25) == 0) newer_diag_poll();
         /* Recover the training states the OsStrnCpy hook cannot see: the
          * symbol-rate state machine discards its name, but both machines
          * maintain the live index at CTxV34+0xa14. */
-        newer_state_poll();   /* every block (8 ms): Tx_E may be only a few ms */
-        hwloop_deliver();
-        newer_time_advance(LINK_BLOCK_SAMPLES);
+        STEP("state_poll"); newer_state_poll();   /* every block (8 ms): Tx_E may be only a few ms */
+        STEP("hwloop_deliver"); hwloop_deliver();
+        STEP("ComCtrl_Read");
         UINT32 n = F(ComCtrl_Read)(
             h, out + out_n, (UINT32)(sizeof(out) - 1 - out_n));
         newer_engine_unlock();

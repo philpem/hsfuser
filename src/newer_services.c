@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include "newer_abi.h"
@@ -37,8 +38,63 @@ typedef void (*timer_free)(void *, void *);
 
 static pthread_mutex_t engine_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-void newer_engine_lock(void) { pthread_mutex_lock(&engine_mutex); }
-void newer_engine_unlock(void) { pthread_mutex_unlock(&engine_mutex); }
+/*
+ * HSF_LOCKTRACE logs every engine-lock transition with the calling thread, so
+ * a stall can be attributed without a debugger (ptrace_scope blocks attaching
+ * to these children).  "want" immediately before a blocking acquire is the
+ * useful line: the last "want" with no matching "hold" names the waiter, and
+ * the last unmatched "hold" names the holder.
+ */
+static const char *role_tag(void);
+static void lock_trace(const char *ev)
+{
+    /* Cached: this runs twice per block per line, and a getenv() in the
+     * engine-lock path is enough to change connect outcomes. */
+    static int on = -1;
+    if (on < 0) on = getenv("HSF_LOCKTRACE") ? 1 : 0;
+    if (!on) return;
+    fprintf(stderr, "[hsf-new:lock] role=%s tid=%lu %s\n",
+            role_tag(), (unsigned long)pthread_self(), ev);
+}
+void newer_engine_lock(void)
+{
+    lock_trace("want");
+    pthread_mutex_lock(&engine_mutex);
+    lock_trace("hold");
+}
+
+/*
+ * Try to take the engine lock, giving up after ms milliseconds.
+ *
+ * The audio pump must not be hostage to the engine lock. On real hardware the
+ * codec keeps clocking samples in and out no matter what the driver's worker
+ * is doing; here, with the engine clock driven by the audio, a worker callback
+ * that blocks inside the engine while holding this lock stops time itself --
+ * the audio thread cannot get in to advance the clock, so the callback waits
+ * for a clock only the thread it is blocking can turn. Timing out lets the
+ * pump keep running and time keep passing, which is the condition the callback
+ * is waiting for.
+ */
+int newer_engine_lock_timeout(unsigned ms)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+    ts.tv_sec  += ms / 1000 + ts.tv_nsec / 1000000000L;
+    ts.tv_nsec %= 1000000000L;
+    lock_trace("want-t");
+    if (pthread_mutex_timedlock(&engine_mutex, &ts) != 0) {
+        lock_trace("miss");
+        return 0;
+    }
+    lock_trace("hold");
+    return 1;
+}
+void newer_engine_unlock(void)
+{
+    lock_trace("drop");
+    pthread_mutex_unlock(&engine_mutex);
+}
 
 static uint64_t now_ms(void)
 {
@@ -94,20 +150,63 @@ static pthread_once_t time_once = PTHREAD_ONCE_INIT;
 static uint64_t time_epoch_ms;
 static void init_time_epoch(void) { time_epoch_ms = now_ms(); }
 
-static pthread_mutex_t sample_clock_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t sample_clock_ms;
+/*
+ * The engine's clock, driven by the audio rather than by the host.
+ *
+ * Phil's framing: every time a block of N samples is passed along, increment a
+ * monotonic timer.  That is what real hardware does -- the codec interrupt is
+ * the clock, so the engine's timers and its sample counters advance in
+ * lockstep and no ratio between them can drift.  It matters here because the
+ * V.34 E_DET deadline is counted in SYMBOLS while the give-up timer that beats
+ * it by 8 symbols runs on the host clock; with one clock the race cannot exist.
+ *
+ * Two properties are required of the counter, and the mutex version had
+ * neither:
+ *
+ *  - It must be LOCK-FREE.  A mutex here is taken on the engine's timer thread
+ *    and on the audio thread, so it couples the two, and the timer thread
+ *    could be made to wait on whoever holds it.  Time itself must never block.
+ *  - It must be advanced from OUTSIDE the engine lock, by whoever moved the
+ *    audio.  If time can only advance while the engine lock is free, an engine
+ *    call that waits for time while holding that lock can never be satisfied.
+ *
+ * Sub-millisecond remainders are carried rather than truncated: at 128 samples
+ * per 16 kHz block each tick is exactly 8 ms, but nothing here should depend on
+ * the block size dividing evenly.
+ */
+static uint64_t sample_clock_ms;        /* whole ms, published to the engine  */
+static uint64_t sample_clock_frac;      /* carried remainder, in samples      */
 static int sample_timer_clock(void)
 {
-    const char *v = getenv("HSF_TIMER_CLOCK");
-    return v && !strcmp(v, "sample");
+    /* Cached: this is read on the audio path and from OsGetSystemTime, both
+     * of which run per block, and a getenv() there is enough to shift timing. */
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("HSF_TIMER_CLOCK");
+        on = (v && !strcmp(v, "sample")) ? 1 : 0;
+    }
+    return on;
 }
 
 void newer_time_advance(UINT32 samples)
 {
     if (!sample_timer_clock()) return;
-    pthread_mutex_lock(&sample_clock_lock);
-    sample_clock_ms += (uint64_t)samples * 1000 / 16000;
-    pthread_mutex_unlock(&sample_clock_lock);
+    /*
+     * Single writer (the audio path), many readers, so a release store is
+     * enough to publish and no lock is needed.  The fractional carry is
+     * writer-private.
+     */
+    uint64_t total = sample_clock_frac + (uint64_t)samples * 1000;
+    sample_clock_frac = total % 16000;
+    __atomic_store_n(&sample_clock_ms,
+                     __atomic_load_n(&sample_clock_ms, __ATOMIC_RELAXED)
+                         + total / 16000,
+                     __ATOMIC_RELEASE);
+}
+
+static uint64_t sample_clock_now(void)
+{
+    return __atomic_load_n(&sample_clock_ms, __ATOMIC_ACQUIRE);
 }
 
 void *F(OsAllocate)(UINT32 n) { return calloc(1, n); }
@@ -155,12 +254,7 @@ BOOL F(OsLockTryUnlock)(HANDLE h) { if (!h) return 0; pthread_mutex_unlock(&((mu
 void F(OsSleep)(UINT32 ms) { usleep((useconds_t)ms * 1000); }
 UINT32 F(OsGetSystemTime)(void)
 {
-    if (sample_timer_clock()) {
-        pthread_mutex_lock(&sample_clock_lock);
-        uint64_t ms = sample_clock_ms;
-        pthread_mutex_unlock(&sample_clock_lock);
-        return (UINT32)ms;
-    }
+    if (sample_timer_clock()) return (UINT32)sample_clock_now();
     pthread_once(&time_once, init_time_epoch);
     return (UINT32)(now_ms() - time_epoch_ms);
 }
@@ -206,7 +300,28 @@ char *F(OsStrnCpy)(char *d, char *s, size_t n)
         float gain = 0.0f; unsigned long role = 0;
         memcpy(&gain, base + 0x2e34, sizeof gain);
         memcpy(&role, base + 0x2e4c, sizeof role);
-        int is_tx = (role <= 1) && (gain == 0.0f || (gain > 0.01f && gain < 100.0f));
+        /*
+         * The gain/role heuristic that used to live here classified *every*
+         * name as TX -- reading base+0x2e34 through an RX-derived pointer
+         * lands on memory that happens to satisfy both tests, so the RX branch
+         * never ran and newer_rx_obj stayed NULL.
+         *
+         * The state name itself is the reliable discriminator, and it costs
+         * nothing: CTxV34 names are CamelCase (Tx_Info0, CallB, AnsA,
+         * TxSyncCount) while CRxV34 names are all upper case with underscores
+         * (ANS_BDETECT1, CALL_ADETECT1, ANS_WAIT1).  So "contains a lower-case
+         * letter" separates them exactly.
+         */
+        /* HSF_NAMELOG: print every state name as it arrives, interleaved
+         * with the [hsf-new:rxsym] lines, so an unnamed symbol-machine index
+         * can be identified by the name logged next to its transition. */
+        if (getenv("HSF_NAMELOG"))
+            fprintf(stderr, "[hsf-new:name] role=%s %s\n", role_tag(), s);
+        int has_lower = 0;
+        for (const char *q = s; *q; q++)
+            if (*q >= 'a' && *q <= 'z') { has_lower = 1; break; }
+        int is_tx = has_lower;
+        (void)role; (void)gain;
         if (is_tx) newer_tx_obj = base;
         else {
             /*
@@ -352,6 +467,51 @@ int newer_in_data_mode(void)
     return idx == 0x2d;
 }
 
+/*
+ * Probe whether [p, p+len) is readable without risking SIGSEGV.
+ *
+ * An earlier CRxV34Sym pointer was derived by guesswork and dereferencing it
+ * killed the modem child mid-call.  The base is derived properly now, but the
+ * field is written by the engine at run time and is NULL before the receiver
+ * is constructed and again after it is torn down, so the poll can still race a
+ * free.  write(2) to /dev/null validates the whole range in the kernel and
+ * reports EFAULT rather than faulting the process.
+ */
+static int hsf_readable(const void *p, size_t len)
+{
+    static int devnull = -2;
+    /*
+     * Cache the last accepted range.  The probe is a syscall, and the polls
+     * that use it run once per 128-sample block per line; doing two or three
+     * syscalls per block measurably perturbs the engine, which is timing
+     * sensitive enough that it changed connect outcomes.  The engine keeps
+     * these objects at stable addresses for the life of a call, so a hit on
+     * the cached range is as good as a fresh probe -- and the cache is dropped
+     * as soon as the pointer moves, which is exactly when teardown happens.
+     */
+    enum { SLOTS = 4 };
+    static const unsigned char *ok_base[SLOTS];
+    static size_t ok_len[SLOTS];
+    static int next_slot;
+    const unsigned char *q = p;
+    for (int i = 0; i < SLOTS; i++)
+        if (ok_base[i] && q >= ok_base[i] && q + len <= ok_base[i] + ok_len[i])
+            return 1;
+    if (devnull == -2) devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (devnull < 0) return 0;
+    ssize_t n = write(devnull, p, len);
+    if (n != (ssize_t)len) {
+        /* Drop any cached range that overlaps: the object has gone away. */
+        for (int i = 0; i < SLOTS; i++)
+            if (ok_base[i] && q < ok_base[i] + ok_len[i] && q + len > ok_base[i])
+                { ok_base[i] = NULL; ok_len[i] = 0; }
+        return 0;
+    }
+    ok_base[next_slot] = q; ok_len[next_slot] = len;
+    next_slot = (next_slot + 1) % SLOTS;
+    return 1;
+}
+
 void newer_state_poll(void)
 {
     static unsigned lastrx = 0xffffffff;
@@ -371,6 +531,102 @@ void newer_state_poll(void)
      * (run ended at block 1911 of 12000).  Do not reintroduce without
      * establishing the real relationship first.
      */
+    /*
+     * The DATA receiver, reached SAFELY this time.
+     *
+     * hsfengine4421_ (.text+0x89300) allocates the CRxV34Sym (0x47e8 bytes)
+     * and stores it at CRxV34+0x2cc on both the success path (.text+0x89383)
+     * and the failure path, and the destructor clears the same field
+     * (.text+0x893c0).  So CRxV34Sym = *(CRxV34 + 0x2cc), and CRxV34 itself is
+     * d - 0x5d60 from an RX state name.  This is derived, not guessed -- an
+     * earlier guess (CTxV34+0x2e00 - 0x388c) killed the modem child.
+     *
+     * The symbol-machine state index is at CRxV34Sym+0x38c0.  Reaching 24
+     * E_DET and then 26 DATA is what raises modem event 1001 RX_STARTED_DATA,
+     * which the CONNECT gate needs and the originator never produces.
+     */
+    /*
+     * Gated OFF by default.  This poll costs a pointer chase and a write(2)
+     * probe per block per line, and the engine's behaviour is known to depend
+     * on worker timing at that granularity -- enabling it unconditionally
+     * changed connect outcomes.  Diagnostics must not be able to alter the
+     * thing they measure, so it is opt-in via HSF_RXSYM=1.
+     */
+    static unsigned lastsym = 0xffffffff;
+    if (newer_rx_obj && getenv("HSF_RXSYM") && atoi(getenv("HSF_RXSYM"))) {
+        const unsigned char *sym = NULL;
+        if (!hsf_readable(newer_rx_obj + 0x2cc, sizeof sym)) return;
+        memcpy(&sym, newer_rx_obj + 0x2cc, sizeof sym);
+        if (sym && ((uintptr_t)sym & 3) == 0 && (uintptr_t)sym > 0x10000 &&
+            hsf_readable(sym, 0x45e0)) {
+            unsigned sidx = 0;
+            memcpy(&sidx, sym + 0x38c0, sizeof sidx);
+            /*
+             * Read-only view of the CMsg the E_DET handler polls
+             * (CRxV34Sym+0x3898): +0x04 count, +0x08 flags[].  This answers
+             * whether event 14 ever ARRIVES on the originator, which decides
+             * between "the raiser never runs" and "something consumed it
+             * first" -- two faults with nothing in common as fixes.
+             *
+             * NEVER call hsfengine4031_ to check: that ReadEvent is
+             * DESTRUCTIVE and would consume the event the engine is waiting
+             * for.  Reading the memory is passive; calling the accessor is
+             * interference.
+             */
+            if (getenv("HSF_MBOX")) {
+                const unsigned char *mb = sym + 0x3898;
+                {
+                    /* The assumed CMsg layout (+0x04 count) never moved on
+                     * either side, so dump the block raw and let the data show
+                     * where the events live. */
+                    /* The E_DET handler (hsfengine5286_) leaves state 24
+                     * only on event 14, or when the counter at CRxV34Sym+0x4
+                     * passes the deadline at +0x45d8.  Both are plain fields:
+                     * read them and see which side ever has a reachable
+                     * deadline. */
+                    unsigned ctr = 0, dl = 0;
+                    {
+                        memcpy(&ctr, sym + 0x4, sizeof ctr);
+                        memcpy(&dl, sym + 0x45d8, sizeof dl);
+                        static unsigned lastdl[2] = { ~0u, ~0u };
+                        int di = (role_tag()[0] == 'o');
+                        if (dl != lastdl[di] || sidx == 24) {
+                            lastdl[di] = dl;
+                            fprintf(stderr,
+                                    "[hsf-new:edet] role=%s st=%2u counter=%u deadline=%u %s\n",
+                                    role_tag(), sidx, ctr, dl,
+                                    dl ? (ctr > dl ? "PASSED" : "pending") : "UNSET");
+                        }
+                    }
+                    unsigned w[16];
+                    memcpy(w, mb, sizeof w);
+                    static unsigned last[2][16];
+                    static int seen[2];
+                    int ri = (role_tag()[0] == 'o');
+                    if (!seen[ri] || memcmp(w, last[ri], sizeof w)) {
+                        seen[ri] = 1;
+                        memcpy(last[ri], w, sizeof w);
+                        char buf[16 * 9 + 1]; int n = 0;
+                        for (int k = 0; k < 16; k++)
+                            n += snprintf(buf + n, sizeof buf - n, "%08x ", w[k]);
+                        fprintf(stderr, "[hsf-new:mbox] role=%s st=%2u %s\n",
+                                role_tag(), sidx, buf);
+                    }
+                }
+            }
+            if (sidx < 32 && sidx != lastsym) {
+                static const char *nm[32] = {
+                    [2]="SDET_FIRST",[3]="SDET_PHASE4",[4]="S_FIRST",
+                    [8]="SSBARDET_FIRST",[14]="MD",[15]="PP",[16]="FIRST_TRN",
+                    [17]="JDET",[21]="SECOND_TRN",[24]="E_DET",[26]="DATA",
+                    [28]="IDLE" };
+                lastsym = sidx;
+                fprintf(stderr, "[hsf-new:rxsym] role=%s idx=%2u %s\n",
+                        role_tag(), sidx,
+                        (sidx < 32 && nm[sidx]) ? nm[sidx] : "?");
+            }
+        }
+    }
     static unsigned last = 0xffffffff;
     if (!newer_tx_obj || !getenv("HSF_STATE_TRACE")) return;
     unsigned idx = 0, cnt = 0, lim = 0, cont = 0;
@@ -877,9 +1133,7 @@ static void *timer_main(void *arg)
             pthread_mutex_unlock(&t->lock);
             usleep(1000);
             pthread_mutex_lock(&t->lock);
-            pthread_mutex_lock(&sample_clock_lock);
-            int due = sample_clock_ms >= t->due_ms;
-            pthread_mutex_unlock(&sample_clock_lock);
+            int due = sample_clock_now() >= t->due_ms;
             if (t->stop || !t->armed) continue;
             if (due) mark_eligible(t);
             continue;
@@ -936,9 +1190,7 @@ static void *timer_main(void *arg)
             pthread_mutex_lock(&t->lock);
             t->immediate = 0;
             if (sample_timer_clock()) {
-                pthread_mutex_lock(&sample_clock_lock);
-                t->due_ms = sample_clock_ms + t->delay;
-                pthread_mutex_unlock(&sample_clock_lock);
+                t->due_ms = sample_clock_now() + t->delay;
             }
             pthread_mutex_unlock(&t->lock);
         }
@@ -965,9 +1217,7 @@ HANDLE F(OsCreatePeriodicTimer)(UINT32 delay, timer_cb cb, timer_alloc a,
     t->expires = jiffies_now();     /* GPL: Timer.expires = jiffies */
     if (t->armed) mark_eligible(t);
     if (sample_timer_clock()) {
-        pthread_mutex_lock(&sample_clock_lock);
-        t->due_ms = sample_clock_ms + delay;
-        pthread_mutex_unlock(&sample_clock_lock);
+        t->due_ms = sample_clock_now() + delay;
     }
     if (getenv("HSF_TRACE"))
         fprintf(stderr, "[hsf-new:timer] role=%s create delay=%u cb=%p ref=%p\n",
@@ -1017,9 +1267,7 @@ BOOL F(OsSetPeriodicTimer)(HANDLE h, UINT32 delay)
     }
     t->immediate = 0;
     if (sample_timer_clock()) {
-        pthread_mutex_lock(&sample_clock_lock);
-        t->due_ms = sample_clock_ms + delay;
-        pthread_mutex_unlock(&sample_clock_lock);
+        t->due_ms = sample_clock_now() + delay;
     }
     pthread_cond_signal(&t->wake);
     pthread_mutex_unlock(&t->lock);
@@ -1035,9 +1283,7 @@ void F(OsImmediateTimeOut)(HANDLE h)
     t->expires = jiffies_now();     /* GPL: mod_timer(Timer, jiffies) */
     mark_eligible(t);
     if (sample_timer_clock()) {
-        pthread_mutex_lock(&sample_clock_lock);
-        t->due_ms = sample_clock_ms;
-        pthread_mutex_unlock(&sample_clock_lock);
+        t->due_ms = sample_clock_now();
     }
     if (getenv("HSF_TRACE"))
         fprintf(stderr, "[hsf-new:timer] role=%s immediate ref=%p callbacks=%lu\n",
