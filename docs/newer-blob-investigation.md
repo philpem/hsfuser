@@ -3305,3 +3305,75 @@ originatorRX` and `originatorTX(-2560) == answerRX`, sample-for-sample, over
 10 s windows at 20 s, 40 s and 100 s -- zero differing samples, a pure 20-block
 file offset, zero transport delay. And the added instrumentation is
 non-perturbing: the run carrying it still reached `CONNECT 33600`.
+
+## The exchange ran 0.8 % fast, and fixing it moves the receiver
+
+`newer_mode.c` computed the real-time period of one block as
+
+    (1000000L / LINK_RATE) * LINK_BLOCK_SAMPLES
+
+`1000000/16000` is **62.5**, truncated by integer division to 62, so the period
+was `62 * 128` = **7936 us instead of 8000**. The exchange ran **0.8 % fast**,
+and the blob's wall-clock timers therefore saw 0.8 % less wall time per block of
+audio than real hardware would deliver. Multiplying before dividing fixes it:
+
+    (1000000L * LINK_BLOCK_SAMPLES) / LINK_RATE
+
+That is not cosmetic. With the correct 8000 us period, on an otherwise identical
+run:
+
+| | 7936 us | 8000 us |
+|---|---|---|
+| originator RX states reached | ..., 21, 24, **28 IDLE** | ..., 21, 24, **25** |
+| retrains | 7 | **1** |
+| answerer | `CONNECT 33600` | `CONNECT 33600` |
+
+**The originator's receiver leaves E_DET for the first time in this
+investigation**, and the knock-back to IDLE stops. It still does not reach 26
+DATA and the call still ends `NO CARRIER`, so this is not the whole fault -- but
+it is the first change that moves the receiver rather than rearranging the
+symptoms, and it is a plain harness bug rather than a tuning constant.
+
+### Corrections this brings with it
+
+- **The 0.302 s handover cost does not exist.** It was the same origin artefact:
+  the two streams' origins are 63 blocks = 0.500 s apart, and reconstructing the
+  whole table as `(delta_blocks * 7.936 ms) + 500 ms` reproduces **every row to
+  <= 1 ms**. On the shared clock the answerer enters Phase 4 **25 blocks
+  (0.20 s) AHEAD** and never falls more than 56 ms behind.
+- **`D` is not a constant** -- measured 63, 63, 63, 64, 62, 102 blocks across
+  configurations -- so it must never be applied as a fixed 0.5 s correction.
+- **The E_DET failure is not a lead/lag race and not starvation.** The
+  originator sits in E_DET for 136 blocks (1.088 s) with the peer transmitting
+  in data mode for **124 of them**; the answerer leaves after 10 blocks having
+  had only 12 blocks of peer data mode. With +100 ms one-way delay the
+  originator's lead doubles and nothing changes. Retire "the originator is early
+  and times out".
+- **My worry about intra-process comparisons was wrong.** The first `rxsym` and
+  first `txstate` land on the *same block* in every run, so `r0 == t0` and
+  intra-process rxsym/txstate comparisons were sound. The correct warning is
+  narrower: lines from the two processes interleave in the shared stderr, so
+  pair them by `role=`, never by adjacency.
+- The transport is symmetric to the sample: orig->answ **+20.0 blocks**,
+  answ->orig **-20.0 blocks**, both at correlation **1.000000**. The +/-20 is a
+  capture-*file* offset -- the answerer drops 19-20 capture blocks around
+  off-hook (originator drops 0), all before block 1000 and none in the V.34
+  window.
+- **The "propagation delay 0-30 ms" elimination should be rechecked** if it was
+  measured by comparing the two children's WAVs, since that baseline was off by
+  ~160 ms.
+
+### Timers separated by what clock they run on
+
+Sample-counted, identical at 7936 and 8000 us and at both worker rates -- so not
+wall-clock timers: answerer entry->`SECOND_TRN` floor **41 blocks**;
+`SECOND_TRN`->`MP` **228** (answerer) / **233** (originator); originator's own
+J->P4 **96**. Model, exact in every configuration tested:
+
+    answ SECOND_TRN = max(own P4 + 41, peer P4 TX + one_way_delay + 16)
+
+measured 41 / 47 / 54 blocks at 0 / 50 / 100 ms one-way delay. The only
+wall-clock-sensitive quantity in the handover is the answerer's peer-J -> Phase-4
+reaction (71 / 75 / 83 blocks across configurations), so that one runs through
+the worker/RTMgr rather than the symbol clock -- and it alone sets the sign of
+the MP offset. **Still open.**

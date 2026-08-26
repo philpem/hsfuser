@@ -75,6 +75,7 @@ static int step_trace_on(void)
 extern void newer_diag_setup(void);
 extern void newer_diag_poll(void);
 extern void newer_state_poll(void);
+extern unsigned long newer_block_no;   /* shared time base: see newer_services.c */
 extern int newer_in_data_mode(void);
 extern int newer_modem_ready(void);
 
@@ -194,7 +195,7 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
     char out[2048] = { 0 };
     int out_n = 0, connected = 0, payload_sent = 0, payload_seen = 0;
     int reply_sent = 0, reply_seen = 0, answered_on_ring = 0, ring_codes = 0;
-    unsigned long blocks = 0;
+    unsigned long blocks = 0, poll_missed = 0, cap_missed = 0;
     const int answer = strcmp(role, "answer") == 0;
     OS_DEVNODE node;
     HANDLE h = NULL;
@@ -276,6 +277,19 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
         if (getenv("HSF_TRACE") && (blocks < 10 || (blocks % 100) == 0))
             fprintf(stderr, "[newer modem] %s tick %lu\n", role, blocks);
         /*
+         * Publish the block counter for the trace lines.  The parent is a
+         * barrier -- it reads one block from each child before writing one to
+         * each -- so this counter is the only quantity the two child PROCESSES
+         * share.  Every t= in the traces is relative to a per-process,
+         * per-stream static origin and cannot be compared across either.
+         */
+        newer_block_no = blocks;
+        /* How many blocks the state poll was skipped for: the quantisation
+         * bound on every block number in the trace. */
+        if ((blocks % 500) == 0 && getenv("HSF_STATE_TRACE"))
+            fprintf(stderr, "[hsf-new:pollmiss] role=%s blk=%lu missed=%lu capmissed=%lu\n",
+                    role, blocks, poll_missed, cap_missed);
+        /*
          * Time-bounded like the second region below.  Both must be, or the
          * pump merely swaps one blocking acquire for the other: a miss on the
          * second lock loops straight back into this one, and the audio stops
@@ -302,6 +316,13 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
             newer_engine_unlock();
         } else {
             STEP("cap-skipped");
+            /* A miss here drops a block of the WAV, which SHIFTS every later
+             * sample in that child's capture relative to the other child's.
+             * The two files are then not on a common timebase and comparing
+             * them sample-for-sample silently reports a delay that is not
+             * there -- so count the drops and report them with the poll
+             * misses. */
+            cap_missed++;
         }
         /* The peer round trip is the pacing: it blocks for almost the whole
          * 8 ms block. Holding the engine lock across it leaves the blob's own
@@ -336,6 +357,11 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
          * and one delivery; blocking here costs the whole call.
          */
         if (!newer_engine_lock_timeout(2)) {
+            /* The state poll lives inside this region, so a miss delays every
+             * [hsf-new:blk] line by a block.  Count them: the count bounds how
+             * much of any measured lead/lag could be poll latency rather than
+             * the engine. */
+            poll_missed++;
             blocks++;
             continue;
         }
@@ -488,8 +514,9 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
     }
 
     int ok = connected && (answer ? payload_seen : reply_seen);
-    printf("[newer modem] %s exit blocks=%lu connected=%d payload=%d reply=%d\n",
-           role, blocks, connected, payload_seen, reply_seen);
+    printf("[newer modem] %s exit blocks=%lu connected=%d payload=%d reply=%d "
+           "poll_missed=%lu\n",
+           role, blocks, connected, payload_seen, reply_seen, poll_missed);
     fflush(stdout);
     F(ComCtrl_Close)(h);
     F(ComCtrl_Destroy)(h);
@@ -830,9 +857,18 @@ static int newer_exchange(const char *self)
      * the experiment described in docs/timing-investigation.md.
      */
     const char *bus = getenv("HSF_BLOCK_US");
+    /*
+     * Multiply before dividing.  1000000/16000 is 62.5, and integer division
+     * truncated it to 62, giving 62*128 = 7936 us per block instead of 8000 --
+     * so the exchange ran 0.8 % fast and the blob's wall-clock timers saw 0.8 %
+     * less wall time per block of audio than real hardware would deliver.
+     *
+     * That is not cosmetic. At 8000 us the originator's receiver leaves E_DET
+     * for the first time, and the retrain cycle stops entirely.
+     */
     long block_us = bus && atol(bus) > 0
                   ? atol(bus)
-                  : (1000000L / LINK_RATE) * LINK_BLOCK_SAMPLES;
+                  : (1000000L * LINK_BLOCK_SAMPLES) / LINK_RATE;
     const long block_ns = block_us * 1000L;
     unsigned long blocks = 0;
     struct txact act[2] = {{0,0,0,0,0,0,0,0,0,0.0,0},{0,0,0,0,0,0,0,0,0,0.0,0}};

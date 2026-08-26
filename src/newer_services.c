@@ -469,6 +469,23 @@ BOOL F(OsFloatSuffix)(int id)
  */
 const unsigned char *newer_tx_obj;
 
+/*
+ * SHARED TIME BASE (diagnostic, read-only).
+ *
+ * Every t= in this file is seconds since a function-static origin that is
+ * initialised on first use, and the two modems are separate PROCESSES, so
+ * each has its own copy of each origin.  Comparing an originator t= with an
+ * answerer t= -- or even a [hsf-new:rxsym] t= with a [hsf-new:txstate] t=
+ * inside one process -- subtracts two different zeroes and is meaningless.
+ *
+ * The block counter IS common: the parent exchange reads one 128-sample block
+ * from each child and then writes one to each, so it is a barrier and "block
+ * N" is the same instant on both sides to within one 8 ms block.  The child
+ * loop publishes its counter here and the [hsf-new:blk] lines below carry it,
+ * leaving every existing trace line untouched.
+ */
+unsigned long newer_block_no;
+
 static const char *tx_state_name(unsigned idx)
 {
     switch (idx) {
@@ -659,6 +676,10 @@ void newer_state_poll(void)
                 fprintf(stderr, "[hsf-new:rxsym] t=%8.3fs role=%s idx=%2u %s\n",
                         rsec, role_tag(), sidx,
                         (sidx < 32 && nm[sidx]) ? nm[sidx] : "?");
+                /* Same transition on the shared block clock. */
+                fprintf(stderr, "[hsf-new:blk] blk=%6lu role=%s rxsym=%2u %s\n",
+                        newer_block_no, role_tag(), sidx,
+                        (sidx < 32 && nm[sidx]) ? nm[sidx] : "?");
             }
         }
     }
@@ -682,6 +703,10 @@ void newer_state_poll(void)
     fprintf(stderr, "[hsf-new:txstate] t=%8.3f dwell=%7.3f role=%s idx=0x%02x %-22s "
             "cnt=%u lim=%u cont=0x%02x\n", tsec, dwell, role_tag(), idx,
             nm ? nm : "(sample-rate state)", cnt, lim, cont);
+    /* Same transition on the shared block clock. */
+    fprintf(stderr, "[hsf-new:blk] blk=%6lu role=%s tx=0x%02x %-22s "
+            "cnt=%u lim=%u\n", newer_block_no, role_tag(), idx,
+            nm ? nm : "(sample-rate state)", cnt, lim);
 }
 
 void F(OsDebugPrintf)(const char *fmt, ...)
