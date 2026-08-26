@@ -3089,3 +3089,47 @@ That asymmetry is worth pursuing: it is the same side that never leaves E_DET.
 It is *not* the cause of the wall-clock failure, though, because there the
 originator gets 100 % of its blocks and still fails -- so this is a property of
 the sample-clock path, not the underlying V.34 fault.
+
+## Item 3: the originator is ~550 ms AHEAD, and that is why it fails
+
+Timestamping the RX symbol-machine transitions so they can be interleaved with
+the TX states makes the asymmetry obvious. One cycle of a connecting run:
+
+    11.388  TX originate  Tx_MP
+    11.801  RX originate  E_DET (24)      <- arrives, and waits
+    11.809  TX originate  Tx_B1
+    11.840  TX originate  Tx_Data         <- originator in data mode
+    11.936  TX answer     Tx_MP           <- answerer still ~550 ms behind
+    12.356  RX answer     E_DET (24)      <- arrives, peer ALREADY in data mode
+    12.356  TX answer     Tx_B1
+    12.396  TX answer     Tx_Data
+    12.436  RX answer     25              <- advances after only 80 ms
+    12.745  RX answer     26 DATA         -> CONNECT 33600
+    12.880  RX originate  28 IDLE         <- gives up, 1.08 s after E_DET
+    12.880  TX originate  TxReTrainWait75ms
+
+The two receivers are not being treated differently by the engine. They are
+arriving at E_DET at different points **relative to what the far end is
+sending**:
+
+- The **answerer** enters E_DET at 12.356, by which time the originator has been
+  transmitting in data mode for 516 ms. Its peer is already saying what it needs
+  to hear, so it advances 24 -> 25 in **80 ms**.
+- The **originator** enters E_DET at 11.801, when the answerer is still in
+  `Tx_MP` and does not reach `Tx_B1` until 12.356 -- **555 ms later**. It then
+  has only 12.396 to 12.880 = **484 ms** of the peer's data-mode signal before
+  its own give-up timer fires, and that is not enough.
+
+So the originator is not missing a capability; it is **early**. It reaches every
+phase first and then waits for a peer that is not ready yet, and the wait is
+longer than the give-up allows. That also explains the 8-symbol result cleanly:
+the E_DET deadline lands about 1.08 s after entry and the give-up fires ~40 ms
+before it, so the originator loses by a hair on a race it only has to run
+because it got there first.
+
+This reframes item 3. The question is not "what raises event 14 on the answerer"
+-- it is **why the two sides are 550 ms out of step**, and whether anything on
+the external surface is giving the originator a head start it should not have.
+One candidate is visible immediately: the originator goes off-hook at block 251
+and the answerer at block 565, a **314-block (2.5 s) head start** that V.8 is
+supposed to absorb.

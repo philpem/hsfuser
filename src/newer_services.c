@@ -647,8 +647,17 @@ void newer_state_poll(void)
                     [17]="JDET",[21]="SECOND_TRN",[24]="E_DET",[26]="DATA",
                     [28]="IDLE" };
                 lastsym = sidx;
-                fprintf(stderr, "[hsf-new:rxsym] role=%s idx=%2u %s\n",
-                        role_tag(), sidx,
+                /* Timestamped so RX transitions can be lined up against the
+                 * peer's TX states, which is the only way to ask what the far
+                 * end was sending when this receiver moved. */
+                static struct timespec r0;
+                struct timespec rn;
+                clock_gettime(CLOCK_MONOTONIC, &rn);
+                if (r0.tv_sec == 0) r0 = rn;
+                double rsec = (double)(rn.tv_sec - r0.tv_sec)
+                            + (double)(rn.tv_nsec - r0.tv_nsec) / 1e9;
+                fprintf(stderr, "[hsf-new:rxsym] t=%8.3fs role=%s idx=%2u %s\n",
+                        rsec, role_tag(), sidx,
                         (sidx < 32 && nm[sidx]) ? nm[sidx] : "?");
             }
         }

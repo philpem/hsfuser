@@ -43,7 +43,25 @@ the originator, only under the sample clock. Same side that never leaves E_DET,
 but *not* the cause of the wall-clock failure (there it gets 100 % of its blocks
 and still fails).
 
-## 3. Find what raises mailbox event 14 on the answerer
+## 3. The 550 ms lead-lag between the two sides  (REFRAMED)
+
+Timestamped RX transitions show the receivers are not treated differently — they
+arrive at E_DET at different points *relative to what the peer is sending*:
+
+* **answer** enters E_DET at 12.356 with the originator already 516 ms into data
+  mode, and advances 24 -> 25 in **80 ms**.
+* **originate** enters E_DET at 11.801 with the answerer still in `Tx_MP`, which
+  does not reach `Tx_B1` until **555 ms later**. It gets only 484 ms of peer
+  data-mode signal before its give-up fires.
+
+So the originator is not missing a capability, it is **early** — it reaches every
+phase first and waits for a peer that is not ready. Find why the sides are 550 ms
+out of step. First candidate: the originator goes off-hook at block 251 and the
+answerer at block 565, a 2.5 s head start V.8 is supposed to absorb.
+
+Old framing, kept for reference:
+
+### What raises mailbox event 14 on the answerer
 
 The real root cause. The answerer leaves E_DET via event 14 nearly a second
 before its deadline; the originator never gets one and misses the deadline by
