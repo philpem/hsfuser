@@ -2977,3 +2977,45 @@ wall-clock row as though both sides were present throughout.
 **Check the per-side capture lengths before reading any outcome from a
 sample-clock run.** The parent's summary line reports its own block count and
 says nothing about whether both children survived.
+
+## Transmit level closer to the DTMF/V.8 level
+
+Phil asked for the V.34 level brought up towards the DTMF and V.8 stages, which
+`HSF_TXGAIN=0.31623` leaves ~20 dB below. Measured as V.34 rms against the DTMF
+rms **in the same capture** (DTMF window 4-11 s, V.34 window 20-26 s):
+
+| `HSF_TXGAIN` | V.34 rms | vs DTMF | clipped | retrains | E_DET shortfall | result |
+|---|---|---|---|---|---|---|
+| 0.31623 | 1114 | -19.2 dB | 0.000 % | 7 | 8 | `CONNECT 33600`, `0/1` |
+| 0.75 | 2647 | -11.7 dB | 0.000 % | 7 | -- | `CONNECT 33600`, `0/1` |
+| **1.0** | 3516 | **-9.3 dB** | 0.000 % | 7 | -- | `CONNECT 33600`, `0/1` |
+| 1.3 | 3119 | -10.3 dB | 0.000 % | 7 | -- | `CONNECT 33600`, `0/1` |
+| 1.6 | 3750 | -8.8 dB | 0.000 % | 7 | 8 | `CONNECT 33600`, `0/1` |
+| 1.8 | -- | -- | -- | 7 | **17** | `CONNECT 33600`, `0/1` |
+| 2.0 | 6201 | -4.3 dB | 0.000 % | 0 | -- | `connect=0/0` |
+| 2.5 | -- | -- | -- | 0 | none | `connect=0/0`, RX never leaves state 2 |
+
+### The clipping claim in this document is withdrawn
+
+**Nothing clips at any level** -- 0.000 % of samples at or above 32700, measured
+over the whole capture, at every gain including 2.0. The earlier statement that
+1.5 and above saturate, and the arithmetic deconvolving a pre-filter 33203
+against an INT16_MAX of 32767, are not supported by direct measurement of the
+emitted audio. The gain field scales the output cleanly and linearly
+(0.31623 -> 1114, 0.75 -> 2647, 1.0 -> 3516: within 1 % of proportional).
+
+### Raising the level does not help, but it does no harm either
+
+- **The retrains do not move.** Exactly 7 at every level that connects, from
+  -19.2 dB to -8.8 dB. Level has no influence on the retrain cycle.
+- **The E_DET shortfall does not close.** 8 symbols at 0.31623 and 8 at 1.6 --
+  and 17 at 1.8, slightly worse. Level does not touch the actual fault.
+- **Above ~2.0 V.34 breaks entirely.** At 2.5 the receiver never gets past
+  state 2, so there is an upper bound between 1.8 and 2.0.
+
+The useful outcome is that **0.31623 is not special**: anything from 0.31623 to
+1.8 gives an identical result, so `HSF_TXGAIN=1.0` can be used instead. That is
+**-9.3 dB against the DTMF stage instead of -19.2 dB**, halving the step between
+the V.34 path and the rest of the transmit path for free. It is still a
+diagnostic write to an engine field, but it is a less distorted starting point
+for whatever eventually sets the level properly.

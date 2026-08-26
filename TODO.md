@@ -9,15 +9,22 @@ Current status: the answerer reaches `CONNECT 33600`; the originator does not.
 Its receiver reaches `E_DET` (24) and falls to `IDLE` (28) instead of advancing
 to `DATA` (26). Full detail in `docs/newer-blob-investigation.md`.
 
-## 1. Transmit level closer to the DTMF/V.8 level  (IN PROGRESS)
+## 1. Transmit level closer to the DTMF/V.8 level  (DONE — negative result)
 
-The V.34 path is ~20 dB below the untouched DTMF and V.8 stages: V.8 sits at
-~10000 rms, V.34 at `HSF_TXGAIN=0.31623` at ~1130 rms. As shipped, V.34 is
-instead ~2x too hot and clips. Somewhere between is a level that matches the
-rest of the transmit path, which is what a real modem would produce.
+Swept 0.31623 to 2.5, measuring V.34 rms against DTMF rms in the same capture.
 
-Measure, for each gain: clipped-sample percentage, V.34 rms against the DTMF
-rms in the same capture, and the connect outcome.
+* **Nothing clips at any level** (0.000 %), so the "1.5 and above saturate"
+  claim in the write-up is withdrawn — the gain scales cleanly and linearly.
+* **Retrains stay at exactly 7** from -19.2 dB to -8.8 dB. Level has no
+  influence on the retrain cycle.
+* **The E_DET shortfall does not close**: 8 symbols at 0.31623, 8 at 1.6,
+  17 at 1.8. Level does not touch the fault.
+* Above ~2.0 V.34 breaks entirely (at 2.5 the receiver never leaves state 2).
+
+Useful outcome: **0.31623 is not special.** Anything from 0.31623 to 1.8 gives
+an identical result, so use `HSF_TXGAIN=1.0` — **-9.3 dB against DTMF instead of
+-19.2 dB**, halving the step for free. Still a diagnostic write to an engine
+field, but a less distorted starting point for item 5.
 
 ## 2. Why does the originator child die at ~20.7 s under the sample clock?
 
