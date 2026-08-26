@@ -3229,3 +3229,79 @@ The fix is a shared base. The **block counter** is the right one: the parent
 drives both children one block per iteration, so "block N" is the same moment in
 both children. Nothing derived from cross-role wall-clock timestamps should be
 believed until re-measured against it.
+
+## Re-measured on a shared clock: the lead-lag story is dead
+
+The retraction above was right that the timestamps were not comparable, but
+wrong about the size and the direction of the error. Re-measured three
+independent ways -- a block counter published by the parent loop, stderr
+write-ordering (both children write unbuffered to the same fd, so file order is
+a global time order), and the audio itself -- all three agree, and the origin
+skew is **-0.50 s, not -2.5 s, and it goes the other way**. Correcting it makes
+the Phase-3 gap **larger**: 2.397 s becomes **2.920 s**.
+
+The skew is also **config-dependent** -- -0.500 s at `HSF_WORKER_MIN_MS=500`,
+-0.750 s at 250 -- so it must be re-derived per run and never hardcoded.
+
+### The two sides ARE in step through V.8 and Phase 2
+
+On the block clock, to zero blocks:
+
+| event | answ blk | orig blk | diff |
+|---|---|---|---|
+| engine init (idx 0x00) | 1419 | 1482 | +63 blk (the clock skew itself) |
+| V.8 start (idx 0x01) | 1546 | 1546 | **0** |
+| tone A / tone B | 1554 | 1554 | **0** |
+
+Nothing is lost before `Tx_S` and nothing accumulates within Phase 2. The
+"originator is 2.4 s slower through Phases 2 and 3" premise is therefore wrong:
+**it is not slow, it starts later.**
+
+### The 2.92 s is V.34 Phase-3 sequencing, and it decomposes exactly
+
+    answ Tx_S 1899 -> answ Tx_J 2185 = 286 blk (2.288 s)  answerer transmits Phase 3
+    answ Tx_J 2185 -> orig Tx_S 2264 =  79 blk (0.632 s)  JDET + CallWaitAfterRxGotJ
+                                       ---------
+    answ Tx_S 1899 -> orig Tx_S 2264 = 365 blk (2.920 s)
+
+Nothing is left over. The originator emits **exact digital silence for 3.215 s**
+while the answerer trains, and the answerer is silent for 2.954 s while the
+originator trains; each side's Phase-3 burst is the same length (3.05 s vs
+3.14 s). The blob names the wait itself: `CallWaitJ` (0x1a) ->
+`CallWaitAfterRxGotJ` (0x1b) -> `CallWaitPh3_10ms` (0x1c) -> `Tx_S`.
+
+**The lock is exact in all 4 cycles, to the block** -- 286 / 79 / 71 blocks
+every time. So the retrains are not timing drift.
+
+*Unverified:* that this ordering is V.34's mandated Phase 3 (answer modem sends
+S/Sbar/PP/TRN/J first, call modem waits for J). It is recall, not checked against
+the spec. If it is spec behaviour the offset leaves the investigation for good;
+if it is blob-specific it stays a candidate.
+
+### Commit 13e09a1 does not survive
+
+"The originator fails because it is 550 ms AHEAD" carried the same origin error.
+On the block clock:
+
+- orig E_DET at blk 2969, answ E_DET at blk 2976 -- **7 blocks (56 ms) apart,
+  not 550 ms.**
+- The originator had its peer in `Tx_Data` from blk 2981 until its own IDLE at
+  blk 3105 -- **124 blk = 0.992 s of peer data-mode signal.**
+- The answerer advanced 24 -> 25 in **10 blk (80 ms)**, with its peer in
+  `Tx_Data` for only **2 blk (16 ms)**.
+
+So the originator had roughly **twelve times** the peer-signal exposure the
+answerer needed, and still failed. "Loses by a hair because it got there first"
+is dead, and so is the 484 ms figure it rested on.
+
+What replaces it is cleaner and harder to explain away: **both receivers enter
+E_DET within ~56 ms of each other, both with the peer in data mode, and only one
+of them advances.** The fault is now fully separated from any timing story.
+
+### Also confirmed
+
+The transport is exactly what it claims to be: `answerTX(+2560) ==
+originatorRX` and `originatorTX(-2560) == answerRX`, sample-for-sample, over
+10 s windows at 20 s, 40 s and 100 s -- zero differing samples, a pure 20-block
+file offset, zero transport delay. And the added instrumentation is
+non-perturbing: the run carrying it still reached `CONNECT 33600`.
