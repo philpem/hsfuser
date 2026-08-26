@@ -3180,3 +3180,52 @@ Two questions follow, and they are different from item 3 as originally posed:
    root of the whole thing; the Phase 4 lag is a consequence of it.
 2. **Why does the handover cost 0.3 s?** If the answerer resumed in step with
    the originator rather than 0.3 s behind, the originator would not out-run it.
+
+## RETRACTION: the cross-role timing comparisons are not valid
+
+The two preceding sections -- "the originator is ~550 ms AHEAD" and "where the
+550 ms comes from: the Phase 3 -> 4 handover" -- compare timestamps that are not
+on a shared time base. They must not be relied on.
+
+`src/newer_services.c` has **three separate time origins**, each a
+function-static initialised on first use:
+
+    line 405  static struct timespec t0;    -> [hsf-new:state]
+    line 675  static struct timespec t0;    -> [hsf-new:txstate]
+    line 653  static struct timespec r0;    -> [hsf-new:rxsym]
+
+and the originator and answerer are **separate processes**, so each holds its
+own copy of each. The originator's `t=0` is its own first state transition; the
+answerer's is its first, which happens later in absolute terms because the
+originator goes off-hook and dials first -- off-hook at block 251 against block
+565, about **2.5 s** apart.
+
+That 2.5 s is almost exactly the "2.4 s" offset reported across every Phase 2
+and 3 state, and a near-constant offset across an entire phase is precisely what
+a shifted origin looks like rather than a protocol effect. So:
+
+- The claim that the answerer is 2.4-2.7 s ahead through Phases 2 and 3 is
+  **unverified** and probably an artefact.
+- The 0.302 s handover cost and its growth to 0.548 s are **unverified** for the
+  same reason.
+- The interleaved RX/TX timeline is worse: it mixed the `rxsym` and `txstate`
+  origins **within a single process** as well as across the two, so "the
+  receiver reached E_DET while the peer was still in Tx_MP" does not follow
+  from that data either.
+
+What survives:
+
+- **`dwell=` is still sound.** It is a delta against the previous timestamp in
+  the same stream, so the constant 1.103 s / 1.262 s data-mode dwell and the
+  ~13.18 s retrain period stand.
+- **The E_DET counter and deadline are sound.** They are engine fields in
+  symbols, read directly, not host timestamps -- so the 8-symbol shortfall
+  stands.
+- **The state SEQUENCES are sound.** Which states each side reaches, and in what
+  order within one stream, does not depend on the origin. The originator
+  reaching 24 then 28 while the answerer reaches 24, 25, 26 is unaffected.
+
+The fix is a shared base. The **block counter** is the right one: the parent
+drives both children one block per iteration, so "block N" is the same moment in
+both children. Nothing derived from cross-role wall-clock timestamps should be
+believed until re-measured against it.
