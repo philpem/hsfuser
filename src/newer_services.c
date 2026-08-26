@@ -280,7 +280,13 @@ extern const unsigned char *newer_rx_obj;
 const unsigned char *newer_rx_obj;
 char *F(OsStrnCpy)(char *d, char *s, size_t n)
 {
-    if (n == 50 && s && *s && getenv("HSF_STATE_TRACE")) {
+    /*
+     * NOT gated on HSF_STATE_TRACE.  It used to be, and that silently made the
+     * trace flag decide whether the transmit gain was set at all -- which is
+     * the real reason the call appeared to need tracing to connect.  It was
+     * never the cost of the fprintf.  The trace now controls only the trace.
+     */
+    if (n == 50 && s && *s) {
         static unsigned long seq;
         /*
          * GotoState passes d = this+0xa18, so the CTxV34 base is d-0xa18 and
@@ -363,14 +369,33 @@ char *F(OsStrnCpy)(char *d, char *s, size_t n)
                 memcpy((unsigned char *)base + 0x2e04 + 0x14, &na, sizeof na);
                 amp = na;
             }
+            /*
+             * Default 1.0, overridable with HSF_TXGAIN (HSF_TXGAIN=0 leaves the
+             * engine's shipped value alone).
+             *
+             * Measured over 0.31623..2.5, everything from 0.31623 to 1.8 gives
+             * an identical outcome -- same 7 retrains, same 8-symbol E_DET
+             * shortfall, same CONNECT 33600 -- and nothing clips at any of
+             * them.  Within that plateau the only thing that differs is how far
+             * the V.34 path sits below the untouched DTMF and V.8 stages, so
+             * pick the end of it that matches the rest of the transmit path:
+             * 1.0 is -9.3 dB against DTMF where 0.31623 is -19.2 dB.
+             *
+             * This is still a write to an engine field from outside, and so
+             * still a diagnostic rather than a fix -- the level ought to come
+             * from whatever the engine consults at construction.  It is a less
+             * distorted starting point for finding that.
+             */
             const char *sc = getenv("HSF_TXGAIN");
-            if (sc && *sc && gain != 0.0f) {
-                float ng = (float)atof(sc), back = 0.0f;
-                memcpy((unsigned char *)base + 0x2e34, &ng, sizeof ng);
+            float want = (sc && *sc) ? (float)atof(sc) : 1.0f;
+            if (want != 0.0f && gain != 0.0f && gain != want) {
+                float back = 0.0f;
+                memcpy((unsigned char *)base + 0x2e34, &want, sizeof want);
                 memcpy(&back, base + 0x2e34, sizeof back);
-                fprintf(stderr, "[hsf-new:gain] role=%s wrote %.4f readback %.4f "
-                        "(was %.4f)\n", role_tag(), (double)ng, (double)back,
-                        (double)gain);
+                if (getenv("HSF_STATE_TRACE"))
+                    fprintf(stderr, "[hsf-new:gain] role=%s wrote %.4f readback "
+                            "%.4f (was %.4f)\n", role_tag(), (double)want,
+                            (double)back, (double)gain);
                 gain = back;
             }
         }
@@ -383,9 +408,10 @@ char *F(OsStrnCpy)(char *d, char *s, size_t n)
         if (t0.tv_sec == 0) t0 = tn;
         double tsec = (double)(tn.tv_sec - t0.tv_sec)
                     + (double)(tn.tv_nsec - t0.tv_nsec) / 1e9;
-        fprintf(stderr, "[hsf-new:state] t=%8.3fs role=%s #%lu %-20s "
-                "txgain=%.4f tone=%.1fHz amp=%.1f roleflag=%lu\n",
-                tsec, role_tag(), ++seq, s, (double)gain, f, (double)amp, role);
+        if (getenv("HSF_STATE_TRACE"))
+            fprintf(stderr, "[hsf-new:state] t=%8.3fs role=%s #%lu %-20s "
+                    "txgain=%.4f tone=%.1fHz amp=%.1f roleflag=%lu\n",
+                    tsec, role_tag(), ++seq, s, (double)gain, f, (double)amp, role);
     }
     return strncpy(d, s, n);
 }

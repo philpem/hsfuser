@@ -3019,3 +3019,30 @@ The useful outcome is that **0.31623 is not special**: anything from 0.31623 to
 the V.34 path and the rest of the transmit path for free. It is still a
 diagnostic write to an engine field, but it is a less distorted starting point
 for whatever eventually sets the level properly.
+
+## The trace was never load-bearing -- it was gating the gain
+
+An earlier section here concluded that the per-block `fprintf` cost was part of
+what made the call connect, on the evidence that dropping the trace flags gave
+`connect=0/0`. That is wrong, and the mechanism is embarrassing rather than
+subtle: the entire `OsStrnCpy` hook block, **including the `HSF_TXGAIN` write**,
+was inside
+
+    if (n == 50 && s && *s && getenv("HSF_STATE_TRACE")) {
+
+so `HSF_STATE_TRACE` decided whether the transmit gain was set at all. "No trace
+flags" meant "no gain", not "less overhead".
+
+With the gain write moved out of that condition and defaulted to 1.0, a run with
+**no trace flags whatsoever** gives:
+
+    CONNECT 33600
+    +MRR: 33600, 33600
+    connect=0/1
+
+So the warning that runs with different trace settings cannot be compared is
+lifted, and the working configuration collapses to
+
+    HSF_WORKER_MIN_MS=500 HSF_DIAL=1 ./build/hsfuser-oem newer-exchange
+
+with no diagnostic environment at all.

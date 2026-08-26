@@ -42,14 +42,15 @@ through `CRxV34+0x5da8`. Compare what the answerer's receiver does in the
 moments before it fires. This decides between "the originator is missing an
 input" and "the originator is being fed something it rejects".
 
-## 4. Stop the tracing being load-bearing
+## 4. Stop the tracing being load-bearing  (DONE — it was not overhead)
 
-With no trace flags the wall clock gives `connect=0/0`; adding
-`HSF_STATE_TRACE=1 HSF_RXSYM=1` restores `CONNECT 33600`. The connect currently
-depends on `fprintf` overhead per block. Replace it with a deliberate, constant
-per-block delay so the working point is explicit and results stop depending on
-which diagnostics are enabled. Until then, **never compare runs with different
-trace flags.**
+The trace flag was **gating the gain write**: the whole hook block, including
+the `HSF_TXGAIN` write, sat inside `if (n == 50 && ... && getenv("HSF_STATE_TRACE"))`.
+So "no trace flags" meant "no transmit gain set", not "less `fprintf` overhead".
+Ungated, with the gain defaulting to 1.0, the call reaches `CONNECT 33600` /
+`+MRR: 33600, 33600` with **no trace flags at all**.
+
+Runs with different trace settings are comparable again.
 
 ## 5. Source the transmit level honestly
 
