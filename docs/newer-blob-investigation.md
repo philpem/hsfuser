@@ -3133,3 +3133,50 @@ the external surface is giving the originator a head start it should not have.
 One candidate is visible immediately: the originator goes off-hook at block 251
 and the answerer at block 565, a **314-block (2.5 s) head start** that V.8 is
 supposed to absorb.
+
+### Where the 550 ms comes from: the Phase 3 -> 4 handover
+
+`HSF_ANSWER_RINGS` is not the lever -- 1, 2 and 3 give identical off-hook blocks
+(251 / 648), an identical **0.563 s** lag and an identical outcome. So the 2.5 s
+off-hook head start is absorbed, as V.8 is supposed to absorb it.
+
+Comparing when each side first enters every Phase 2-4 transmit state shows the
+answerer is **ahead for most of the call** and loses it all at one handover:
+
+| TX state | orig | answ | answ - orig |
+|---|---|---|---|
+| `Tx_S` | 6.206 | 3.809 | **-2.397** |
+| `Tx_SBar` | 6.984 | 3.841 | **-3.143** |
+| `Tx_PreMD` | 6.246 | 3.849 | -2.397 |
+| `Tx_MD` | 6.261 | 3.857 | -2.404 |
+| `Tx_PP` | 6.992 | 4.587 | -2.405 |
+| `Tx_Trn_Phase3` | 7.071 | 4.666 | -2.405 |
+| `Tx_WaitForResEchoCalc` | 8.722 | 6.063 | -2.659 |
+| `Tx_J` | 8.738 | 6.079 | -2.659 |
+| **`Tx_Trn_Phase4`** | 9.499 | 9.801 | **+0.302** |
+| `Tx_MP` | 11.388 | 11.936 | +0.548 |
+| `Tx_B1` | 11.809 | 12.356 | +0.547 |
+| `Tx_Data` | 11.840 | 12.396 | +0.556 |
+
+The crossover is between `Tx_J` and `Tx_Trn_Phase4`:
+
+    answerer    Tx_J 6.079 -> Tx_Trn_Phase4 9.801   = 3.72 s
+    originator  Tx_J 8.738 -> Tx_Trn_Phase4 9.499   = 0.76 s
+
+The answerer sits for **3.7 s** between J and Phase 4 training while the
+originator takes **0.76 s**. It is waiting for the originator, which is 2.7 s
+behind at that point. When the originator finally arrives, the answerer starts
+Phase 4 **0.30 s after** it, and that gap widens to 0.55 s by MP -- which is the
+0.563 s lag measured at E_DET.
+
+So the sequence is: the originator is slow through Phases 2 and 3, the answerer
+waits for it, and the act of waiting leaves the answerer permanently ~0.3 s
+behind from Phase 4 onwards -- after which the originator reaches E_DET first
+and times out waiting for a peer it left behind.
+
+Two questions follow, and they are different from item 3 as originally posed:
+
+1. **Why is the originator 2.4 s slower through Phases 2 and 3?** That is the
+   root of the whole thing; the Phase 4 lag is a consequence of it.
+2. **Why does the handover cost 0.3 s?** If the answerer resumed in step with
+   the originator rather than 0.3 s behind, the originator would not out-run it.
