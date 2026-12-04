@@ -92,7 +92,12 @@ the section while references to it remain.
 kernel code (`cli`/`sti`, CR0 manipulation, `current`-from-`esp`).
 `src/kstubs.c` supplies userspace stand-ins for the Linux 2.2 symbols they
 import, with time derived from the sample clock rather than the wall clock so
-measurements are reproducible under load. `src/hwloop.c` replaces the PCI
+measurements are reproducible under load. Real time is then only the pace: with
+`HSF_UNPACED=1` a `modem ... dmframe` child stops sleeping to its 8 ms deadline
+and instead waits each block for the peer's replies to the frames of earlier
+blocks, so a peer that answers frame for frame (slmodemd, or `hsf_bench.py
+--unpaced` in the libv90modem test bench) runs the call faster than real time
+with the same round trip as a paced run. `src/hwloop.c` replaces the PCI
 hardware module with the same 24-entry `HW_*` vtable backed by memory, and the
 2.2 TTY driver is replaced by driving ComCtrl onto a PTY.
 

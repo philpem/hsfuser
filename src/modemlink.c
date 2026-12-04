@@ -22,9 +22,14 @@
  * paces on absolute deadlines, and frame I/O is non-blocking with the FIFO
  * absorbing the mismatch.
  *
- * That is not a preference. Our engine's timers come from the wall clock while
- * its notion of elapsed audio comes from the sample count, so it cannot be run
- * faster or slower than real time -- unlike their datapump, which can.
+ * The driver's clock is the sample count (kstubs.c), so real time is only how
+ * fast we move audio, not what the driver believes. HSF_UNPACED (DMFRAME only)
+ * drops the deadline and instead waits, each block, for the peer's replies to
+ * the frames sent in earlier blocks: what a paced run has by then, since a
+ * reply comes back within the 8 ms but after the block that sent its frame has
+ * already read. A peer that answers each frame with one (slmodemd,
+ * hsf_bench.py) then gets the same round trip either way, at whatever speed
+ * the two of us can run.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -49,6 +54,9 @@ static int g_dead;
 static int g_mode = MODEMLINK_RAW;
 /* HSF_NOCTL: peer's control channel speaks a format we do not, so ignore it. */
 static int g_noctl;
+/* HSF_UNPACED: no 8 ms deadline; wait for the peer's replies instead. */
+static int g_unpaced;
+#define UNPACED_WAIT_MS 2000
 static int g_originator;
 static int g_dialled;
 static double g_dial_phase[2];
@@ -111,6 +119,36 @@ static void read_frames(void)
             modemlink_frames_in++;
             dmf_push_frame(&g_dm, g_part);
         }
+    }
+}
+
+/*
+ * HSF_UNPACED: block until the first `due` frames we sent have been answered --
+ * those of the earlier blocks. Waiting for this block's own frame as well would
+ * take a tick off the round trip (measured: 600 samples against 663 paced). A
+ * peer that stops answering ends the link rather than hanging us.
+ */
+static void await_replies(unsigned long due)
+{
+    while (!g_dead && modemlink_frames_in < due) {
+        struct pollfd p = { .fd = g_audio_fd, .events = POLLIN };
+        int r = poll(&p, 1, UNPACED_WAIT_MS);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            g_dead = 1;
+            return;
+        }
+        if (r == 0) {
+            fprintf(stderr, "modemlink: no reply frame in %d ms (HSF_UNPACED)\n",
+                    UNPACED_WAIT_MS);
+            g_dead = 1;
+            return;
+        }
+        if (!(p.revents & POLLIN)) {    /* hung up or failed with nothing to read */
+            g_dead = 1;
+            return;
+        }
+        read_frames();
     }
 }
 
@@ -206,6 +244,7 @@ static void transport(void *ctx, int idx, const uint16_t *txu, uint16_t *rxu,
     } else {
         uint8_t fr[DMF_FRAME_BYTES];
         unsigned tx_nonzero = 0;
+        unsigned long due = modemlink_frames_out;   /* sent in earlier blocks */
 
         dmf_push_block(&g_dm, tx, (int)n);
         while (dmf_take_frame(&g_dm, fr)) {
@@ -217,6 +256,8 @@ static void transport(void *ctx, int idx, const uint16_t *txu, uint16_t *rxu,
             modemlink_frames_out++;
         }
         read_frames();
+        if (g_unpaced)
+            await_replies(due);
 
         if (!dmf_pull_block(&g_dm, rx, (int)n))
             modemlink_rx_underruns++;
@@ -250,6 +291,8 @@ void modemlink_init(int audio_fd, int ctl_fd, int mode)
     g_dead     = 0;
     g_part_n   = 0;
     g_noctl    = getenv("HSF_NOCTL") ? 1 : 0;
+    g_unpaced  = mode == MODEMLINK_DMFRAME && getenv("HSF_UNPACED")
+              && *getenv("HSF_UNPACED") && strcmp(getenv("HSF_UNPACED"), "0") != 0;
     g_originator = getenv("HSF_ROLE")
                 && strcmp(getenv("HSF_ROLE"), "originate") == 0;
     g_dialled = 0;
@@ -259,7 +302,7 @@ void modemlink_init(int audio_fd, int ctl_fd, int mode)
 }
 
 int modemlink_alive(void)      { return !g_dead; }
-int modemlink_self_paced(void) { return g_mode == MODEMLINK_DMFRAME; }
+int modemlink_self_paced(void) { return g_mode == MODEMLINK_DMFRAME && !g_unpaced; }
 
 void modemlink_service(void)
 {
