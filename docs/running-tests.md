@@ -107,10 +107,12 @@ Three rules, each learned the hard way:
 
 1. **Always include a `clean` control condition.** If it is not ~100 %, discard
    the run: the rig is the problem, not the channel.
-2. **`-j 2`.** The exchange paces against the wall clock, so an overloaded
-   machine makes calls run slower than real time and a fixed training timeout
-   expires early — indistinguishable from a bad channel. `-j 4` costs about 10 %
-   in spurious failures on a 12-core box; `-j 2` is clean.
+2. **`-j 2`.** `-j 4` costs about 10 % in spurious failures on a 12-core box;
+   `-j 2` is clean. The reason given here was that the exchange paces against
+   the wall clock, so on an overloaded machine a fixed training timeout expires
+   early. That can't be the whole story: the drivers' timers have counted
+   samples since 8762498, which came before this measurement. What does fail
+   under load is not known; the rule stands because the measurement does.
 3. **Let the seed vary.** `sweep.py` sets `CHAN_SEED` per trial. Pinning it
    measures one realization N times, not the impairment — that produced a
    confident, entirely false result before it was caught.
@@ -338,6 +340,12 @@ instead, which also guarantees a clean AT state. The re-arm uses a shortened
 init (`HSF_INIT_BLOCKS=3`): at the default pacing a fresh child is not answerable
 for ~1.4 s, and with ringing 2 s on in a 6 s cadence a call arriving in that
 window is missed entirely.
+
+`HSF_UNPACED=1` (a `modem ... dmframe` child only) drops the 8 ms pacing sleep:
+each block waits instead for the replies to the frames of earlier blocks (what a
+paced run has by then), and the link ends if no reply comes within 2 s. It suits a peer that answers frame for frame
+and keeps no clock of its own; anything timed by the wall clock on the far side
+(ring cadence, AT timeouts) will not scale with it.
 
 Measured effect: the answerer now survives across calls and answers repeatedly,
 where before it answered once and died.

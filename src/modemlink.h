@@ -8,7 +8,8 @@
 void modemlink_init(int audio_fd, int ctl_fd, int mode);
 void modemlink_service(void);
 int  modemlink_alive(void);
-int  modemlink_self_paced(void);   /* caller must supply the 8 ms tick itself */
+int  modemlink_self_paced(void);   /* caller must supply the 8 ms tick itself
+                                      (DMFRAME, unless HSF_UNPACED) */
 
 extern unsigned long modemlink_blocks;
 extern unsigned long modemlink_rings;

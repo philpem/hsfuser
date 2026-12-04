@@ -74,8 +74,9 @@ static const struct modent mods[] = {
 #define NMODS ((int)(sizeof(mods) / sizeof(mods[0])))
 
 /*
- * Advance the driver by n sample blocks of real time. jiffies is derived from
- * the wall clock, so the sleep is what actually lets driver timers expire.
+ * Advance the driver by n sample blocks at real-time pace. jiffies comes from
+ * the sample count (hsf_time_advance), so the sleep only sets the pace; the
+ * driver's timers expire by the blocks, not by it.
  */
 static void run_ticks(int n)
 {
@@ -390,12 +391,15 @@ int main(int argc, char **argv)
 
         /*
          * In DMFRAME mode nothing blocks, so we must generate the 8 ms tick
-         * ourselves on absolute deadlines. In RAW mode the blocking read in the
-         * transport paces us and an extra sleep here would halve the rate.
+         * ourselves on absolute deadlines -- unless HSF_UNPACED, where the
+         * transport waits for the peer's replies instead and we run as fast as
+         * the two of us can. In RAW mode the blocking read in the transport
+         * paces us and an extra sleep here would halve the rate.
          */
         while (modemlink_alive()) {
             /* RAW is paced by its blocking read; DMFRAME has nothing to block
-             * on, so it paces itself on absolute deadlines. */
+             * on, so it paces itself on absolute deadlines (not with
+             * HSF_UNPACED: see modemlink.c). */
             if (modemlink_self_paced()) {
                 next.tv_nsec += TICK_NS;
                 while (next.tv_nsec >= 1000000000L) {

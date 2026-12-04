@@ -21,10 +21,12 @@ where SPEC is `label:VAR=value,VAR=value`, e.g.
 
     tools/sweep.py -n 20 'clean:' 'loss 1%:CHAN_LOSS=0.01'
 
-ON PARALLELISM, AND WHY IT NEEDS WATCHING. The exchange paces itself against the
-wall clock, so a machine too loaded to keep up makes calls run slower than real
-time, and a fixed training timeout then expires early -- a spurious failure that
-looks exactly like a channel too poor to train. That is the same class of error
+ON PARALLELISM, AND WHY IT NEEDS WATCHING. A machine too loaded to keep up gives
+spurious failures that look exactly like a channel too poor to train
+(docs/running-tests.md: about 10 % at -j 4 on 12 cores). The explanation first
+given -- the exchange paces against the wall clock, so a fixed training timeout
+expires early -- does not hold: the drivers' timers already counted samples
+(8762498) when that was measured, so the cause is not known. That is the same class of error
 this script exists to catch, so it must not introduce it. `--jobs` defaults to a
 quarter of the cores (each trial is three processes, two of them doing real DSP)
 and the self-check condition below exists to confirm it: run `clean` at the
