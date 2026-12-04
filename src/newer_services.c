@@ -234,8 +234,19 @@ BOOL F(OsAtomicCompareAndSwapEx)(void *oldp, void *newp, void **addr, int size)
 typedef struct { pthread_mutex_t m; } mutex_t;
 HANDLE F(OsCriticalSectionCreate)(void)
 {
+    /* Recursive, as the vendor's are: its OsLockLock/OsLockTry count nested
+     * acquires by the owning task, and OsCriticalSectionAcquire by the owning
+     * CPU.  The engine relies on it -- a timer callback re-enters a lock it
+     * already holds -- and a default mutex deadlocks the thread there, with
+     * the engine lock held. */
     mutex_t *m = calloc(1, sizeof(*m));
-    if (m) pthread_mutex_init(&m->m, NULL);
+    if (m) {
+        pthread_mutexattr_t a;
+        pthread_mutexattr_init(&a);
+        pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&m->m, &a);
+        pthread_mutexattr_destroy(&a);
+    }
     return m;
 }
 void F(OsCriticalSectionDestroy)(HANDLE h)
