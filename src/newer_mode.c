@@ -6,9 +6,12 @@
  * The newer object contains process-global state.  A call therefore has the
  * same shape as the old hsfuser exchange: this executable is the exchange,
  * and it forks one child per modem.  Each child initialises exactly one
- * HsfEngine and speaks the ordinary raw PCM/control link to its parent.
+ * HsfEngine. The built-in exchange uses raw PCM and a scripted smoke test.
+ * The standalone modem uses D-modem audio frames and lets the external
+ * bench own AT setup, dialing and data transfer over a separate byte stream.
  */
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <signal.h>
 #include <stdint.h>
@@ -30,12 +33,7 @@
 #include "modemlink.h"
 #include "newer_abi.h"
 
-#ifndef HSF_SYM_PREFIX
-#define HSF_SYM_PREFIX cnxthsf_7800205full_
-#endif
-#define CAT(a, b) CAT1(a, b)
-#define CAT1(a, b) a##b
-#define F(x) CAT(HSF_SYM_PREFIX, x)
+#define F(x) HSF_ENGINE_SYMBOL(x)
 
 typedef struct {
     void *hwDev; void *hwDevLink; void *hwModule; int hwInstNum;
@@ -58,9 +56,24 @@ extern void HsfEngineExit(void);
 extern void newer_engine_lock(void);
 extern void newer_engine_unlock(void);
 extern void newer_time_advance(UINT32 samples);
+extern int  newer_engine_lock_timeout(unsigned ms);
+
+/* HSF_STEPTRACE names the last engine call entered while the engine lock is
+ * held, so a stall inside one of them can be attributed without a debugger. */
+static int step_trace_on(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("HSF_STEPTRACE") ? 1 : 0;
+    return on;
+}
+#define STEP(name) do { if (step_trace_on()) { \
+        fprintf(stderr, "[hsf-new:step] role=%s %s\n", \
+                getenv("HSF_ROLE") ? getenv("HSF_ROLE") : "?", (name)); \
+        fflush(stderr); } } while (0)
 extern void newer_diag_setup(void);
 extern void newer_diag_poll(void);
 extern void newer_state_poll(void);
+extern unsigned long newer_block_no;   /* shared time base: see newer_services.c */
 extern int newer_in_data_mode(void);
 extern int newer_modem_ready(void);
 
@@ -175,13 +188,111 @@ static unsigned long run_blocks(void)
     return (*end || !n) ? 12000 : n;
 }
 
-static int modem_child(int audio_fd, int ctl_fd, const char *role)
+/* Hold bytes across partial writes in either direction. Socket I/O must
+ * never hold up the engine lock or consume the next audio tick. */
+struct dte_buffer {
+    unsigned char data[512];
+    unsigned count;
+};
+
+struct dte_link {
+    int fd;
+    struct dte_buffer to_engine;
+    struct dte_buffer to_host;
+};
+
+static void dte_consumed(struct dte_buffer *buffer, unsigned count)
+{
+    buffer->count -= count;
+    memmove(buffer->data, buffer->data + count, buffer->count);
+}
+
+/* Called with the engine locked; return 0 on progress or backpressure, 1
+ * on orderly peer shutdown, and -1 on failure (with errno set). */
+static int pump_dte(HANDLE h, struct dte_link *dte)
+{
+    struct dte_buffer *input = &dte->to_engine;
+    struct dte_buffer *output = &dte->to_host;
+
+    if (!input->count) {
+        ssize_t n = recv(dte->fd, input->data, sizeof(input->data), MSG_DONTWAIT);
+        if (n == 0) return 1;
+        if (n < 0 && errno != EAGAIN && errno != EINTR) return -1;
+        if (n > 0) input->count = (unsigned)n;
+    }
+    if (input->count) {
+        unsigned n = F(ComCtrl_Write)(h, input->data, input->count);
+        if (n > input->count) {
+            fprintf(stderr, "newer modem: ComCtrl_Write returned %u for %u bytes\n",
+                    n, input->count);
+            errno = EIO;
+            return -1;
+        }
+        dte_consumed(input, n);
+    }
+    if (!output->count) {
+        output->count = F(ComCtrl_Read)(h, output->data, sizeof(output->data));
+        if (output->count > sizeof(output->data)) {
+            fprintf(stderr, "newer modem: ComCtrl_Read returned %u for a %zu-byte buffer\n",
+                    output->count, sizeof(output->data));
+            errno = EIO;
+            return -1;
+        }
+    }
+    if (output->count) {
+        ssize_t n = send(dte->fd, output->data, output->count,
+                         MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n < 0 && errno != EAGAIN && errno != EINTR) return -1;
+        if (n > 0) dte_consumed(output, (unsigned)n);
+    }
+    return 0;
+}
+
+/* The built-in exchange already paces raw audio. With framed audio, the
+ * child owns the 8 ms cadence unless modemlink is waiting for frame replies. */
+static void pace_audio_block(struct timespec *deadline)
+{
+    deadline->tv_nsec += 1000000000L / (LINK_RATE / LINK_BLOCK_SAMPLES);
+    if (deadline->tv_nsec >= 1000000000L) {
+        deadline->tv_nsec -= 1000000000L;
+        deadline->tv_sec++;
+    }
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, deadline, NULL) == EINTR)
+        ;
+}
+
+static void service_line_requests(HANDLE h)
+{
+    if (modemlink_answer_req) {
+        modemlink_answer_req = 0;
+        engine_write(h, "ATA\r");
+        /* Supply the relay feedback if the bench requests forced seizure. */
+        newer_engine_lock();
+        if (force_offhook_enabled()) hwloop_force_offhook(0, 1);
+        newer_engine_unlock();
+    }
+    if (modemlink_hangup_req) {
+        modemlink_hangup_req = 0;
+        engine_write(h, "ATH\r");
+        newer_engine_lock();
+        hwloop_force_offhook(0, 0);
+        newer_engine_unlock();
+    }
+}
+
+/* The external DTE owns the commands and payload. A negative fd selects the
+ * existing exchange's scripted smoke test instead. */
+static int modem_child(int audio_fd, int ctl_fd, const char *role, int dte_fd)
 {
     char out[2048] = { 0 };
     int out_n = 0, connected = 0, payload_sent = 0, payload_seen = 0;
     int reply_sent = 0, reply_seen = 0, answered_on_ring = 0, ring_codes = 0;
-    unsigned long blocks = 0;
+    unsigned long blocks = 0, poll_missed = 0, cap_missed = 0;
     const int answer = strcmp(role, "answer") == 0;
+    const int standalone = dte_fd >= 0;
+    struct dte_link dte = { .fd = dte_fd };
+    struct timespec next;
+    int dte_status = 0;
     OS_DEVNODE node;
     HANDLE h = NULL;
 
@@ -204,7 +315,9 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
     newer_engine_unlock();
     /* Ring delivery happens in this process, so the gate belongs here. */
     hwloop_set_ring_gate(newer_modem_ready);
-    modemlink_init(audio_fd, ctl_fd, MODEMLINK_RAW);
+    modemlink_init(audio_fd, ctl_fd, standalone ? MODEMLINK_DMFRAME : MODEMLINK_RAW);
+    const int pace = modemlink_self_paced();
+    if (pace) clock_gettime(CLOCK_MONOTONIC, &next);
     printf("[newer modem] pid %d role=%s\n", (int)getpid(), role);
     fflush(stdout);
 
@@ -258,13 +371,58 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
         init = init_buf;
     }
 
-    while (modemlink_alive() && blocks < run_blocks() + 2000) {
+    const unsigned long block_limit = run_blocks() + 2000;
+    while (modemlink_alive() && blocks < block_limit) {
         if (getenv("HSF_TRACE") && (blocks < 10 || (blocks % 100) == 0))
             fprintf(stderr, "[newer modem] %s tick %lu\n", role, blocks);
-        newer_engine_lock();
-        modemlink_service();
-        hwloop_capture();
-        newer_engine_unlock();
+        /*
+         * Publish the block counter for the trace lines.  The parent is a
+         * barrier -- it reads one block from each child before writing one to
+         * each -- so this counter is the only quantity the two child PROCESSES
+         * share.  Every t= in the traces is relative to a per-process,
+         * per-stream static origin and cannot be compared across either.
+         */
+        newer_block_no = blocks;
+        /* How many blocks the state poll was skipped for: the quantisation
+         * bound on every block number in the trace. */
+        if ((blocks % 500) == 0 && getenv("HSF_STATE_TRACE"))
+            fprintf(stderr, "[hsf-new:pollmiss] role=%s blk=%lu missed=%lu capmissed=%lu\n",
+                    role, blocks, poll_missed, cap_missed);
+        /*
+         * Time-bounded like the second region below.  Both must be, or the
+         * pump merely swaps one blocking acquire for the other: a miss on the
+         * second lock loops straight back into this one, and the audio stops
+         * exactly as before.
+         */
+        /*
+         * Longer bound than the second region (50 ms rather than 2 ms).
+         *
+         * This region contains hwloop_capture(), which writes the WAV. A miss
+         * here does not just cost a block of engine work, it silently drops a
+         * block of the RECORDING -- and a capture with holes in it is a
+         * diagnostic that lies. At 2 ms the originator lost 87 % of its audio
+         * under the sample clock (13.1 % captured, 17374 blocks skipped),
+         * which read as the child dying 20 s into a 159 s call.
+         *
+         * Still bounded, because blocking indefinitely is what deadlocked the
+         * harness in the first place; 50 ms is far longer than any observed
+         * callback (dur_mean under 0.01 ms) while still guaranteeing progress.
+         */
+        if (newer_engine_lock_timeout(50)) {
+            STEP("modemlink_service"); modemlink_service();
+            STEP("hwloop_capture");    hwloop_capture();
+            STEP("cap-done");
+            newer_engine_unlock();
+        } else {
+            STEP("cap-skipped");
+            /* A miss here drops a block of the WAV, which SHIFTS every later
+             * sample in that child's capture relative to the other child's.
+             * The two files are then not on a common timebase and comparing
+             * them sample-for-sample silently reports a delay that is not
+             * there -- so count the drops and report them with the poll
+             * misses. */
+            cap_missed++;
+        }
         /* The peer round trip is the pacing: it blocks for almost the whole
          * 8 ms block. Holding the engine lock across it leaves the blob's own
          * periodic worker -- which is how the engine posts and drains its
@@ -272,14 +430,61 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
          * in which to get in, and an unfair mutex means it usually does not.
          * See docs/timing-investigation.md. */
         hwloop_exchange();
-        newer_engine_lock();
+        /*
+         * A block of audio has now crossed the line, so this is when time
+         * passes -- and it must be recorded OUTSIDE the engine lock.
+         *
+         * With HSF_TIMER_CLOCK=sample the engine's clock advances only from
+         * here. Calling this while holding the engine lock deadlocks the
+         * child: the timer thread dispatches the engine callback holding that
+         * lock, the callback blocks inside the engine waiting for time to
+         * pass, and time cannot pass because advancing it needs the lock the
+         * callback is holding. Both threads then sit in futex_do_wait for
+         * ever, with the RX symbol counter frozen mid-training.
+         *
+         * Wall-clock mode never hit this because the host clock ticks no
+         * matter who holds which lock. Tying time to the audio removes that
+         * independent source, so the advance has to stay out here.
+         */
+        newer_time_advance(LINK_BLOCK_SAMPLES);
+        if (pace)
+            pace_audio_block(&next);
+        /*
+         * Time-bounded: see newer_engine_lock_timeout().  If the engine's own
+         * worker callback is blocked inside the engine holding this lock, the
+         * pump must keep cycling -- exchanging audio and advancing the clock --
+         * or the callback waits forever for time that only this loop can
+         * produce.  Skipping the engine-side work for one block costs a poll
+         * and one delivery; blocking here costs the whole call.
+         */
+        if (!newer_engine_lock_timeout(2)) {
+            /* The state poll lives inside this region, so a miss delays every
+             * [hsf-new:blk] line by a block.  Count them: the count bounds how
+             * much of any measured lead/lag could be poll latency rather than
+             * the engine. */
+            poll_missed++;
+            blocks++;
+            continue;
+        }
+        STEP("diag_poll");
         if ((blocks % 25) == 0) newer_diag_poll();
         /* Recover the training states the OsStrnCpy hook cannot see: the
          * symbol-rate state machine discards its name, but both machines
          * maintain the live index at CTxV34+0xa14. */
-        newer_state_poll();   /* every block (8 ms): Tx_E may be only a few ms */
-        hwloop_deliver();
-        newer_time_advance(LINK_BLOCK_SAMPLES);
+        STEP("state_poll"); newer_state_poll();   /* every block (8 ms): Tx_E may be only a few ms */
+        STEP("hwloop_deliver"); hwloop_deliver();
+        if (standalone) {
+            dte_status = pump_dte(h, &dte);
+            newer_engine_unlock();
+            if (dte_status != 0) {
+                if (dte_status < 0) perror("newer modem DTE transfer");
+                break;
+            }
+            service_line_requests(h);
+            blocks++;
+            continue;
+        }
+        STEP("ComCtrl_Read");
         UINT32 n = F(ComCtrl_Read)(
             h, out + out_n, (UINT32)(sizeof(out) - 1 - out_n));
         newer_engine_unlock();
@@ -356,22 +561,7 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
             printf("[newer modem] %s answering after %d RING\n", role, ring_codes);
             fflush(stdout);
         }
-        if (modemlink_answer_req) {
-            modemlink_answer_req = 0;
-            engine_write(h, "ATA\r");
-            /* The synthetic DAA has no physical relay; this is the feedback
-             * the GPL hardware callback supplies after answer seizure. */
-            newer_engine_lock();
-            if (force_offhook_enabled()) hwloop_force_offhook(0, 1);
-            newer_engine_unlock();
-        }
-        if (modemlink_hangup_req) {
-            modemlink_hangup_req = 0;
-            engine_write(h, "ATH\r");
-            newer_engine_lock();
-            hwloop_force_offhook(0, 0);
-            newer_engine_unlock();
-        }
+        service_line_requests(h);
         if (init[init_i] && blocks >= (unsigned long)(init_i + 1) * 25)
             engine_write(h, init[init_i++]);
         if (!answer && !connected && !init[init_i] && blocks == 250) {
@@ -421,14 +611,24 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role)
     }
 
     int ok = connected && (answer ? payload_seen : reply_seen);
-    printf("[newer modem] %s exit blocks=%lu connected=%d payload=%d reply=%d\n",
-           role, blocks, connected, payload_seen, reply_seen);
+    if (standalone) {
+        printf("[newer modem] %s exit blocks=%lu poll_missed=%lu capture_missed=%lu\n",
+               role, blocks, poll_missed, cap_missed);
+    } else {
+        printf("[newer modem] %s exit blocks=%lu connected=%d payload=%d reply=%d "
+               "poll_missed=%lu\n",
+               role, blocks, connected, payload_seen, reply_seen, poll_missed);
+    }
     fflush(stdout);
     F(ComCtrl_Close)(h);
     F(ComCtrl_Destroy)(h);
     HsfEngineExit();
     close(audio_fd);
     close(ctl_fd);
+    if (standalone) {
+        close(dte_fd);
+        return dte_status < 0 ? 4 : 0;
+    }
     return ok ? 0 : 4;
 }
 
@@ -763,9 +963,18 @@ static int newer_exchange(const char *self)
      * the experiment described in docs/timing-investigation.md.
      */
     const char *bus = getenv("HSF_BLOCK_US");
+    /*
+     * Multiply before dividing.  1000000/16000 is 62.5, and integer division
+     * truncated it to 62, giving 62*128 = 7936 us per block instead of 8000 --
+     * so the exchange ran 0.8 % fast and the blob's wall-clock timers saw 0.8 %
+     * less wall time per block of audio than real hardware would deliver.
+     *
+     * That is not cosmetic. At 8000 us the originator's receiver leaves E_DET
+     * for the first time, and the retrain cycle stops entirely.
+     */
     long block_us = bus && atol(bus) > 0
                   ? atol(bus)
-                  : (1000000L / LINK_RATE) * LINK_BLOCK_SAMPLES;
+                  : (1000000L * LINK_BLOCK_SAMPLES) / LINK_RATE;
     const long block_ns = block_us * 1000L;
     unsigned long blocks = 0;
     struct txact act[2] = {{0,0,0,0,0,0,0,0,0,0.0,0},{0,0,0,0,0,0,0,0,0,0.0,0}};
@@ -902,12 +1111,55 @@ done:
          ? 0 : 5;
 }
 
+/* Standalone descriptors are open, distinct stream endpoints inherited
+ * from the bench. The scripted exchange's internal arguments are unchanged. */
+static int parse_fd(const char *arg)
+{
+    char *end;
+    errno = 0;
+    long fd = strtol(arg, &end, 10);
+    if (errno || end == arg || *end || fd < 0 || fd > INT_MAX)
+        return -1;
+    int type;
+    socklen_t size = sizeof(type);
+    if (getsockopt((int)fd, SOL_SOCKET, SO_TYPE, &type, &size) < 0 ||
+        type != SOCK_STREAM)
+        return -1;
+    return (int)fd;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 5 && !strcmp(argv[1], "newer-modem"))
-        return modem_child(atoi(argv[2]), atoi(argv[3]), argv[4]);
+        return modem_child(atoi(argv[2]), atoi(argv[3]), argv[4], -1);
+    if (argc == 6 && !strcmp(argv[1], "newer-standalone") &&
+        (!strcmp(argv[4], "answer") || !strcmp(argv[4], "originate"))) {
+        int audio_fd = parse_fd(argv[2]);
+        int ctl_fd = parse_fd(argv[3]);
+        int dte_fd = parse_fd(argv[5]);
+        if (audio_fd < 0 || ctl_fd < 0 || dte_fd < 0 ||
+            audio_fd == ctl_fd || ctl_fd == dte_fd || dte_fd == audio_fd) {
+            fprintf(stderr, "newer-standalone requires three distinct stream sockets\n");
+            return 2;
+        }
+        const char *unpaced = getenv("HSF_UNPACED");
+        const char *clock = getenv("HSF_TIMER_CLOCK");
+        if (unpaced && *unpaced && strcmp(unpaced, "0") &&
+            (!clock || strcmp(clock, "sample"))) {
+            fprintf(stderr, "HSF_UNPACED requires HSF_TIMER_CLOCK=sample\n");
+            return 2;
+        }
+        signal(SIGPIPE, SIG_IGN);
+        if (setenv("HSF_RAWCTL", "1", 1) < 0) {
+            perror("set HSF_RAWCTL for standalone modem");
+            return 2;
+        }
+        return modem_child(audio_fd, ctl_fd, argv[4], dte_fd);
+    }
     if (argc == 2 && !strcmp(argv[1], "newer-exchange"))
         return newer_exchange(argv[0]);
-    fprintf(stderr, "usage: %s newer-exchange\n", argv[0]);
+    fprintf(stderr, "usage: %s newer-exchange\n"
+                    "       %s newer-standalone AUDIO_FD CONTROL_FD ROLE DTE_FD\n",
+            argv[0], argv[0]);
     return 2;
 }

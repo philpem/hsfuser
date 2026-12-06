@@ -69,6 +69,12 @@ while framing looks correct.
 
 ## 3. The clock problem — the one real design tension
 
+> **Superseded in part (8762498, 2026-08-17).** The driver's clock now comes
+> from the sample count (`src/kstubs.c`), so the reason given below no longer
+> holds, and `HSF_UNPACED=1` runs a `modem ... dmframe` child faster than real
+> time against a peer that answers frame for frame. Kept as written for the
+> history.
+
 D-modem and slmodemd **have no clock**. slmodemd `select`s, reads one frame,
 processes it, writes one frame back; it runs happily faster or slower than real
 time (which is how their `replay.py` works).

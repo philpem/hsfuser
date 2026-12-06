@@ -595,11 +595,13 @@ int exchange_run(const char *self, int max_blocks)
      * The exchange is the clock for the whole pipeline.
      *
      * The modems are paced by their blocking read on the audio fd, so if we do
-     * not pace ourselves the entire chain free-runs at CPU speed. That breaks
-     * everything time-based inside the driver, because its timers come from
-     * the wall clock while its notion of elapsed audio comes from the sample
-     * count -- dial-tone timeouts fire early, and the ring detector's
-     * milliseconds-per-cycle test cannot be satisfied at any cadence.
+     * not pace ourselves the entire chain free-runs at CPU speed. The drivers'
+     * own clocks would not mind: since 8762498 they come from the sample count
+     * (kstubs.c). What still needs real time is ours: the ring cadence below is
+     * taken from the wall clock, and at CPU speed it would no longer match the
+     * blocks the ring detector counts. (Before 8762498 the driver timers were
+     * wall-clock too: dial-tone timeouts fired early, and the ring detector's
+     * milliseconds-per-cycle test could not be satisfied at any cadence.)
      *
      * Absolute deadlines rather than a fixed sleep, so relaying work does not
      * accumulate as drift.

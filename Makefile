@@ -11,43 +11,30 @@ SHELL := /bin/bash
 TOP := $(CURDIR)
 BUILD_DIR ?= build
 LEGACY_BIN ?= $(BUILD_DIR)/hsfuser-legacy
-NEWER_BIN ?= $(BUILD_DIR)/hsfuser-newer
-NEWER_OBJ ?= $(BUILD_DIR)/obj-newer
-# Which engine object to link, and the symbol prefix that goes with it.
-#
-#   oem  (default)  hsfengine-i386-oem.O, cnxthsf_7800206oem_
-#                   Linuxant's OEM release. Their own notice says it "does not
-#                   require any license key", so it is not capped: it advertises
-#                   V34/V90/V92 up to 48000/56000.
-#   full            hsfengine-i386.O, cnxthsf_7800205full_
-#                   The licensed-capable build. Without a key it runs in FREE
-#                   mode, limited to V.32bis and 14400. Kept because every
-#                   earlier measurement in docs/ was taken against it.
-# Default is `full` because it is what every measurement in docs/ was taken
-# against and it completes calls; `oem` lifts the rate cap but does not yet
-# connect here (see docs/newer-blob-investigation.md).
-NEWER_ENGINE ?= full
-ifeq ($(NEWER_ENGINE),oem)
+# The newer wrapper uses the OEM engine. Accept its existing selector
+# spellings so scripts can still state which engine they expect.
+NEWER_VERSION := 7.80.02.06
+NEWER_ENGINE ?= $(NEWER_VERSION)
+ifneq ($(NEWER_ENGINE),$(NEWER_VERSION))
+ifneq ($(NEWER_ENGINE),oem)
+$(error Unsupported NEWER_ENGINE '$(NEWER_ENGINE)' (use $(NEWER_VERSION) or oem))
+endif
+endif
 NEWER_BLOB := $(TOP)/third_party/hsfmodem/hsfengine-i386-oem.O
 NEWER_PREFIX := cnxthsf_7800206oem_
-else
-NEWER_BLOB := $(TOP)/third_party/hsfmodem/hsfengine-i386.O
-NEWER_PREFIX := cnxthsf_7800205full_
-endif
-NEWER_LINK_BLOB := $(NEWER_OBJ)/hsfengine-i386.o
+NEWER_BIN ?= $(BUILD_DIR)/hsfuser-newer
+NEWER_OBJ ?= $(BUILD_DIR)/obj-newer
+NEWER_VERSION_OBJ := $(NEWER_OBJ)-$(NEWER_VERSION)
+NEWER_VARIANT_BIN := $(BUILD_DIR)/hsfuser-newer-$(NEWER_VERSION)
+NEWER_LINK_BLOB := $(NEWER_VERSION_OBJ)/hsfengine-i386.o
 NEWER_CFLAGS := -m32 -g -O1 -fno-strict-aliasing -Wall -Wextra \
                 -Wno-unused-parameter -I$(TOP)/src \
                 -I$(TOP)/third_party/hsfmodem/include \
                 -DHSF_SYM_PREFIX=$(NEWER_PREFIX)
 NEWER_SRCS := src/newer_mode.c src/newer_services.c src/hwloop.c \
               src/link.c src/resample.c src/dmframe.c src/modemlink.c src/wavio.c \
-              src/impair.c src/linemodel.c src/echo.c src/drift.c \
-              src/hwloop.h src/link.h src/modemlink.h src/newer_abi.h \
-              src/dmframe.h src/resample.h \
-              src/impair.h src/linemodel.h src/echo.h src/drift.h \
-              third_party/hsfmodem/include/comtypes.h \
-              third_party/hsfmodem/include/comctrl_ex.h
-NEWER_OBJS := $(patsubst src/%.c,$(NEWER_OBJ)/%.o,$(filter %.c,$(NEWER_SRCS)))
+              src/impair.c src/linemodel.c src/echo.c src/drift.c
+NEWER_OBJS := $(patsubst src/%.c,$(NEWER_VERSION_OBJ)/%.o,$(NEWER_SRCS))
 
 NEWER_RUNNER ?= direct
 # Length of one integration run, in 8 ms exchange blocks.
@@ -57,7 +44,7 @@ NEWER_BLOCKS ?= $(if $(HSF_NEWER_BLOCKS),$(HSF_NEWER_BLOCKS),12000)
 # short turns every failure into an uninformative exit 124.
 NEWER_TIMEOUT ?= $(if $(HSF_NEWER_TIMEOUT),$(HSF_NEWER_TIMEOUT),$(shell expr $(NEWER_BLOCKS) \* 8 / 1000 + 45))
 NEWER_LOGDIR ?= $(if $(HSF_NEWER_LOGDIR),$(HSF_NEWER_LOGDIR),)
-NEWER_TIMER_TEST := $(BUILD_DIR)/t_newer_timer
+NEWER_TIMER_TEST := $(NEWER_VERSION_OBJ)/t_newer_timer
 LEGACY_CFLAGS := -m32 -g -O1 -fno-strict-aliasing -Wall \
                  -Wno-unused-parameter -Wno-builtin-declaration-mismatch \
                  -I$(TOP)/third_party/slopmodem-pstn-model/include
@@ -134,18 +121,28 @@ $(eval $(call LEGACY_TEST_template,probe,$(TOP)/src/probe.c $(TOP)/src/wavio.c $
 
 newer: $(NEWER_BIN)
 
-$(NEWER_OBJ):
+# Keep the default and compatibility output names as links to the OEM build.
+ifneq ($(abspath $(NEWER_BIN)),$(abspath $(NEWER_VARIANT_BIN)))
+.PHONY: newer-output
+$(NEWER_BIN): $(NEWER_VARIANT_BIN) newer-output
+	mkdir -p "$(dir $@)"
+	ln -sfn "$(abspath $<)" "$@"
+endif
+
+$(NEWER_VERSION_OBJ):
 	mkdir -p "$@"
 
-$(NEWER_OBJ)/%.o: $(TOP)/src/%.c | $(NEWER_OBJ)
-	$(CC) $(NEWER_CFLAGS) -c "$<" -o "$@"
+$(NEWER_VERSION_OBJ)/%.o: $(TOP)/src/%.c Makefile | $(NEWER_VERSION_OBJ)
+	$(CC) $(NEWER_CFLAGS) -MMD -MP -c "$<" -o "$@"
 
-$(NEWER_LINK_BLOB): $(NEWER_BLOB) | $(NEWER_OBJ)
+-include $(NEWER_OBJS:.o=.d)
+
+$(NEWER_LINK_BLOB): $(NEWER_BLOB) | $(NEWER_VERSION_OBJ)
 	cp "$<" "$@"
 	objcopy --rename-section .ctors=.hsf_ctors \
 	        --rename-section .rel.ctors=.rel.hsf_ctors "$@"
 
-$(NEWER_BIN): $(NEWER_OBJS) $(NEWER_LINK_BLOB) Makefile
+$(NEWER_VARIANT_BIN): $(NEWER_OBJS) $(NEWER_LINK_BLOB) Makefile
 	mkdir -p "$(dir $@)"
 	$(CC) -m32 -g -no-pie -o "$@" $(NEWER_OBJS) $(NEWER_LINK_BLOB) \
 		-lpthread -lm
@@ -168,6 +165,7 @@ test-newer: newer
 		echo "worktree: $(TOP)"
 		echo "branch: $$(git -C "$(TOP)" branch --show-current)"
 		echo "commit: $$(git -C "$(TOP)" rev-parse HEAD)"
+		echo "engine: $(NEWER_VERSION)"
 		echo "blocks: $(NEWER_BLOCKS)"
 		echo "timeout: $(NEWER_TIMEOUT)s"
 		echo "runner: $(NEWER_RUNNER)"
@@ -205,24 +203,21 @@ test-newer: newer
 newer-test: test-newer
 
 check: all $(NEWER_TIMER_TEST)
-	./build/t_resample
-	./build/t_dmframe
-	./build/t_g711
-	./$(NEWER_TIMER_TEST)
+	set -e
+	"$(BUILD_DIR)/t_resample"
+	"$(BUILD_DIR)/t_dmframe"
+	"$(BUILD_DIR)/t_g711"
+	"$(NEWER_TIMER_TEST)" wall
+	"$(NEWER_TIMER_TEST)" sample
 
-$(NEWER_TIMER_TEST): Makefile tools/t_newer_timer.c src/newer_services.c
+$(NEWER_TIMER_TEST): Makefile tools/t_newer_timer.c src/newer_services.c src/newer_abi.h
 	mkdir -p "$(dir $@)"
 	$(CC) $(NEWER_CFLAGS) tools/t_newer_timer.c src/newer_services.c -o "$@" -lpthread
 
 clean:
 	rm -rf "$(BUILD_DIR)"
 
-# Build the OEM engine into its own binary and object directory.  Both
-# overrides are required: NEWER_ENGINE alone would link the OEM blob, whose
-# symbols carry the oem prefix, against objects compiled for the full prefix,
-# and would leave the OEM blob object in obj-newer where it breaks `make newer`.
+# Keep the old OEM target and output name for existing scripts.
 .PHONY: oem
 oem:
-	$(MAKE) newer NEWER_ENGINE=oem \
-		NEWER_BIN=$(BUILD_DIR)/hsfuser-oem \
-		NEWER_OBJ=$(BUILD_DIR)/obj-oem
+	$(MAKE) newer NEWER_BIN="$(BUILD_DIR)/hsfuser-oem"

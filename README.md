@@ -50,14 +50,19 @@ remain compatibility wrappers around the corresponding Makefile targets.
 
 ### Newer `hsfmodem` engine
 
-The repository also vendors a separate adapter for the local `hsfmodem` 7.80
-i386 engine object. It uses its own copy at
-`third_party/hsfmodem/hsfengine-i386.O`, not the sibling checkout:
+The newer wrapper uses Linuxant's 7.80.02.06 OEM i386 engine. It
+requires no licence key. The object and its checksum are documented in
+[`third_party/hsfmodem/`](third_party/hsfmodem/README.md).
 
 ```sh
 make newer
 build/hsfuser-newer newer-exchange
 ```
+
+The 7.80.02.05 Full edition is available in Git history for reproducing older
+measurements. In a separate checkout at `5090c9b`, build it with
+`make newer NEWER_ENGINE=7.80.02.05`. The adapter has no licence-key loader,
+so that revision can exercise the Full engine only in its unregistered mode.
 
 `src/newer_services.c` follows the GPL-visible OS/NVM contracts in the
 `hsfmodem` tree, and `src/hwloop.c` supplies the newer PCI hardware-table
@@ -67,6 +72,16 @@ process-global state, `newer-exchange` forks one `newer-modem` child per
 endpoint and relays raw PCM plus line control over the same IPC shape as the
 original exchange. The integration test places a call, reaches CONNECT at
 both ends, and sends a payload through it.
+
+The `newer-standalone AUDIO_FD CONTROL_FD ROLE DTE_FD` entry point runs one
+engine for an external bench. It inherits three stream sockets. The audio
+socket carries the 324-byte D-modem frames documented in `src/dmframe.h`.
+Line control uses newline-terminated commands and events from `src/link.h`.
+The data terminal equipment (DTE) socket carries AT commands, results, and
+payload bytes. The bench sends the AT commands and controls call setup.
+The wrapper clocks the audio at 8 ms per engine block. Set
+`HSF_UNPACED=1 HSF_TIMER_CLOCK=sample` for a local peer that replies to each
+audio frame. Use paced audio for real-time endpoints such as `hsfsip`.
 
 For the SIP endpoint (64-bit, needs the submodule):
 
@@ -92,7 +107,12 @@ the section while references to it remain.
 kernel code (`cli`/`sti`, CR0 manipulation, `current`-from-`esp`).
 `src/kstubs.c` supplies userspace stand-ins for the Linux 2.2 symbols they
 import, with time derived from the sample clock rather than the wall clock so
-measurements are reproducible under load. `src/hwloop.c` replaces the PCI
+measurements are reproducible under load. Real time is then only the pace: with
+`HSF_UNPACED=1` a `modem ... dmframe` child stops sleeping to its 8 ms deadline
+and instead waits each block for the peer's replies to the frames of earlier
+blocks, so a peer that answers frame for frame (slmodemd, or `hsf_bench.py
+--unpaced` in the libv90modem test bench) runs the call faster than real time
+with the same round trip as a paced run. `src/hwloop.c` replaces the PCI
 hardware module with the same 24-entry `HW_*` vtable backed by memory, and the
 2.2 TTY driver is replaced by driving ComCtrl onto a PTY.
 
