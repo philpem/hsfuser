@@ -28,6 +28,18 @@ typedef void *(*timer_alloc)(unsigned, void *);
 typedef void (*timer_free)(void *, void *);
 
 static pthread_mutex_t engine_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t service_options_once = PTHREAD_ONCE_INIT;
+static int trace_locks;
+static int use_sample_clock;
+
+/* Both options are fixed for the process. The audio pump and timer worker
+ * can reach the service entry points concurrently on their first use. */
+static void read_service_options(void)
+{
+    const char *clock = getenv("HSF_TIMER_CLOCK");
+    use_sample_clock = clock && !strcmp(clock, "sample");
+    trace_locks = getenv("HSF_LOCKTRACE") != NULL;
+}
 
 /*
  * HSF_LOCKTRACE logs every engine-lock transition with the calling thread, so
@@ -39,11 +51,8 @@ static pthread_mutex_t engine_mutex = PTHREAD_MUTEX_INITIALIZER;
 static const char *role_tag(void);
 static void lock_trace(const char *ev)
 {
-    /* Cached: this runs twice per block per line, and a getenv() in the
-     * engine-lock path is enough to change connect outcomes. */
-    static int on = -1;
-    if (on < 0) on = getenv("HSF_LOCKTRACE") ? 1 : 0;
-    if (!on) return;
+    pthread_once(&service_options_once, read_service_options);
+    if (!trace_locks) return;
     fprintf(stderr, "[hsf-new:lock] role=%s tid=%lu %s\n",
             role_tag(), (unsigned long)pthread_self(), ev);
 }
@@ -169,14 +178,8 @@ static uint64_t sample_clock_ms;        /* whole ms, published to the engine  */
 static uint64_t sample_clock_frac;      /* carried remainder, in samples      */
 static int sample_timer_clock(void)
 {
-    /* Cached: this is read on the audio path and from OsGetSystemTime, both
-     * of which run per block, and a getenv() there is enough to shift timing. */
-    static int on = -1;
-    if (on < 0) {
-        const char *v = getenv("HSF_TIMER_CLOCK");
-        on = (v && !strcmp(v, "sample")) ? 1 : 0;
-    }
-    return on;
+    pthread_once(&service_options_once, read_service_options);
+    return use_sample_clock;
 }
 
 void newer_time_advance(UINT32 samples)
@@ -231,12 +234,20 @@ HANDLE F(OsCriticalSectionCreate)(void)
      * already holds -- and a default mutex deadlocks the thread there, with
      * the engine lock held. */
     mutex_t *m = calloc(1, sizeof(*m));
-    if (m) {
-        pthread_mutexattr_t a;
-        pthread_mutexattr_init(&a);
-        pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-        pthread_mutex_init(&m->m, &a);
-        pthread_mutexattr_destroy(&a);
+    if (!m) return NULL;
+
+    pthread_mutexattr_t attr;
+    int rc = pthread_mutexattr_init(&attr);
+    if (!rc) {
+        rc = pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+        if (!rc) rc = pthread_mutex_init(&m->m, &attr);
+        pthread_mutexattr_destroy(&attr);
+    }
+    if (rc) {
+        fprintf(stderr, "newer engine: create recursive critical section: %s\n",
+                strerror(rc));
+        free(m);
+        return NULL;
     }
     return m;
 }

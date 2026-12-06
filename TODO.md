@@ -1,11 +1,16 @@
-# OEM V.34 — next steps
+# OEM V.34 investigation notes from August 2026
+
+The notes below describe the `oem-v34-edet-investigation` branch before the
+recursive-lock fix and standalone bench. The current OEM engine can establish
+V.34/LAPM and transfer data in both directions. The receive-rate asymmetry
+observed against some physical modems remains under investigation.
 
 Branch: `oem-v34-edet-investigation`. Working configuration for every item below:
 
     HSF_TXGAIN=0.31623 HSF_WORKER_MIN_MS=500 HSF_STATE_TRACE=1 HSF_RXSYM=1 \
       HSF_DIAL=1 HSF_NEWER_BLOCKS=20000 ./build/hsfuser-oem newer-exchange
 
-Current status: the answerer reaches `CONNECT 33600`; the originator does not.
+In the August runs, the answerer reached `CONNECT 33600` while the originator stalled.
 Its receiver reaches `E_DET` (24) and falls to `IDLE` (28) instead of advancing
 to `DATA` (26). Full detail in `docs/newer-blob-investigation.md`.
 

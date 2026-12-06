@@ -11,7 +11,6 @@
  * bench own AT setup, dialing and data transfer over a separate byte stream.
  */
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
 #include <signal.h>
@@ -209,7 +208,7 @@ static void dte_consumed(struct dte_buffer *buffer, unsigned count)
 }
 
 /* Called with the engine locked; return 0 on progress or backpressure, 1
- * on orderly peer shutdown, and -1 on a socket error (with errno set). */
+ * on orderly peer shutdown, and -1 on failure (with errno set). */
 static int pump_dte(HANDLE h, struct dte_link *dte)
 {
     struct dte_buffer *input = &dte->to_engine;
@@ -223,10 +222,23 @@ static int pump_dte(HANDLE h, struct dte_link *dte)
     }
     if (input->count) {
         unsigned n = F(ComCtrl_Write)(h, input->data, input->count);
+        if (n > input->count) {
+            fprintf(stderr, "newer modem: ComCtrl_Write returned %u for %u bytes\n",
+                    n, input->count);
+            errno = EIO;
+            return -1;
+        }
         dte_consumed(input, n);
     }
-    if (!output->count)
+    if (!output->count) {
         output->count = F(ComCtrl_Read)(h, output->data, sizeof(output->data));
+        if (output->count > sizeof(output->data)) {
+            fprintf(stderr, "newer modem: ComCtrl_Read returned %u for a %zu-byte buffer\n",
+                    output->count, sizeof(output->data));
+            errno = EIO;
+            return -1;
+        }
+    }
     if (output->count) {
         ssize_t n = send(dte->fd, output->data, output->count,
                          MSG_DONTWAIT | MSG_NOSIGNAL);
@@ -465,7 +477,7 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role, int dte_fd)
             dte_status = pump_dte(h, &dte);
             newer_engine_unlock();
             if (dte_status != 0) {
-                if (dte_status < 0) perror("newer modem DTE socket");
+                if (dte_status < 0) perror("newer modem DTE transfer");
                 break;
             }
             service_line_requests(h);
@@ -1106,8 +1118,12 @@ static int parse_fd(const char *arg)
     char *end;
     errno = 0;
     long fd = strtol(arg, &end, 10);
-    if (errno || end == arg || *end || fd < 0 || fd > INT_MAX ||
-        fcntl((int)fd, F_GETFD) < 0)
+    if (errno || end == arg || *end || fd < 0 || fd > INT_MAX)
+        return -1;
+    int type;
+    socklen_t size = sizeof(type);
+    if (getsockopt((int)fd, SOL_SOCKET, SO_TYPE, &type, &size) < 0 ||
+        type != SOCK_STREAM)
         return -1;
     return (int)fd;
 }
@@ -1123,7 +1139,7 @@ int main(int argc, char **argv)
         int dte_fd = parse_fd(argv[5]);
         if (audio_fd < 0 || ctl_fd < 0 || dte_fd < 0 ||
             audio_fd == ctl_fd || ctl_fd == dte_fd || dte_fd == audio_fd) {
-            fprintf(stderr, "newer-standalone requires three distinct open descriptors\n");
+            fprintf(stderr, "newer-standalone requires three distinct stream sockets\n");
             return 2;
         }
         const char *unpaced = getenv("HSF_UNPACED");
