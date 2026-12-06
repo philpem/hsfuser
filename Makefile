@@ -11,25 +11,18 @@ SHELL := /bin/bash
 TOP := $(CURDIR)
 BUILD_DIR ?= build
 LEGACY_BIN ?= $(BUILD_DIR)/hsfuser-legacy
-# Select the object and its ABI symbol prefix together. Retain the old short
-# selectors for scripts, with versioned paths for build products.
-NEWER_ENGINE ?= 7.80.02.06
-ifneq ($(words $(NEWER_ENGINE)),1)
-$(error NEWER_ENGINE requires exactly one version)
-endif
-ifneq ($(filter 7.80.02.06 oem,$(NEWER_ENGINE)),)
+# The newer wrapper uses the OEM engine. Accept its existing selector
+# spellings so scripts can still state which engine they expect.
 NEWER_VERSION := 7.80.02.06
+NEWER_ENGINE ?= $(NEWER_VERSION)
+ifneq ($(NEWER_ENGINE),$(NEWER_VERSION))
+ifneq ($(NEWER_ENGINE),oem)
+$(error Unsupported NEWER_ENGINE '$(NEWER_ENGINE)' (use $(NEWER_VERSION) or oem))
+endif
+endif
 NEWER_BLOB := $(TOP)/third_party/hsfmodem/hsfengine-i386-oem.O
 NEWER_PREFIX := cnxthsf_7800206oem_
 NEWER_BIN ?= $(BUILD_DIR)/hsfuser-newer
-else ifneq ($(filter 7.80.02.05 full,$(NEWER_ENGINE)),)
-NEWER_VERSION := 7.80.02.05
-NEWER_BLOB := $(TOP)/third_party/hsfmodem/hsfengine-i386.O
-NEWER_PREFIX := cnxthsf_7800205full_
-NEWER_BIN ?= $(BUILD_DIR)/hsfuser-newer-$(NEWER_VERSION)
-else
-$(error Unknown NEWER_ENGINE '$(NEWER_ENGINE)' (use 7.80.02.06 or 7.80.02.05))
-endif
 NEWER_OBJ ?= $(BUILD_DIR)/obj-newer
 NEWER_VERSION_OBJ := $(NEWER_OBJ)-$(NEWER_VERSION)
 NEWER_VARIANT_BIN := $(BUILD_DIR)/hsfuser-newer-$(NEWER_VERSION)
@@ -128,8 +121,7 @@ $(eval $(call LEGACY_TEST_template,probe,$(TOP)/src/probe.c $(TOP)/src/wavio.c $
 
 newer: $(NEWER_BIN)
 
-# The optional output name points to a successfully built versioned binary.
-# Refresh it even if the selected version was built before the current link.
+# Keep the default and compatibility output names as links to the OEM build.
 ifneq ($(abspath $(NEWER_BIN)),$(abspath $(NEWER_VARIANT_BIN)))
 .PHONY: newer-output
 $(NEWER_BIN): $(NEWER_VARIANT_BIN) newer-output
@@ -228,4 +220,4 @@ clean:
 # Keep the old OEM target and output name for existing scripts.
 .PHONY: oem
 oem:
-	$(MAKE) newer NEWER_ENGINE=7.80.02.06 NEWER_BIN="$(BUILD_DIR)/hsfuser-oem"
+	$(MAKE) newer NEWER_BIN="$(BUILD_DIR)/hsfuser-oem"

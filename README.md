@@ -50,7 +50,7 @@ remain compatibility wrappers around the corresponding Makefile targets.
 
 ### Newer `hsfmodem` engine
 
-The newer wrapper defaults to Linuxant's 7.80.02.06 OEM i386 engine. It
+The newer wrapper uses Linuxant's 7.80.02.06 OEM i386 engine. It
 requires no licence key. The object and its checksum are documented in
 [`third_party/hsfmodem/`](third_party/hsfmodem/README.md).
 
@@ -59,10 +59,10 @@ make newer
 build/hsfuser-newer newer-exchange
 ```
 
-For reproducing older measurements, `make newer NEWER_ENGINE=7.80.02.05`
-builds the Full edition at `build/hsfuser-newer-7.80.02.05`. Its unregistered
-mode is limited to 14.4 kbit/s. The historical build has its own binary and
-objects, so building it alongside OEM keeps the two versions available.
+The 7.80.02.05 Full edition is available in Git history for reproducing older
+measurements. In a separate checkout at `5090c9b`, build it with
+`make newer NEWER_ENGINE=7.80.02.05`. The adapter has no licence-key loader,
+so that revision can exercise the Full engine only in its unregistered mode.
 
 `src/newer_services.c` follows the GPL-visible OS/NVM contracts in the
 `hsfmodem` tree, and `src/hwloop.c` supplies the newer PCI hardware-table

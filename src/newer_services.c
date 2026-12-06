@@ -1,4 +1,4 @@
-/* Userspace implementation of the ABI exported by hsfengine-i386.O.
+/* Userspace implementation of the ABI exported by hsfengine-i386-oem.O.
  *
  * The names and broad semantics follow the GPL-visible hsfmodem OS layer
  * (mod_osspec.c, osservices.c, osmemory.c and osnvm.c).  The modem blob uses

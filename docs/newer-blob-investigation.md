@@ -21,8 +21,9 @@ so `NEWER_RUNNER=gdb` is the preferred diagnostic mode.
 
 ## Scope and provenance
 
-The local copy of `third_party/hsfmodem/hsfengine-i386.O` is linked into the
-newer adapter.  The adapter uses the GPL-visible API declarations vendored in
+The adapter now links `third_party/hsfmodem/hsfengine-i386-oem.O`. The Full
+engine and dual-build Makefile used in the historical experiments below are
+available at `5090c9b`. The adapter uses the GPL-visible API declarations vendored in
 `third_party/hsfmodem/include/comtypes.h` and `comctrl_ex.h`; it does not reach
 into the sibling `hsfmodem` checkout at build or run time.
 
