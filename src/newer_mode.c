@@ -34,12 +34,7 @@
 #include "modemlink.h"
 #include "newer_abi.h"
 
-#ifndef HSF_SYM_PREFIX
-#define HSF_SYM_PREFIX cnxthsf_7800205full_
-#endif
-#define CAT(a, b) CAT1(a, b)
-#define CAT1(a, b) a##b
-#define F(x) CAT(HSF_SYM_PREFIX, x)
+#define F(x) HSF_ENGINE_SYMBOL(x)
 
 typedef struct {
     void *hwDev; void *hwDevLink; void *hwModule; int hwInstNum;

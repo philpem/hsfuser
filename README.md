@@ -50,14 +50,19 @@ remain compatibility wrappers around the corresponding Makefile targets.
 
 ### Newer `hsfmodem` engine
 
-The repository also vendors a separate adapter for the local `hsfmodem` 7.80
-i386 engine object. It uses its own copy at
-`third_party/hsfmodem/hsfengine-i386.O`, not the sibling checkout:
+The newer wrapper defaults to Linuxant's 7.80.02.06 OEM i386 engine. It
+requires no licence key. The object and its checksum are documented in
+[`third_party/hsfmodem/`](third_party/hsfmodem/README.md).
 
 ```sh
 make newer
 build/hsfuser-newer newer-exchange
 ```
+
+For reproducing older measurements, `make newer NEWER_ENGINE=7.80.02.05`
+builds the Full edition at `build/hsfuser-newer-7.80.02.05`. Its unregistered
+mode is limited to 14.4 kbit/s. The historical build has its own binary and
+objects, so building it alongside OEM keeps the two versions available.
 
 `src/newer_services.c` follows the GPL-visible OS/NVM contracts in the
 `hsfmodem` tree, and `src/hwloop.c` supplies the newer PCI hardware-table
@@ -67,6 +72,16 @@ process-global state, `newer-exchange` forks one `newer-modem` child per
 endpoint and relays raw PCM plus line control over the same IPC shape as the
 original exchange. The integration test places a call, reaches CONNECT at
 both ends, and sends a payload through it.
+
+The `newer-standalone AUDIO_FD CONTROL_FD ROLE DTE_FD` entry point runs one
+engine for an external bench. It inherits three stream sockets. The audio
+socket carries the 324-byte D-modem frames documented in `src/dmframe.h`.
+Line control uses newline-terminated commands and events from `src/link.h`.
+The data terminal equipment (DTE) socket carries AT commands, results, and
+payload bytes. The bench sends the AT commands and controls call setup.
+The wrapper clocks the audio at 8 ms per engine block. Set
+`HSF_UNPACED=1 HSF_TIMER_CLOCK=sample` for a local peer that replies to each
+audio frame. Use paced audio for real-time endpoints such as `hsfsip`.
 
 For the SIP endpoint (64-bit, needs the submodule):
 
