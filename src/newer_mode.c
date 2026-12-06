@@ -427,6 +427,11 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role, int dte_fd)
             newer_engine_unlock();
         } else {
             STEP("cap-skipped");
+            /* The transport can repeat the staged TX block while the lock
+             * is busy. Keep the current estimate, and resume adaptation
+             * once a fresh block and its training state are available. */
+            if (cancel_line_echo)
+                modemlink_set_echo_training(0);
             /* A miss here drops a block of the WAV, which SHIFTS every later
              * sample in that child's capture relative to the other child's.
              * The two files are then not on a common timebase and comparing

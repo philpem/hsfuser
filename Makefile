@@ -209,6 +209,7 @@ check: all $(NEWER_TIMER_TEST)
 	"$(BUILD_DIR)/t_dmframe"
 	"$(BUILD_DIR)/t_g711"
 	"$(BUILD_DIR)/t_line_echo"
+	"$(BUILD_DIR)/t_asrc" --startup-only
 	"$(NEWER_TIMER_TEST)" wall
 	"$(NEWER_TIMER_TEST)" sample
 

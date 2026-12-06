@@ -15,6 +15,7 @@
  *
  * Simulated time throughout: the loop settles over tens of seconds by design,
  * and waiting for that in real time would make the test useless.
+ * --startup-only runs the short matched-clock regression for make check.
  */
 #include <math.h>
 #include <stdio.h>
@@ -142,14 +143,21 @@ static void check_empty_startup(void)
           s.a.fed_silence == 0 && s.a.d.starved == 0, "");
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    int startup_only = argc == 2 && strcmp(argv[1], "--startup-only") == 0;
+    if (argc != 1 && !startup_only) {
+        fprintf(stderr, "Usage: %s [--startup-only]\n", argv[0]);
+        return 2;
+    }
     char b[160];
 
     printf("t_asrc - the sample-rate converter against a known clock offset\n\n");
 
     printf("0. STARTUP WITH AN EMPTY QUEUE\n");
     check_empty_startup();
+    if (startup_only)
+        return fail;
 
     /* ------------------------------------------------------------------
      * 1. MATCHED CLOCKS. The loop must do nothing when there is nothing to

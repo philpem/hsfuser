@@ -482,6 +482,15 @@ BOOL F(OsFloatSuffix)(int id)
  */
 const unsigned char *newer_tx_obj;
 
+/* Call state from CSDIAG_MODEM_STATE. The engine lock protects the state
+ * update in OsDiagMgrNotify and the audio pump's reads. */
+enum {
+    DIAG_STATE_INITIALIZING = 0,
+    DIAG_STATE_IDLE = 1,
+    DIAG_STATE_TRAINING = 9,
+};
+static int diag_state = -1;
+
 /*
  * SHARED TIME BASE (diagnostic, read-only).
  *
@@ -544,6 +553,11 @@ int newer_in_data_mode(void)
  * The filter also checks receive energy before adapting. */
 int newer_in_v34_echo_training(void)
 {
+    /* The transmit object belongs to the datapump for the active call.
+     * Sample its private state only while the engine reports training. */
+    if (diag_state != DIAG_STATE_TRAINING)
+        return 0;
+
     unsigned state = newer_tx_state();
     return state >= TX_S && state <= TX_WAIT_FOR_RES_ECHO;
 }
@@ -933,9 +947,6 @@ void newer_diag_setup(void)
  * now load-bearing rather than merely interesting; HSF_DIAG only controls
  * logging. Measured four ways earlier, opening it changes no outcome.
  */
-#define DIAG_STATE_INITIALIZING 0
-static int diag_state = -1;
-
 int newer_modem_ready(void)
 {
     return diag_state >= 0 && diag_state != DIAG_STATE_INITIALIZING;
@@ -980,7 +991,12 @@ int F(OsDiagMgrNotify)(HANDLE h, UINT32 code, UINT32 data)
 
     if (!h) return 6;   /* COM_STATUS_INVALID_HANDLE */
     name = diag_code_name(code);
-    if (code == CSDIAG_MODEM_STATE_CODE) diag_state = (int)data;
+    if (code == CSDIAG_MODEM_STATE_CODE) {
+        diag_state = (int)data;
+        /* The next call's state callback supplies its own transmit object. */
+        if (diag_state == DIAG_STATE_INITIALIZING || diag_state == DIAG_STATE_IDLE)
+            newer_tx_obj = NULL;
+    }
     if (!diag_enabled()) return COM_STATUS_SUCCESS;
     if (code == CSDIAG_MODEM_STATE_CODE
         && data < sizeof(diag_modem_states)/sizeof(diag_modem_states[0]))
