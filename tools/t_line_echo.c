@@ -11,6 +11,7 @@
 
 enum {
     BLOCK = LINK_BLOCK_SAMPLES,
+    /* Approximate round trip observed at the modem on the SIP/ATA bench. */
     DELAY = LINK_RATE * 190 / 1000,
     SAMPLES = LINK_RATE * 2,
     TRAINING_START = LINK_RATE / 2,
@@ -20,6 +21,8 @@ enum {
 static struct line_echo echo;
 static int16_t tx[SAMPLES];
 
+/* Reproducible broadband excitation. Use a separate seed for the remote
+ * signal so the echo filter cannot predict it from the local reference. */
 static int16_t noise(uint32_t *state)
 {
     *state = *state * 1664525u + 1013904223u;
@@ -30,8 +33,8 @@ static int check_learning(void)
 {
     uint32_t tx_seed = 1;
     uint32_t remote_seed = 19;
-    double error_power = 0.0;
-    double echo_power = 0.0;
+    double error_energy = 0.0;
+    double echo_energy = 0.0;
     for (unsigned i = 0; i < SAMPLES; i++)
         tx[i] = noise(&tx_seed);
 
@@ -41,13 +44,15 @@ static int check_learning(void)
         int16_t remote[BLOCK];
         for (unsigned i = 0; i < BLOCK; i++) {
             unsigned at = pos + i;
-            int near_echo = 0;
+            /* Two taps of opposite polarity exercise a dispersive echo
+             * instead of a single delayed gain. */
+            int line_return = 0;
             if (at >= DELAY + 17)
-                near_echo = tx[at - DELAY] / 7 - tx[at - DELAY - 17] / 16;
+                line_return = tx[at - DELAY] / 7 - tx[at - DELAY - 17] / 16;
             remote[i] = at >= REMOTE_START ? noise(&remote_seed) : 0;
-            rx[i] = (int16_t)(remote[i] + near_echo);
+            rx[i] = (int16_t)(remote[i] + line_return);
             if (at >= REMOTE_START)
-                echo_power += (double)near_echo * near_echo;
+                echo_energy += (double)line_return * line_return;
         }
         const int training = pos >= TRAINING_START && pos < REMOTE_START;
         int16_t original[BLOCK];
@@ -59,12 +64,14 @@ static int check_learning(void)
         }
         if (pos < REMOTE_START)
             continue;
+        /* Compare with the remote signal itself during double talk. This
+         * checks both echo removal and preservation of the wanted audio. */
         for (unsigned i = 0; i < BLOCK; i++) {
             double error = rx[i] - remote[i];
-            error_power += error * error;
+            error_energy += error * error;
         }
     }
-    double reduction = 10.0 * log10(echo_power / fmax(error_power, 1.0));
+    double reduction = 10.0 * log10(echo_energy / fmax(error_energy, 1.0));
     printf("Echo reduction with the remote end sending %.1f dB (need 25 dB)\n", reduction);
     return reduction >= 25.0;
 }

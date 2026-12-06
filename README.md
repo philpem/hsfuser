@@ -100,6 +100,14 @@ clocks. The asynchronous sample-rate converter (ASRC) is useful with
 independent clocks, where disabling it can eventually overrun or underrun
 the transmit queue.
 
+The test route runs from HSF over SIP to a Cisco VG204 analogue telephone
+adapter and then over a two-wire line to the physical modem. A telephone
+hybrid converts between separate transmit and receive paths and the
+shared two-wire line. Leakage at that boundary can return part of the
+transmit signal as echo. The HSF capture measures the entire return path,
+including media buffering and sample rate conversion. The physical
+reflection point remains unverified.
+
 The filter learns a delayed copy of the modem's transmit signal during
 V.34 Phase 3, while the far end is quiet. It can acquire one echo with an
 approximate delay of 20–320 ms. It freezes the filter when the peer starts

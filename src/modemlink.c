@@ -59,10 +59,13 @@ static int g_noctl;
 static int g_unpaced;
 #define UNPACED_WAIT_MS 2000
 static int g_originator;
-static int g_dialled;
+static int g_started_transmitting;
 static double g_dial_phase[2];
-static int g_cancel_line_echo;
-static int g_train_line_echo;
+
+/* One echo model per modem process. The caller publishes the training gate
+ * before the transport runs. Release the model when the modem goes on-hook. */
+static int g_line_echo_enabled;
+static int g_line_echo_training;
 static struct line_echo g_line_echo;
 
 static struct dmframe g_dm;
@@ -224,6 +227,35 @@ static void dmf_read_sipinfo(void)
     }
 }
 
+/* Complete the framed receive path after conversion to the engine's 16 kHz
+ * clock. Supply dial tone until the first transmit block. After that the
+ * canceller uses original engine TX as its reference, so it includes the
+ * effects of the whole framed transport and analogue line in its estimate.
+ * The WAV recorder sees the same receive samples as the engine. */
+static void condition_framed_receive(const int16_t *tx, int16_t *rx, unsigned n)
+{
+    unsigned tx_nonzero = 0;
+    for (unsigned i = 0; i < n; i++) {
+        if (tx[i])
+            tx_nonzero++;
+    }
+    if (g_originator && hwloop_is_offhook(0) && !g_started_transmitting) {
+        if (tx_nonzero)
+            g_started_transmitting = 1;
+        else
+            dmf_dialtone(rx, n);
+    }
+
+    if (!hwloop_is_offhook(0)) {
+        if (g_line_echo_enabled && g_started_transmitting)
+            line_echo_reset(&g_line_echo);
+        g_started_transmitting = 0;
+        g_dial_phase[0] = g_dial_phase[1] = 0.0;
+    } else if (g_line_echo_enabled && g_started_transmitting) {
+        line_echo_process(&g_line_echo, tx, rx, g_line_echo_training);
+    }
+}
+
 static void transport(void *ctx, int idx, const uint16_t *txu, uint16_t *rxu,
                       unsigned n)
 {
@@ -247,7 +279,6 @@ static void transport(void *ctx, int idx, const uint16_t *txu, uint16_t *rxu,
         }
     } else {
         uint8_t fr[DMF_FRAME_BYTES];
-        unsigned tx_nonzero = 0;
         unsigned long due = modemlink_frames_out;   /* sent in earlier blocks */
 
         dmf_push_block(&g_dm, tx, (int)n);
@@ -266,22 +297,7 @@ static void transport(void *ctx, int idx, const uint16_t *txu, uint16_t *rxu,
         if (!dmf_pull_block(&g_dm, rx, (int)n))
             modemlink_rx_underruns++;
 
-        for (unsigned i = 0; i < n; i++)
-            if (tx[i]) tx_nonzero++;
-        if (g_originator && hwloop_is_offhook(0) && !g_dialled) {
-            if (tx_nonzero)
-                g_dialled = 1;
-            else
-                dmf_dialtone(rx, n);
-        }
-        if (!hwloop_is_offhook(0)) {
-            if (g_cancel_line_echo && g_dialled)
-                line_echo_reset(&g_line_echo);
-            g_dialled = 0;
-            g_dial_phase[0] = g_dial_phase[1] = 0.0;
-        } else if (g_cancel_line_echo && g_dialled) {
-            line_echo_process(&g_line_echo, tx, rx, g_train_line_echo);
-        }
+        condition_framed_receive(tx, rx, n);
     }
 
     for (unsigned i = 0; i < n; i++) {
@@ -303,9 +319,9 @@ void modemlink_init(int audio_fd, int ctl_fd, int mode)
               && *getenv("HSF_UNPACED") && strcmp(getenv("HSF_UNPACED"), "0") != 0;
     g_originator = getenv("HSF_ROLE")
                 && strcmp(getenv("HSF_ROLE"), "originate") == 0;
-    g_cancel_line_echo = 0;
-    g_train_line_echo = 0;
-    g_dialled = 0;
+    g_line_echo_enabled = 0;
+    g_line_echo_training = 0;
+    g_started_transmitting = 0;
     g_dial_phase[0] = g_dial_phase[1] = 0.0;
     dmf_init(&g_dm);
     hwloop_set_transport(transport, NULL);
@@ -314,12 +330,12 @@ void modemlink_init(int audio_fd, int ctl_fd, int mode)
 void modemlink_enable_line_echo(void)
 {
     line_echo_reset(&g_line_echo);
-    g_cancel_line_echo = 1;
+    g_line_echo_enabled = 1;
 }
 
 void modemlink_set_echo_training(int training)
 {
-    g_train_line_echo = training;
+    g_line_echo_training = training;
 }
 
 int modemlink_alive(void)      { return !g_dead; }

@@ -107,16 +107,17 @@ void asrc_pull(struct asrc *a, struct sipring *r, int16_t *out, int n)
         drift_push(&a->d, f, SIPRING_FRAME);
     }
 
-    double held = drift_buffered(&a->d) - (double)a->d.prime;
+    /* Count queued input separately from the interpolator's own delay. */
+    double queued_samples = drift_buffered(&a->d) - (double)a->d.prime;
     if (!a->primed) {
         /*
-         * The controller measures depth after each pull. Give it the target
-         * plus the first output block so it starts with enough queued audio.
-         * Reading immediately after the call flush would make the controller
-         * interpret an empty queue as a clock difference. The resulting TX
-         * resampling moves the echo relative to the modem's TX reference.
+         * Keep the target depth after the first pull. Starting the controller
+         * against an empty queue would turn its initial depth error into an
+         * artificial clock correction, stretching the transmit signal and
+         * shifting the reflected audio relative to the modem's reference.
          */
-        if (held < (double)a->target + n) {
+        double startup_samples = (double)a->target + n;
+        if (queued_samples < startup_samples) {
             memset(out, 0, (size_t)n * sizeof(*out));
             return;
         }
@@ -136,8 +137,8 @@ void asrc_pull(struct asrc *a, struct sipring *r, int16_t *out, int n)
      * integrator goes with it -- it accumulated against a queue that no longer
      * exists.
      */
-    if (held > (double)ASRC_MAX_HELD) {
-        unsigned long drop = (unsigned long)(held - (double)a->target);
+    if (queued_samples > (double)ASRC_MAX_HELD) {
+        unsigned long drop = (unsigned long)(queued_samples - (double)a->target);
         a->d.rd += (double)drop;
         a->shed += drop;
         a->integ = 0.0;

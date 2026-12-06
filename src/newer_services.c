@@ -500,6 +500,7 @@ const unsigned char *newer_tx_obj;
 unsigned long newer_block_no;
 
 enum {
+    TX_STATE_OFFSET = 0xa14,       /* CTxV34 state field in the OEM blob */
     TX_S = 0x20,
     TX_TRN_PHASE3 = 0x25,
     TX_WAIT_FOR_RES_ECHO = 0x26,
@@ -528,7 +529,7 @@ static unsigned newer_tx_state(void)
 {
     unsigned idx = 0;
     if (!newer_tx_obj) return 0;
-    memcpy(&idx, newer_tx_obj + 0xa14, sizeof idx);
+    memcpy(&idx, newer_tx_obj + TX_STATE_OFFSET, sizeof idx);
     return idx;
 }
 
@@ -537,9 +538,10 @@ int newer_in_data_mode(void)
     return newer_tx_state() == TX_DATA;
 }
 
-/* The caller sends alone during Phase 3. Start looking as it enters the
- * sequence so a long modulation-delay signal can seed the fit before the
- * OEM begins using its own echo estimate. Stop before Phase 4. */
+/* The OEM transmit states from S through WaitForResEchoCalc form a contiguous
+ * range. Include the modulation delay (MD) and probing (PP) states so the
+ * return path can be measured before the engine uses its own echo estimate.
+ * The filter also checks receive energy before adapting. */
 int newer_in_v34_echo_training(void)
 {
     unsigned state = newer_tx_state();
@@ -721,8 +723,8 @@ void newer_state_poll(void)
     }
     static unsigned last = 0xffffffff;
     if (!newer_tx_obj || !getenv("HSF_STATE_TRACE")) return;
-    unsigned idx = 0, cnt = 0, lim = 0, cont = 0;
-    memcpy(&idx,  newer_tx_obj + 0xa14, sizeof idx);
+    unsigned idx = newer_tx_state();
+    unsigned cnt = 0, lim = 0, cont = 0;
     if (idx == last) return;
     last = idx;
     memcpy(&cnt,  newer_tx_obj + 0xa50, sizeof cnt);
