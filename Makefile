@@ -32,7 +32,7 @@ NEWER_CFLAGS := -m32 -g -O1 -fno-strict-aliasing -Wall -Wextra \
                 -I$(TOP)/third_party/hsfmodem/include \
                 -DHSF_SYM_PREFIX=$(NEWER_PREFIX)
 NEWER_SRCS := src/newer_mode.c src/newer_services.c src/hwloop.c \
-              src/link.c src/resample.c src/dmframe.c src/modemlink.c src/wavio.c \
+              src/link.c src/resample.c src/dmframe.c src/modemlink.c src/line_echo.c src/wavio.c \
               src/impair.c src/linemodel.c src/echo.c src/drift.c
 NEWER_OBJS := $(patsubst src/%.c,$(NEWER_VERSION_OBJ)/%.o,$(NEWER_SRCS))
 
@@ -52,10 +52,10 @@ LEGACY_OBJ := $(BUILD_DIR)/obj
 LEGACY_DRV ?= $(if $(DRV),$(DRV),$(TOP)/third_party/olitec/PCI_56K_V2)
 LEGACY_MODULES := dbgscr_mod fsks_mod tones_mod v34module v90_mod fbks_mod mod_octopus mod_dev_mgr mod_session_ctrl
 LEGACY_MODULE_OBJS := $(addprefix $(LEGACY_OBJ)/,$(addsuffix .o,$(LEGACY_MODULES)))
-LEGACY_SUPPORT_NAMES := kstubs hwloop pair pty link modemlink exchange sipmode probe chirp probemode wavio dmframe resample g711 impair linemodel drift echo memtrack memguard main
+LEGACY_SUPPORT_NAMES := kstubs hwloop pair pty link modemlink line_echo exchange sipmode probe chirp probemode wavio dmframe resample g711 impair linemodel drift echo memtrack memguard main
 LEGACY_SUPPORT_OBJS := $(addprefix $(LEGACY_OBJ)/,$(addsuffix .o,$(LEGACY_SUPPORT_NAMES)))
 LEGACY_VBT_OBJS := $(LEGACY_OBJ)/vbt_g711.o $(LEGACY_OBJ)/vbt_loop.o $(LEGACY_OBJ)/vbt_profile.o
-LEGACY_TESTS := $(addprefix $(BUILD_DIR)/t_,resample dmframe g711 impair echo chirp linemodel drift asrc sipmode probe)
+LEGACY_TESTS := $(addprefix $(BUILD_DIR)/t_,resample dmframe g711 impair echo line_echo chirp linemodel drift asrc sipmode probe)
 LEGACY_TEST_CFLAGS := -m32 -O2
 
 .PHONY: all legacy newer test-newer newer-test check clean
@@ -112,6 +112,7 @@ $(eval $(call LEGACY_TEST_template,dmframe,$(TOP)/src/dmframe.c $(TOP)/src/resam
 $(eval $(call LEGACY_TEST_template,g711,$(TOP)/src/g711.c))
 $(eval $(call LEGACY_TEST_template,impair,$(TOP)/src/impair.c $(TOP)/src/drift.c))
 $(eval $(call LEGACY_TEST_template,echo,$(TOP)/src/echo.c))
+$(eval $(call LEGACY_TEST_template,line_echo,$(TOP)/src/line_echo.c))
 $(eval $(call LEGACY_TEST_template,chirp,$(TOP)/src/chirp.c $(TOP)/src/echo.c))
 $(eval $(call LEGACY_TEST_template,linemodel,$(TOP)/src/linemodel.c))
 $(eval $(call LEGACY_TEST_template,drift,$(TOP)/src/drift.c))
@@ -207,6 +208,7 @@ check: all $(NEWER_TIMER_TEST)
 	"$(BUILD_DIR)/t_resample"
 	"$(BUILD_DIR)/t_dmframe"
 	"$(BUILD_DIR)/t_g711"
+	"$(BUILD_DIR)/t_line_echo"
 	"$(NEWER_TIMER_TEST)" wall
 	"$(NEWER_TIMER_TEST)" sample
 

@@ -45,6 +45,7 @@
 #include "hwloop.h"
 #include "link.h"
 #include "dmframe.h"
+#include "line_echo.h"
 #include "modemlink.h"
 
 static int g_audio_fd = -1;
@@ -60,6 +61,9 @@ static int g_unpaced;
 static int g_originator;
 static int g_dialled;
 static double g_dial_phase[2];
+static int g_cancel_line_echo;
+static int g_train_line_echo;
+static struct line_echo g_line_echo;
 
 static struct dmframe g_dm;
 /* Partial-frame accumulator: a stream socket may split a 324-byte frame, and
@@ -271,8 +275,12 @@ static void transport(void *ctx, int idx, const uint16_t *txu, uint16_t *rxu,
                 dmf_dialtone(rx, n);
         }
         if (!hwloop_is_offhook(0)) {
+            if (g_cancel_line_echo && g_dialled)
+                line_echo_reset(&g_line_echo);
             g_dialled = 0;
             g_dial_phase[0] = g_dial_phase[1] = 0.0;
+        } else if (g_cancel_line_echo && g_dialled) {
+            line_echo_process(&g_line_echo, tx, rx, g_train_line_echo);
         }
     }
 
@@ -295,10 +303,23 @@ void modemlink_init(int audio_fd, int ctl_fd, int mode)
               && *getenv("HSF_UNPACED") && strcmp(getenv("HSF_UNPACED"), "0") != 0;
     g_originator = getenv("HSF_ROLE")
                 && strcmp(getenv("HSF_ROLE"), "originate") == 0;
+    g_cancel_line_echo = 0;
+    g_train_line_echo = 0;
     g_dialled = 0;
     g_dial_phase[0] = g_dial_phase[1] = 0.0;
     dmf_init(&g_dm);
     hwloop_set_transport(transport, NULL);
+}
+
+void modemlink_enable_line_echo(void)
+{
+    line_echo_reset(&g_line_echo);
+    g_cancel_line_echo = 1;
+}
+
+void modemlink_set_echo_training(int training)
+{
+    g_train_line_echo = training;
 }
 
 int modemlink_alive(void)      { return !g_dead; }

@@ -11,6 +11,11 @@ int  modemlink_alive(void);
 int  modemlink_self_paced(void);   /* caller must supply the 8 ms tick itself
                                       (DMFRAME, unless HSF_UNPACED) */
 
+/* The standalone caller owns the echo policy and supplies the V.34 training
+ * state before each audio exchange. Raw and legacy callers leave this off. */
+void modemlink_enable_line_echo(void);
+void modemlink_set_echo_training(int training);
+
 extern unsigned long modemlink_blocks;
 extern unsigned long modemlink_rings;
 extern int modemlink_answer_req;

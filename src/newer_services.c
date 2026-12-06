@@ -499,28 +499,51 @@ const unsigned char *newer_tx_obj;
  */
 unsigned long newer_block_no;
 
+enum {
+    TX_S = 0x20,
+    TX_TRN_PHASE3 = 0x25,
+    TX_WAIT_FOR_RES_ECHO = 0x26,
+    TX_DATA = 0x2d,
+};
+
 static const char *tx_state_name(unsigned idx)
 {
     switch (idx) {
-    case 0x19: return "TxReTrainWait75ms"; case 0x20: return "Tx_S";
+    case 0x19: return "TxReTrainWait75ms"; case TX_S: return "Tx_S";
     case 0x21: return "Tx_SBar";           case 0x22: return "Tx_PreMD";
     case 0x23: return "Tx_MD";             case 0x24: return "Tx_PP";
-    case 0x25: return "Tx_Trn_Phase3";     case 0x26: return "Tx_WaitForResEchoCalc";
+    case TX_TRN_PHASE3: return "Tx_Trn_Phase3";
+    case TX_WAIT_FOR_RES_ECHO: return "Tx_WaitForResEchoCalc";
     case 0x27: return "Tx_J";              case 0x28: return "Tx_Jtag";
     case 0x29: return "Tx_Trn_Phase4";     case 0x2a: return "Tx_MP";
     case 0x2b: return "Tx_E";              case 0x2c: return "Tx_B1";
-    case 0x2d: return "Tx_Data";           case 0x2e: return "TxDown";
+    case TX_DATA: return "Tx_Data";        case 0x2e: return "TxDown";
     default:   return NULL;
     }
 }
 
-/* 1 once the TX state machine is actually in data mode (Tx_Data, 0x2d). */
-int newer_in_data_mode(void)
+/* Read the same transmit state as the trace. The caller holds the engine
+ * lock while the datapump may change state or replace the transmit object. */
+static unsigned newer_tx_state(void)
 {
     unsigned idx = 0;
     if (!newer_tx_obj) return 0;
     memcpy(&idx, newer_tx_obj + 0xa14, sizeof idx);
-    return idx == 0x2d;
+    return idx;
+}
+
+int newer_in_data_mode(void)
+{
+    return newer_tx_state() == TX_DATA;
+}
+
+/* The caller sends alone during Phase 3. Start looking as it enters the
+ * sequence so a long modulation-delay signal can seed the fit before the
+ * OEM begins using its own echo estimate. Stop before Phase 4. */
+int newer_in_v34_echo_training(void)
+{
+    unsigned state = newer_tx_state();
+    return state >= TX_S && state <= TX_WAIT_FOR_RES_ECHO;
 }
 
 /*

@@ -75,6 +75,7 @@ extern void newer_diag_poll(void);
 extern void newer_state_poll(void);
 extern unsigned long newer_block_no;   /* shared time base: see newer_services.c */
 extern int newer_in_data_mode(void);
+extern int newer_in_v34_echo_training(void);
 extern int newer_modem_ready(void);
 
 /* The synthetic DAA has no relay, so the harness forces the hook state. That
@@ -316,6 +317,11 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role, int dte_fd)
     /* Ring delivery happens in this process, so the gate belongs here. */
     hwloop_set_ring_gate(newer_modem_ready);
     modemlink_init(audio_fd, ctl_fd, standalone ? MODEMLINK_DMFRAME : MODEMLINK_RAW);
+    const char *echo_option = getenv("HSF_RX_ECHO_CANCEL");
+    const int cancel_line_echo = standalone && !answer &&
+                                 echo_option && strcmp(echo_option, "1") == 0;
+    if (cancel_line_echo)
+        modemlink_enable_line_echo();
     const int pace = modemlink_self_paced();
     if (pace) clock_gettime(CLOCK_MONOTONIC, &next);
     printf("[newer modem] pid %d role=%s\n", (int)getpid(), role);
@@ -410,6 +416,8 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role, int dte_fd)
          */
         if (newer_engine_lock_timeout(50)) {
             STEP("modemlink_service"); modemlink_service();
+            if (cancel_line_echo)
+                modemlink_set_echo_training(newer_in_v34_echo_training());
             STEP("hwloop_capture");    hwloop_capture();
             STEP("cap-done");
             newer_engine_unlock();
