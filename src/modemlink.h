@@ -11,6 +11,14 @@ int  modemlink_alive(void);
 int  modemlink_self_paced(void);   /* caller must supply the 8 ms tick itself
                                       (DMFRAME, unless HSF_UNPACED) */
 
+/* Configure the opt-in echo filter after modemlink_init and before exchanging
+ * audio. Only the originating OEM standalone caller enables it. */
+void modemlink_enable_line_echo(void);
+
+/* Publish the engine's Phase 3 training state on the transport thread before
+ * exchanging the next audio block. A false value freezes adaptation. */
+void modemlink_set_echo_training(int training);
+
 extern unsigned long modemlink_blocks;
 extern unsigned long modemlink_rings;
 extern int modemlink_answer_req;

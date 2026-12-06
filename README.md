@@ -20,8 +20,8 @@ CONNECT 33600
 The full call flow runs with no Conexant hardware present: `ATD` → dial tone →
 DTMF → ring → auto-answer → V.34 training → data, byte-verified both directions.
 
-A SIP/RTP endpoint (`hsfsip`, on pjproject) is built and self-tested but has
-**not yet placed a live call**.
+The SIP/RTP endpoint (`hsfsip`, on pjproject) has transferred verified V.34
+data over G.711 A-law calls to a physical USRobotics Courier.
 
 See [docs/README.md](docs/README.md) for the reverse-engineering notes and
 [docs/channel-results.md](docs/channel-results.md) for what the modem does when
@@ -90,6 +90,32 @@ git submodule update --init      # if you did not clone --recursive
 ./build-sip.sh
 ./build/hsfsip --selfcheck       # asserts the media config is modem-safe
 ```
+
+### Receive echo on a buffered V.34 test line
+
+On the same-host SIP bench, set `HSF_RX_ECHO_CANCEL=1` in the originating
+`newer-standalone` process and `HSFSIP_ASRC=0` in `hsfsip`. Use this
+combination for links with a stable echo delay and matched local media
+clocks. The asynchronous sample-rate converter (ASRC) is useful with
+independent clocks, where disabling it can eventually overrun or underrun
+the transmit queue.
+
+The test route runs from HSF over SIP to a Cisco VG204 analogue telephone
+adapter and then over a two-wire line to the physical modem. A telephone
+hybrid converts between separate transmit and receive paths and the
+shared two-wire line. Leakage at that boundary can return part of the
+transmit signal as echo. The HSF capture measures the entire return path,
+including media buffering and sample rate conversion. The physical
+reflection point remains unverified.
+
+The filter learns a delayed copy of the modem's transmit signal during
+V.34 Phase 3, while the far end is quiet. It can acquire one echo with an
+approximate delay of 20–320 ms. It freezes the filter when the peer starts
+transmitting and logs the measured delay once it has a fit. With this
+option enabled, the receive channel in `HSF_WAV_DIR` contains the filtered
+samples delivered to the datapump. The option is off by default so a
+channel-model or interoperability test can measure the datapump's own
+echo handling.
 
 ## How it works
 

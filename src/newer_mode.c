@@ -75,6 +75,7 @@ extern void newer_diag_poll(void);
 extern void newer_state_poll(void);
 extern unsigned long newer_block_no;   /* shared time base: see newer_services.c */
 extern int newer_in_data_mode(void);
+extern int newer_in_v34_echo_training(void);
 extern int newer_modem_ready(void);
 
 /* The synthetic DAA has no relay, so the harness forces the hook state. That
@@ -316,6 +317,13 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role, int dte_fd)
     /* Ring delivery happens in this process, so the gate belongs here. */
     hwloop_set_ring_gate(newer_modem_ready);
     modemlink_init(audio_fd, ctl_fd, standalone ? MODEMLINK_DMFRAME : MODEMLINK_RAW);
+    /* The originator's Phase 3 has the quiet return interval used to train
+     * the filter. Only enable it on the standalone path to an external line. */
+    const char *echo_option = getenv("HSF_RX_ECHO_CANCEL");
+    const int cancel_line_echo = standalone && !answer &&
+                                 echo_option && strcmp(echo_option, "1") == 0;
+    if (cancel_line_echo)
+        modemlink_enable_line_echo();
     const int pace = modemlink_self_paced();
     if (pace) clock_gettime(CLOCK_MONOTONIC, &next);
     printf("[newer modem] pid %d role=%s\n", (int)getpid(), role);
@@ -410,11 +418,20 @@ static int modem_child(int audio_fd, int ctl_fd, const char *role, int dte_fd)
          */
         if (newer_engine_lock_timeout(50)) {
             STEP("modemlink_service"); modemlink_service();
+            /* Sample the blob's state under its lock, then hand a plain
+             * training flag to the transport, which runs outside that lock. */
+            if (cancel_line_echo)
+                modemlink_set_echo_training(newer_in_v34_echo_training());
             STEP("hwloop_capture");    hwloop_capture();
             STEP("cap-done");
             newer_engine_unlock();
         } else {
             STEP("cap-skipped");
+            /* The transport can repeat the staged TX block while the lock
+             * is busy. Keep the current estimate, and resume adaptation
+             * once a fresh block and its training state are available. */
+            if (cancel_line_echo)
+                modemlink_set_echo_training(0);
             /* A miss here drops a block of the WAV, which SHIFTS every later
              * sample in that child's capture relative to the other child's.
              * The two files are then not on a common timebase and comparing

@@ -482,6 +482,15 @@ BOOL F(OsFloatSuffix)(int id)
  */
 const unsigned char *newer_tx_obj;
 
+/* Call state from CSDIAG_MODEM_STATE. The engine lock protects the state
+ * update in OsDiagMgrNotify and the audio pump's reads. */
+enum {
+    DIAG_STATE_INITIALIZING = 0,
+    DIAG_STATE_IDLE = 1,
+    DIAG_STATE_TRAINING = 9,
+};
+static int diag_state = -1;
+
 /*
  * SHARED TIME BASE (diagnostic, read-only).
  *
@@ -499,28 +508,58 @@ const unsigned char *newer_tx_obj;
  */
 unsigned long newer_block_no;
 
+enum {
+    TX_STATE_OFFSET = 0xa14,       /* CTxV34 state field in the OEM blob */
+    TX_S = 0x20,
+    TX_TRN_PHASE3 = 0x25,
+    TX_WAIT_FOR_RES_ECHO = 0x26,
+    TX_DATA = 0x2d,
+};
+
 static const char *tx_state_name(unsigned idx)
 {
     switch (idx) {
-    case 0x19: return "TxReTrainWait75ms"; case 0x20: return "Tx_S";
+    case 0x19: return "TxReTrainWait75ms"; case TX_S: return "Tx_S";
     case 0x21: return "Tx_SBar";           case 0x22: return "Tx_PreMD";
     case 0x23: return "Tx_MD";             case 0x24: return "Tx_PP";
-    case 0x25: return "Tx_Trn_Phase3";     case 0x26: return "Tx_WaitForResEchoCalc";
+    case TX_TRN_PHASE3: return "Tx_Trn_Phase3";
+    case TX_WAIT_FOR_RES_ECHO: return "Tx_WaitForResEchoCalc";
     case 0x27: return "Tx_J";              case 0x28: return "Tx_Jtag";
     case 0x29: return "Tx_Trn_Phase4";     case 0x2a: return "Tx_MP";
     case 0x2b: return "Tx_E";              case 0x2c: return "Tx_B1";
-    case 0x2d: return "Tx_Data";           case 0x2e: return "TxDown";
+    case TX_DATA: return "Tx_Data";        case 0x2e: return "TxDown";
     default:   return NULL;
     }
 }
 
-/* 1 once the TX state machine is actually in data mode (Tx_Data, 0x2d). */
-int newer_in_data_mode(void)
+/* Read the same transmit state as the trace. The caller holds the engine
+ * lock while the datapump may change state or replace the transmit object. */
+static unsigned newer_tx_state(void)
 {
     unsigned idx = 0;
     if (!newer_tx_obj) return 0;
-    memcpy(&idx, newer_tx_obj + 0xa14, sizeof idx);
-    return idx == 0x2d;
+    memcpy(&idx, newer_tx_obj + TX_STATE_OFFSET, sizeof idx);
+    return idx;
+}
+
+int newer_in_data_mode(void)
+{
+    return newer_tx_state() == TX_DATA;
+}
+
+/* The OEM transmit states from S through WaitForResEchoCalc form a contiguous
+ * range. Include the modulation delay (MD) and probing (PP) states so the
+ * return path can be measured before the engine uses its own echo estimate.
+ * The filter also checks receive energy before adapting. */
+int newer_in_v34_echo_training(void)
+{
+    /* The transmit object belongs to the datapump for the active call.
+     * Sample its private state only while the engine reports training. */
+    if (diag_state != DIAG_STATE_TRAINING)
+        return 0;
+
+    unsigned state = newer_tx_state();
+    return state >= TX_S && state <= TX_WAIT_FOR_RES_ECHO;
 }
 
 /*
@@ -698,8 +737,8 @@ void newer_state_poll(void)
     }
     static unsigned last = 0xffffffff;
     if (!newer_tx_obj || !getenv("HSF_STATE_TRACE")) return;
-    unsigned idx = 0, cnt = 0, lim = 0, cont = 0;
-    memcpy(&idx,  newer_tx_obj + 0xa14, sizeof idx);
+    unsigned idx = newer_tx_state();
+    unsigned cnt = 0, lim = 0, cont = 0;
     if (idx == last) return;
     last = idx;
     memcpy(&cnt,  newer_tx_obj + 0xa50, sizeof cnt);
@@ -908,9 +947,6 @@ void newer_diag_setup(void)
  * now load-bearing rather than merely interesting; HSF_DIAG only controls
  * logging. Measured four ways earlier, opening it changes no outcome.
  */
-#define DIAG_STATE_INITIALIZING 0
-static int diag_state = -1;
-
 int newer_modem_ready(void)
 {
     return diag_state >= 0 && diag_state != DIAG_STATE_INITIALIZING;
@@ -955,7 +991,12 @@ int F(OsDiagMgrNotify)(HANDLE h, UINT32 code, UINT32 data)
 
     if (!h) return 6;   /* COM_STATUS_INVALID_HANDLE */
     name = diag_code_name(code);
-    if (code == CSDIAG_MODEM_STATE_CODE) diag_state = (int)data;
+    if (code == CSDIAG_MODEM_STATE_CODE) {
+        diag_state = (int)data;
+        /* The next call's state callback supplies its own transmit object. */
+        if (diag_state == DIAG_STATE_INITIALIZING || diag_state == DIAG_STATE_IDLE)
+            newer_tx_obj = NULL;
+    }
     if (!diag_enabled()) return COM_STATUS_SUCCESS;
     if (code == CSDIAG_MODEM_STATE_CODE
         && data < sizeof(diag_modem_states)/sizeof(diag_modem_states[0]))
