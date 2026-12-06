@@ -107,6 +107,22 @@ void asrc_pull(struct asrc *a, struct sipring *r, int16_t *out, int n)
         drift_push(&a->d, f, SIPRING_FRAME);
     }
 
+    double held = drift_buffered(&a->d) - (double)a->d.prime;
+    if (!a->primed) {
+        /*
+         * The controller measures depth after each pull. Give it the target
+         * plus the first output block so it starts with enough queued audio.
+         * Reading immediately after the call flush would make the controller
+         * interpret an empty queue as a clock difference. The resulting TX
+         * resampling moves the echo relative to the modem's TX reference.
+         */
+        if (held < (double)a->target + n) {
+            memset(out, 0, (size_t)n * sizeof(*out));
+            return;
+        }
+        a->primed = 1;
+    }
+
     /*
      * Shed a backlog the loop could never drain. asrc.h records the measurement
      * that made this necessary; the short version is that the correction's
@@ -120,14 +136,11 @@ void asrc_pull(struct asrc *a, struct sipring *r, int16_t *out, int n)
      * integrator goes with it -- it accumulated against a queue that no longer
      * exists.
      */
-    {
-        double held = drift_buffered(&a->d) - (double)a->d.prime;
-        if (held > (double)ASRC_MAX_HELD) {
-            unsigned long drop = (unsigned long)(held - (double)a->target);
-            a->d.rd += (double)drop;
-            a->shed += drop;
-            a->integ = 0.0;
-        }
+    if (held > (double)ASRC_MAX_HELD) {
+        unsigned long drop = (unsigned long)(held - (double)a->target);
+        a->d.rd += (double)drop;
+        a->shed += drop;
+        a->integ = 0.0;
     }
 
     /*

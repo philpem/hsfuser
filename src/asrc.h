@@ -109,9 +109,10 @@ struct asrc {
     int    target;         /* wanted ring depth, in samples        */
     int    rate;
     int    on;
+    int    primed;         /* playout started at the target depth */
 
     /* Counters. A trunk call should record what the ASRC actually did. */
-    unsigned long frames;       /* output frames produced           */
+    unsigned long frames;       /* frames produced after priming    */
     unsigned long clamped;      /* times the correction hit a limit */
     unsigned long fed_silence;  /* ring was empty when input needed */
     unsigned long shed;         /* samples discarded as undrainable */
@@ -174,8 +175,10 @@ void asrc_init(struct asrc *a, int rate_hz);
 void asrc_reset(struct asrc *a);
 
 /*
- * Produce `n` samples for pjmedia, drawing input from `r` as needed, and update
- * the correction from where the ring has settled. `n` is normally SIPRING_FRAME.
+ * Produce `n` samples for pjmedia. For the first pull after init or reset,
+ * wait for enough input to retain the target depth after the pull. Output
+ * silence without consuming input while filling. Update the correction
+ * from the remaining depth once playout starts. `n` is normally SIPRING_FRAME.
  */
 void asrc_pull(struct asrc *a, struct sipring *r, int16_t *out, int n);
 

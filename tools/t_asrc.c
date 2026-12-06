@@ -58,8 +58,8 @@ static void sim_init(struct sim *s)
     s->fill_max = -1e30;
     /* Start at the target depth. The loop's job is to TRACK a clock offset, not
      * to fill the ring from empty; making it do both at once would measure the
-     * two together and tell us about neither. hsfsip reaches this state within
-     * the first few frames of a call for the same reason. */
+     * two together and tell us about neither. The empty startup check covers
+     * the initial queue fill on the live path. */
     for (int i = 0; i < ASRC_TARGET_FRAMES; i++) {
         int16_t z[SIPRING_FRAME];
         memset(z, 0, sizeof(z));
@@ -116,11 +116,40 @@ static double rms(const int16_t *x, int n)
     return sqrt(a / n);
 }
 
+/* The live SIP path starts with an empty queue after flushing pre-call audio.
+ * On matched clocks it should accumulate its target before playing the first
+ * real frame. Every measured correction should then be zero from the start. */
+static void check_empty_startup(void)
+{
+    enum { STARTUP_SAMPLES = ASRC_TARGET_FRAMES * SIPRING_FRAME };
+    struct sim s = {0};
+    int16_t output[STARTUP_SAMPLES + SIPRING_FRAME];
+    char detail[160];
+
+    asrc_init(&s.a, 8000);
+    sipring_init(&s.r);
+    g_hz = 1000;
+    sim_run(&s, 0.0, 20 * 50, gen_tone, output, sizeof(output) / sizeof(output[0]));
+
+    snprintf(detail, sizeof(detail), "(peak %.1f ppm, expected < 0.01 ppm)",
+             fmax(fabs(s.a.ppm_min), fabs(s.a.ppm_max)));
+    check("an empty start does not invent clock drift",
+          fabs(s.a.ppm_min) < 0.01 && fabs(s.a.ppm_max) < 0.01, detail);
+    check("startup waits in silence and then plays queued audio",
+          rms(output, STARTUP_SAMPLES) == 0.0 &&
+          rms(output + STARTUP_SAMPLES, SIPRING_FRAME) > 1000.0, "");
+    check("priming is not counted as starvation",
+          s.a.fed_silence == 0 && s.a.d.starved == 0, "");
+}
+
 int main(void)
 {
     char b[160];
 
     printf("t_asrc - the sample-rate converter against a known clock offset\n\n");
+
+    printf("0. STARTUP WITH AN EMPTY QUEUE\n");
+    check_empty_startup();
 
     /* ------------------------------------------------------------------
      * 1. MATCHED CLOCKS. The loop must do nothing when there is nothing to
@@ -348,9 +377,10 @@ int main(void)
         snprintf(b, sizeof(b), "(%+.1f ppm before, %+.1f after, held %.0f)",
                  before, s.a.ppm,
                  drift_buffered(&s.a.d) - (double)s.a.d.prime);
-        check("reset zeroes the correction, the integrator and the store",
+        check("reset clears the correction, store and priming state",
               fabs(s.a.ppm) < 0.001 && fabs(s.a.integ) < 0.001 &&
-              drift_buffered(&s.a.d) - (double)s.a.d.prime <= 0.001, b);
+              drift_buffered(&s.a.d) - (double)s.a.d.prime <= 0.001 &&
+              !s.a.primed, b);
         check("and keeps the tuning", s.a.on == 1 &&
               s.a.limit == ASRC_LIMIT_PPM && s.a.target == ASRC_TARGET_FRAMES * 160, "");
     }
